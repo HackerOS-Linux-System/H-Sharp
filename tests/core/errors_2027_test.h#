@@ -1,0 +1,85 @@
+using "2027"
+use "std -> test" from "test"
+
+;; edition 2027: `expr?` on (T, err) results, `errdefer`, `defer` ordering, and the new `write` (no newline)
+fn div(a: int, b: int) -> (int, err) is
+    if b == 0 is return (0, "division by zero") end
+    return (a / b, "")
+end
+
+fn positive(n: int) -> err is
+    if n < 0 is return "negative" end
+    return ""
+end
+
+fn calc(a: int, b: int) -> (int, err) is
+    let x = div(a, b)?
+    positive(x)?
+    let y = div(x, 2)?
+    return (x + y, "")
+end
+
+fn name_of(ok: bool) -> (string, err) is
+    if !ok is return ("", "no name") end
+    return ("ada", "")
+end
+
+fn greeting(ok: bool) -> (string, err) is
+    let n = name_of(ok)?
+    return ("hi " + n, "")
+end
+
+#[test]
+fn test_question_mark_passes_values_through() is
+    let (r, e) = calc(10, 2)
+    test::assert_true(r == 7 && e == "")
+end
+
+#[test]
+fn test_question_mark_returns_the_error_with_a_zero_value() is
+    let (r, e) = calc(10, 0)
+    test::assert_true(r == 0 && e == "division by zero")
+    let (r2, e2) = calc(-4, 2)
+    test::assert_true(r2 == 0 && e2 == "negative")
+end
+
+#[test]
+fn test_question_mark_with_string_results() is
+    let (g, e) = greeting(true)
+    test::assert_true(g == "hi ada" && e == "")
+    let (g2, e2) = greeting(false)
+    test::assert_true(g2 == "" && e2 == "no name")
+end
+
+fn with_trace(fail: bool, trace: [string]) -> (int, err) is
+    errdefer trace.push("errdefer")
+    defer trace.push("defer")
+    if fail is return (0, "boom") end
+    return (1, "")
+end
+
+#[test]
+fn test_errdefer_runs_only_on_error_and_before_earlier_defers() is
+    let ok_trace: [string] = []
+    let (_a, e1) = with_trace(false, ok_trace)
+    test::assert_true(e1 == "" && ok_trace.len() == 1 && ok_trace[0] == "defer")
+    let bad_trace: [string] = []
+    let (_b, e2) = with_trace(true, bad_trace)
+    test::assert_true(e2 == "boom" && bad_trace.len() == 2 && bad_trace[0] == "defer" && bad_trace[1] == "errdefer")
+end
+
+fn early_exit(n: int, trace: [string]) -> err is
+    errdefer trace.push("cleanup")
+    if n < 0 is return "negative" end
+    let e = positive(n)
+    if e != "" is return e end
+    return ""
+end
+
+#[test]
+fn test_errdefer_in_err_only_functions() is
+    let t1: [string] = []
+    test::assert_true(early_exit(1, t1) == "" && t1.len() == 0)
+    let t2: [string] = []
+    test::assert_true(early_exit(-1, t2) == "negative" && t2.len() == 1)
+end
