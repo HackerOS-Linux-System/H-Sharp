@@ -3,39 +3,88 @@ struct Response is
     pub body:    string
 end
 
-fn wrap(raw: any) -> Response is
-    ;; Annotated so every backend resolves `.status`/`.body` against
-    ;; `Response` statically (no scan-all-structs guess, no warning).
-    let r: Response = raw
-    return Response { status: r.status, body: r.body }
+fn run(method: string, url: string, headers: [string], body: string) -> Response is
+    let st: int = __builtin_http_do(method, url, str_join(headers, "\n"), body, 15000, 5)
+    return Response { status: st, body: __builtin_http_body() }
+end
+
+;; The general entry point. `status` 0 means the request itself failed and `body` holds the reason.
+pub fn request(method: string, url: string, headers: [string], body: string) -> Response is
+    return run(method, url, headers, body)
+end
+
+;; Raw response header block of the most recent request made by this process ("HTTP/1.1 200 OK\r\nName: value...").
+pub fn last_headers() -> string is
+    return __builtin_http_resp_headers()
+end
+
+;; Value of one header of the most recent response ("" when absent); name matching is case-insensitive.
+pub fn last_header(name: string) -> string is
+    let want: string = __builtin_str_to_lower(name)
+    for line in str_split(__builtin_http_resp_headers(), "\n") is
+        let l: string = __builtin_str_trim(line)
+        let c: int = __builtin_str_index_of(l, ":")
+        if c > 0 && __builtin_str_to_lower(l[0..c]) == want is
+            return __builtin_str_trim(l[c + 1..l.len()])
+        end
+    end
+    return ""
 end
 
 pub fn get(url: string) -> string is
-    return wrap(__builtin_http_request("GET", url, "")).body
+    return run("GET", url, [], "").body
 end
 
 pub fn post(url: string, body: string) -> string is
-    return wrap(__builtin_http_request("POST", url, body)).body
+    return run("POST", url, [], body).body
 end
 
 pub fn post_json(url: string, json: string) -> string is
-    return post(url, json)
+    return run("POST", url, ["Content-Type: application/json"], json).body
 end
 
 pub fn put(url: string, body: string) -> string is
-    return wrap(__builtin_http_request("PUT", url, body)).body
+    return run("PUT", url, [], body).body
 end
 
 pub fn delete(url: string) -> string is
-    return wrap(__builtin_http_request("DELETE", url, "")).body
+    return run("DELETE", url, [], "").body
 end
 
-;; Full response — status code plus body — for when you need more than
-;; just the body text (e.g. to check for a non-2xx status).
+;; Full response — status code plus body — for when you need more than just the body text.
 pub fn get_full(url: string) -> Response is
-    return wrap(__builtin_http_request("GET", url, ""))
+    return run("GET", url, [], "")
 end
 
 pub fn post_full(url: string, body: string) -> Response is
-    return wrap(__builtin_http_request("POST", url, body))
+    return run("POST", url, [], body)
+end
+
+pub fn put_full(url: string, body: string) -> Response is
+    return run("PUT", url, [], body)
+end
+
+pub fn delete_full(url: string) -> Response is
+    return run("DELETE", url, [], "")
+end
+
+pub fn get_with_headers(url: string, headers: [string]) -> Response is
+    return run("GET", url, headers, "")
+end
+
+;; ── https configuration ──────────────────────────────────────────────────────
+;; Trust an extra PEM bundle (a private CA, a self-signed server certificate) in addition to the system store.
+pub fn tls_ca(path: string) is
+    __builtin_tls_set_ca(path)
+end
+
+;; DEVELOPMENT ONLY: stop verifying the server certificate and host name. Anyone on the network path can then read and
+;; change the traffic; never enable it in a program that handles real credentials.
+pub fn tls_insecure(on: bool) is
+    __builtin_tls_set_insecure(on)
+end
+
+;; "" when https can be used, otherwise the reason (OpenSSL not installed ...)
+pub fn tls_status() -> string is
+    return __builtin_tls_status()
 end
