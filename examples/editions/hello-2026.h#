@@ -1,1 +1,6 @@
+using "2026"
 
+;; Edition 2026: the baseline syntax. `println` prints with a newline, `defer` and `err` do not exist.
+fn main() is
+    println("Hello from H# 2026")
+end
