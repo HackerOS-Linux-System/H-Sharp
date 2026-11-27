@@ -8,17 +8,17 @@ pub fn ast_format_version() -> int is return 1 end
 ;; ── encode ────────────────────────────────────────────────────────────────────
 fn enc_node(n: ast::Node, sb: strbuf::StringBuilder) is
     sb.push("{\"t\":")
-    sb.push(hlib::jstr_pub(n.tag))
+    sb.push(hlib::quote_json(n.tag))
     if n.text != "" is
         sb.push(",\"x\":")
-        sb.push(hlib::jstr_pub(n.text))
+        sb.push(hlib::quote_json(n.text))
     end
     if n.sp is
         sb.push(",\"s\":[{n.sl},{n.sc},{n.so},{n.el},{n.ec},{n.eo}]")
         if n.ip is sb.push(",\"i\":1") end
         if n.fl != "" is
             sb.push(",\"f\":")
-            sb.push(hlib::jstr_pub(n.fl))
+            sb.push(hlib::quote_json(n.fl))
         end
     end
     if n.kids.len() > 0 is
@@ -247,7 +247,7 @@ end
 
 ;; ── export summary ────────────────────────────────────────────────────────────
 pub struct ExportSummary is
-    pub symbols: [hlib::Export]
+    pub symbols: [hlib_manifest::Export]
     pub pub_items: [ast::Node]
 end
 
@@ -326,11 +326,11 @@ fn walk_items(items: [ast::Node], out: ExportSummary) is
             for p in it.kids[2].kids is params.push(lower_param(p.kids[1])) end
             let mut ret: string = ""
             if !cg::is_none(it.kids[3]) is ret = lower_type(it.kids[3]) end
-            out.symbols.push(hlib::Export { api: "", owner: "", name: it.text, kind: "function", signature: render_fn_signature(it), params: params,
+            out.symbols.push(hlib_manifest::Export { api: "", owner: "", name: it.text, kind: "function", signature: render_fn_signature(it), params: params,
                 returns: ret, generic: it.kids[1].kids.len() > 0, is_macro: false })
             out.pub_items.push(it)
         elsif t == "Struct" && it.kids[2].text == "true" is
-            out.symbols.push(hlib::Export { api: "", owner: "", name: it.text, kind: "struct", signature: "struct " + it.text, params: [], returns: "",
+            out.symbols.push(hlib_manifest::Export { api: "", owner: "", name: it.text, kind: "struct", signature: "struct " + it.text, params: [], returns: "",
                 generic: it.kids[0].kids.len() > 0, is_macro: false })
             out.pub_items.push(it)
         elsif t == "Enum" && it.kids[2].text == "true" is
@@ -340,21 +340,21 @@ fn walk_items(items: [ast::Node], out: ExportSummary) is
                 names.push(v.text)
                 if v.kids[0].tag != "Unit" is payload = true end
             end
-            out.symbols.push(hlib::Export { api: "", owner: "", name: it.text, kind: "enum", signature: "enum " + it.text + " { " + cg::jc(names) + " }", params: [],
+            out.symbols.push(hlib_manifest::Export { api: "", owner: "", name: it.text, kind: "enum", signature: "enum " + it.text + " { " + cg::jc(names) + " }", params: [],
                 returns: "", generic: it.kids[0].kids.len() > 0 || payload, is_macro: false })
             out.pub_items.push(it)
         elsif t == "Trait" && it.kids[2].text == "true" is
-            out.symbols.push(hlib::Export { api: "", owner: "", name: it.text, kind: "trait", signature: "trait " + it.text, params: [], returns: "",
+            out.symbols.push(hlib_manifest::Export { api: "", owner: "", name: it.text, kind: "trait", signature: "trait " + it.text, params: [], returns: "",
                 generic: true, is_macro: false })
             out.pub_items.push(it)
         elsif t == "ConstDef" && it.kids[0].text == "true" is
             let mut ret: string = ""
             if !cg::is_none(it.kids[1]) is ret = lower_type(it.kids[1]) end
-            out.symbols.push(hlib::Export { api: "", owner: "", name: it.text, kind: "const", signature: "const " + it.text, params: [], returns: ret,
+            out.symbols.push(hlib_manifest::Export { api: "", owner: "", name: it.text, kind: "const", signature: "const " + it.text, params: [], returns: ret,
                 generic: ret == "", is_macro: false })
             out.pub_items.push(it)
         elsif t == "TypeAlias" && it.kids[0].text == "true" is
-            out.symbols.push(hlib::Export { api: "", owner: "", name: it.text, kind: "type_alias", signature: "type " + it.text, params: [], returns: "",
+            out.symbols.push(hlib_manifest::Export { api: "", owner: "", name: it.text, kind: "type_alias", signature: "type " + it.text, params: [], returns: "",
                 generic: false, is_macro: false })
             out.pub_items.push(it)
         elsif t == "ModDecl" && it.kids[0].text == "true" && it.kids[1].tag == "Inline" is
