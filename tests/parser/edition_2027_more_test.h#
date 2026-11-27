@@ -1,0 +1,31 @@
+use "std -> test" from "test"
+use "workspace -> parser" from "lib -> *"
+
+;; errdefer / `?` gates and diagnostics
+fn errors_of(src: string) -> string is
+    let r: parser::ParseResult = parser::parse(src, "t.h#")
+    if !parser::has_errors(r) is return "" end
+    return parser::render_errors(r)
+end
+
+fn assert_rejected(src: string, needle: string) is
+    let e: string = errors_of(src)
+    if e == "" is test::fail("expected an error mentioning `" + needle + "`, got none") end
+    if !e.contains(needle) is test::fail("expected an error mentioning `" + needle + "`, got: " + e) end
+end
+
+#[test]
+fn test_errdefer_needs_edition_2027() is
+    assert_rejected("using \"2026\"\nfn f() -> err is\n    errdefer write(\"x\")\n    return \"\"\nend\n", "introduced in edition \"2027\"")
+end
+
+#[test]
+fn test_errdefer_needs_an_err_function_and_no_closure() is
+    assert_rejected("using \"2027\"\nfn f() is\n    errdefer writeln(\"x\")\nend\n", "needs the enclosing function to return")
+    assert_rejected("using \"2027\"\nfn f() -> err is\n    let g = || is\n        errdefer writeln(\"x\")\n    end\n    return \"\"\nend\n", "inside a closure")
+end
+
+#[test]
+fn test_question_mark_needs_a_default_for_the_first_part() is
+    assert_rejected("using \"2027\"\nstruct P is\n    x: int\nend\nfn mk() -> (P, err) is\n    return (P { x: 1 }, \"\")\nend\nfn f() -> (P, err) is\n    let p = mk()?\n    return (p, \"\")\nend\n", "no default value")
+end
