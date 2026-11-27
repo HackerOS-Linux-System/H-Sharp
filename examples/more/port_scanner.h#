@@ -1,7 +1,3 @@
-;; H# Port Scanner — HackerOS cybersec tool
-;; Build:   hsharp build examples/port_scanner.h# -o port_scanner
-;; Preview: hsharp preview examples/port_scanner.h#
-
 use "std -> sec"        from "sec"
 use "std -> net -> tcp" from "tcp"
 use "std -> time"       from "t"
