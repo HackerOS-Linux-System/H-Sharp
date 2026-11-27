@@ -12,6 +12,8 @@ pub struct Parser is
     pub pos:  int
     pub file: string
     pub errs: [error::ParseError]
+    pub cur_ret: ast::Node        ;; declared result type of the fn / closure being parsed (`None` when absent)
+    pub closure_depth: int        ;; > 0 while inside a closure body
 end
 
 ;; ── wrappers ──────────────────────────────────────────────────────────────────
@@ -924,7 +926,13 @@ fn parse_fn_with_attrs(p: Parser, pub_: bool, attrs: ast::Node, force_async: boo
         ret = parse_type(p)?
     end
     skip_nl(p)
+    let saved_ret: ast::Node = p.cur_ret
+    let saved_cl: int = p.closure_depth
+    p.cur_ret = ret
+    p.closure_depth = 0
     let body: ast::Node = parse_block(p)?
+    p.cur_ret = saved_ret
+    p.closure_depth = saved_cl
     let span: ast::Sp = mrg(start, cur_sp(p))
     if force_async is is_async = true end
     let mut fl: string = ""
@@ -1381,8 +1389,122 @@ fn parse_stmt(p: Parser) -> option::Result<ast::Node, error::ParseError> is
             return one(it)
         end
     end
+    if at_ident_text(p, "defer") && defer_follows(p) is return parse_defer(p, "defer") end
+    if at_ident_text(p, "errdefer") && defer_follows(p) is return parse_defer(p, "errdefer") end
     let e: ast::Node = parse_expr(p, 0)?
+    if e.tag == "Try" && try_ctx(p) > 0 is return try_stmts(p, e.kids[0], "", false, nn(), sp_of(e), false) end
     return one(expr_stmt(e))
+end
+
+;; `defer <stmt>` / `defer is … end` (edition 2027). `defer` is a contextual keyword: it only starts a statement when the
+;; next token on the same line is not an operator (`defer(x)`, `defer = 1`, `defer.f` stay ordinary expressions, so a 2026
+;; file that has a function or variable called `defer` still parses). The edition gate (edition.h#) rejects it in 2026.
+fn defer_follows(p: Parser) -> bool is
+    if p.pos + 1 >= p.toks.len() is return false end
+    let nx: lexer::Token = p.toks[p.pos + 1]
+    if nx.kind == "nl" || nx.kind == "eof" || nx.kind == "op" is return false end
+    return true
+end
+
+;; desugared right here to `let __defer_<line>_<off> = defer_guard(|| is <stmts> end)`: a scope guard object whose
+;; destructor runs the closure when the enclosing block is left (fall-through, return, break, continue), last-in first-out.
+;; Everything downstream (resolver, typechecker, optimizer, memory audit) already knows `let` + closure + call.
+fn parse_defer(p: Parser, kw: string) -> option::Result<ast::Node, error::ParseError> is
+    let start: ast::Sp = cur_sp(p)
+    if kw == "errdefer" is
+        if p.closure_depth > 0 is
+            return option::Result::Err(error::new_error("Custom", p.file, start.sl, start.sc, start.so, start.el, start.ec, start.eo, "`errdefer` cannot be used inside a closure", ["move it into a named function, or use `defer` with an explicit check"]))
+        end
+        if try_ctx(p) == 0 is
+            return option::Result::Err(error::new_error("Custom", p.file, start.sl, start.sc, start.so, start.el, start.ec, start.eo, "`errdefer` needs the enclosing function to return `err` or `(T, err)`", ["declare the function as `fn name(...) -> (T, err)`, or use `defer`"]))
+        end
+    end
+    p_adv(p)
+    let mut body: [ast::Node] = []
+    if at_kw(p, "is") is
+        let blk: ast::Node = parse_block(p)?
+        for k in blk.kids is body.push(k) end
+    else
+        let st: ast::Node = parse_stmt(p)?
+        for k in st.kids is body.push(k) end
+    end
+    let span: ast::Sp = mrg(start, cur_sp(p))
+    let clo: ast::Node = spn(nd("Closure", "", [nd("Params", "", []), lf("Void", ""), nd("Block", "", body)]), span)
+    let args: ast::Node = nd("Args", "", [clo])
+    let builtin: string = if kw == "errdefer" is "errdefer_guard" else "defer_guard" end
+    let pfx: string = if kw == "errdefer" is "__errdefer_" else "__defer_" end
+    let call: ast::Node = spn(nd("Call", "", [spn(lf("Ident", builtin), span), args]), span)
+    return one(spn(nd("Let", pfx + "{span.sl}_{span.so}", [bn(false), nn(), call]), span))
+end
+
+;; ── `expr?` on (T, err) results (edition 2027) ───────────────────────────────────────────────────────────────────────
+;; Inside a function that returns `(T, err)` (or `err`), `let v = f()?` and a bare `f()?` statement propagate the error:
+;;     let __try = f()
+;;     if __try.1 != "" is return (<zero of T>, __try.1) end
+;;     let v = __try.0
+;; In a plain-`err` call (`g()?` as a statement) the whole value is the error text. The zero values are written out here
+;; because the parser knows the function's declared result type; result types without a zero value (structs, options,
+;; arrays) are rejected with a hint to write the `if` by hand. `?` anywhere else keeps its older meaning.
+fn try_ctx(p: Parser) -> int is
+    let r: ast::Node = p.cur_ret
+    if r.tag == "Named" && r.text == "err" is return 2 end
+    if r.tag == "Tuple" && r.kids.len() >= 2 is
+        let last: ast::Node = r.kids[r.kids.len() - 1]
+        if last.tag == "Named" && last.text == "err" is return 1 end
+    end
+    return 0
+end
+
+fn zero_of(t: ast::Node, span: ast::Sp) -> [ast::Node] is
+    if t.tag == "Named" is
+        let n: string = t.text
+        if n == "int" || n == "i8" || n == "i16" || n == "i32" || n == "i64" || n == "u8" || n == "u16" || n == "u32" || n == "u64" is
+            return [spn(lf("Int", "0"), span)]
+        end
+        if n == "f64" || n == "f32" || n == "float" is return [spn(lf("Float", floatfmt::float_canon("0.0")), span)] end
+        if n == "bool" is return [spn(lf("Bool", "false"), span)] end
+        if n == "string" || n == "err" is return [spn(lf("Str", ""), span)] end
+    end
+    return []
+end
+
+fn try_return_expr(p: Parser, errx: ast::Node, span: ast::Sp) -> [ast::Node] is
+    if try_ctx(p) == 2 is return [errx] end
+    let r: ast::Node = p.cur_ret
+    let mut elems: [ast::Node] = []
+    let mut i: int = 0
+    while i < r.kids.len() - 1 is
+        let z: [ast::Node] = zero_of(r.kids[i], span)
+        if z.len() == 0 is return [] end
+        elems.push(z[0])
+        i += 1
+    end
+    elems.push(errx)
+    return [spn(nd("TupleLit", "", elems), span)]
+end
+
+fn try_stmts(p: Parser, operand: ast::Node, name: string, m: bool, ty: ast::Node, span: ast::Sp, bind: bool) -> option::Result<ast::Node, error::ParseError> is
+    let tmp: string = "__try_{span.sl}_{span.so}"
+    let mut out: [ast::Node] = []
+    out.push(spn(nd("Let", tmp, [bn(false), nn(), operand]), span))
+    let mut errx: ast::Node = spn(lf("Ident", tmp), span)
+    let mut errx2: ast::Node = spn(lf("Ident", tmp), span)
+    if bind is
+        errx = spn(nd("FieldAccess", "1", [spn(lf("Ident", tmp), span)]), span)
+        errx2 = spn(nd("FieldAccess", "1", [spn(lf("Ident", tmp), span)]), span)
+    end
+    let re: [ast::Node] = try_return_expr(p, errx2, span)
+    if re.len() == 0 is
+        return option::Result::Err(error::new_error("Custom", p.file, span.sl, span.sc, span.so, span.el, span.ec, span.eo, "`?` cannot build a return value: the function's result type has no default value for its first part", ["write `let (v, e) = f()` and `if e != \"\" is return ... end` by hand"]))
+    end
+    let cond: ast::Node = spn(nd("BinOp", "NotEq", [errx, spn(lf("Str", ""), span)]), span)
+    let ret: ast::Node = spn(nd("Return", "", [re[0]]), span)
+    let ifn: ast::Node = spn(nd("If", "", [cond, nd("Block", "", [ret]), nd("Elsifs", "", []), nn()]), span)
+    out.push(expr_stmt(ifn))
+    if bind is
+        out.push(spn(nd("Let", name, [bn(m), ty, spn(nd("FieldAccess", "0", [spn(lf("Ident", tmp), span)]), span)]), span))
+    end
+    return ok(nd("Stmts", "", out))
 end
 
 fn parse_let(p: Parser) -> option::Result<ast::Node, error::ParseError> is
@@ -1428,6 +1550,7 @@ fn parse_let(p: Parser) -> option::Result<ast::Node, error::ParseError> is
         value = parse_expr(p, 0)?
     end
     let span2: ast::Sp = mrg(start, cur_sp(p))
+    if value.tag == "Try" && try_ctx(p) > 0 is return try_stmts(p, value.kids[0], name, m, ty, span2, true) end
     return one(spn(nd("Let", name, [bn(m), ty, value]), span2))
 end
 
@@ -2166,12 +2289,17 @@ fn closure_tail(p: Parser, span: ast::Sp, params: ast::Node) -> option::Result<a
         ret = parse_type(p)?
     end
     let mut body: ast::Node = nd("Block", "", [])
+    let saved_ret: ast::Node = p.cur_ret
+    p.cur_ret = ret
+    p.closure_depth += 1
     if at_kw(p, "is") is
         body = parse_block(p)?
     else
         let e: ast::Node = parse_expr(p, 0)?
         body = nd("Block", "", [spn(nd("Return", "", [e]), sp_of(e))])
     end
+    p.cur_ret = saved_ret
+    p.closure_depth -= 1
     let end_sp: ast::Sp = cur_sp(p)
     return ok(spn(nd("Closure", "", [params, ret, body]), mrg(span, end_sp)))
 end
@@ -2243,7 +2371,7 @@ fn parse_interp_expr(src: string, span: ast::Sp) -> ast::Node is
     let sub: string = "fn __interp__() is\n    return " + src + "\nend"
     let lx: lexer::Lexed = lexer::lex(sub, "<interp>")
     if lx.errs.len() == 0 is
-        let sp: Parser = Parser { toks: lx.toks, pos: 0, file: "<interp>", errs: [] }
+        let sp: Parser = Parser { toks: lx.toks, pos: 0, file: "<interp>", errs: [], cur_ret: ast::nn(), closure_depth: 0 }
         let m: ast::Node = parse_module(sp)
         if sp.errs.len() == 0 is
             let mut found: ast::Node = first_return_expr(m)
