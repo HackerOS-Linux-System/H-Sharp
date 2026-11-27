@@ -1,7 +1,7 @@
 [package]
--> name        => hlib
+-> name        => hsharp_hlib
 -> version     => 1.0.0
--> description => .hlib archives (tar + zstd + SHA-256 + Ed25519), written in H#
+-> description => H# toolchain bridge to the `hlib` library from bit.io (no archive code lives here)
 -> license     => MPL-2.0
 -> lang        => h#
 
@@ -12,5 +12,4 @@
 -> src => src
 
 [dependencies]
-! future migration to library hlib -> hlib => newest
--> lsp => newest
+-> hlib => newest
