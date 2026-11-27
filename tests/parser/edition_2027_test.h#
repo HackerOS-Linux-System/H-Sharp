@@ -1,0 +1,66 @@
+use "std -> test" from "test"
+use "workspace -> parser" from "lib -> *"
+
+;; Edition 2027 (defer, `err`, writeln / ewrite, std -> posix) and the two-way gates between 2026 and 2027.
+
+fn errors_of(src: string) -> string is
+    let r: parser::ParseResult = parser::parse(src, "t.h#")
+    if !parser::has_errors(r) is return "" end
+    return parser::render_errors(r)
+end
+
+fn assert_clean(src: string) is
+    let e: string = errors_of(src)
+    if e != "" is test::fail("expected no errors, got: " + e) end
+end
+
+fn assert_rejected(src: string, needle: string) is
+    let e: string = errors_of(src)
+    if e == "" is test::fail("expected an error mentioning `" + needle + "`, got none") end
+    if !e.contains(needle) is test::fail("expected an error mentioning `" + needle + "`, got: " + e) end
+end
+
+#[test]
+fn test_edition_constants() is
+    test::assert_eq(edition::latest_year(), 2027)
+    test::assert_eq(edition::default_year(), 2026)
+    test::assert_true(edition::is_known_year(2026))
+    test::assert_true(edition::is_known_year(2027))
+    test::assert_true(!edition::is_known_year(2028))
+end
+
+#[test]
+fn test_2027_accepts_its_features() is
+    assert_clean("using \"2027\"\nuse \"std -> posix\" from \"posix\"\nfn f(n: int) -> (int, err) is\n    defer writeln(\"bye\")\n    if n < 0 is return (0, \"neg\") end\n    return (n, \"\")\nend\nfn main() is\n    writeln(\"hi\")\n    ewrite(\"warn\")\nend\n")
+end
+
+#[test]
+fn test_2026_rejects_2027_features() is
+    assert_rejected("using \"2026\"\nfn main() is\n    writeln(\"x\")\nend\n", "introduced in edition \"2027\"")
+    assert_rejected("using \"2026\"\nfn main() is\n    ewrite(\"x\")\nend\n", "introduced in edition \"2027\"")
+    assert_rejected("using \"2026\"\nfn main() is\n    defer write(\"x\")\nend\n", "defer")
+    assert_rejected("using \"2026\"\nfn f() -> err is\n    return \"\"\nend\n", "err")
+    assert_rejected("using \"2026\"\nuse \"std -> posix\" from \"posix\"\nfn main() is\nend\n", "posix")
+end
+
+#[test]
+fn test_2027_rejects_removed_names() is
+    assert_rejected("using \"2027\"\nfn main() is\n    println(\"x\")\nend\n", "replaced it with `writeln`")
+    assert_rejected("using \"2027\"\nfn main() is\n    eprint(\"x\")\nend\n", "replaced it with `ewrite`")
+end
+
+#[test]
+fn test_files_without_using_stay_on_2026() is
+    assert_clean("fn main() is\n    println(\"x\")\nend\n")
+    assert_rejected("fn main() is\n    writeln(\"x\")\nend\n", "2027")
+end
+
+#[test]
+fn test_user_defined_println_is_not_the_builtin() is
+    assert_clean("using \"2027\"\nfn println(s: string) is\n    write(s)\nend\nfn main() is\n    println(\"x\")\nend\n")
+end
+
+#[test]
+fn test_defer_is_still_a_valid_identifier_in_2026() is
+    assert_clean("using \"2026\"\nfn defer(x: int) -> int is\n    return x\nend\nfn main() is\n    let a: int = defer(1)\nend\n")
+end
