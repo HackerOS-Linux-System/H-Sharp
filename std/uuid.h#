@@ -2,15 +2,23 @@ pub fn v4() -> string is
     return __builtin_uuid_v4()
 end
 
-;; v5 (namespace + name, SHA-1 based) is not implemented natively yet —
-;; this runtime has no native RFC-4122-v5 primitive, so rather than
-;; silently return a wrong/fake UUID, this documents the gap by falling
-;; back to a fresh v4 (i.e. NOT deterministic — do not rely on this for
-;; anything that needs the same (namespace, name) to always map to the
-;; same UUID).
+;; Name-based UUID, version 5 (RFC 4122: SHA-1 of the namespace bytes followed by the name). Deterministic: the same
+;; (namespace, name) always gives the same UUID, e.g. v5(namespace_dns(), "python.org") ==
+;; "886313e1-3b8a-5372-9b90-0c9aee199e5d". `namespace` is a UUID string, or one of the short names "dns" "url" "oid"
+;; "x500". Returns "" when `namespace` is neither.
 pub fn v5(namespace: string, name: string) -> string is
-    return v4()
+    let mut ns: string = namespace
+    if namespace == "dns" is ns = namespace_dns() end
+    if namespace == "url" is ns = namespace_url() end
+    if namespace == "oid" is ns = namespace_oid() end
+    if namespace == "x500" is ns = namespace_x500() end
+    return __builtin_uuid_v5(ns, name)
 end
+
+pub fn namespace_dns() -> string is return "6ba7b810-9dad-11d1-80b4-00c04fd430c8" end
+pub fn namespace_url() -> string is return "6ba7b811-9dad-11d1-80b4-00c04fd430c8" end
+pub fn namespace_oid() -> string is return "6ba7b812-9dad-11d1-80b4-00c04fd430c8" end
+pub fn namespace_x500() -> string is return "6ba7b814-9dad-11d1-80b4-00c04fd430c8" end
 
 ;; Structural validation only (36 chars, dashes in the right places,
 ;; hex digits elsewhere) — does not verify the version/variant nibbles.
