@@ -1,146 +1,170 @@
-struct Element is
-    pub tag:      string
-    pub text:     string
-    pub children: [Element]
+using "2027"
+;; H# standard library — std -> posix                                        (edition 2027 and newer)
+;;
+;; Native POSIX syscalls, no `sh -c` in between: no process is forked just to send a signal or to take a lock file.
+;; Importing it from a file that is still on edition 2026 is a compile error that tells you to move to 2027.
+;;
+;; Error convention (the 2027 one): a call that can fail returns `err` — "" on success, otherwise the text of errno —
+;; or a `(value, err)` tuple. Nothing throws, nothing returns -1 for you to remember to check:
+;;
+;;     let (fd, e) = posix::open("/tmp/app.lock", posix::O_WRONLY | posix::O_CREAT | posix::O_EXCL, 420)
+;;     if e != "" is return e end
+;;     defer posix::close(fd)
+;;
+;; (file permission modes are plain ints: 420 = 0o644, 384 = 0o600, 493 = 0o755)
+
+;; ── open(2) flags (Linux values) ─────────────────────────────────────────────
+pub const O_RDONLY:  int = 0
+pub const O_WRONLY:  int = 1
+pub const O_RDWR:    int = 2
+pub const O_CREAT:   int = 64
+pub const O_EXCL:    int = 128
+pub const O_TRUNC:   int = 512
+pub const O_APPEND:  int = 1024
+pub const O_CLOEXEC: int = 524288
+
+;; ── signals ──────────────────────────────────────────────────────────────────
+pub const SIGHUP:  int = 1
+pub const SIGINT:  int = 2
+pub const SIGQUIT: int = 3
+pub const SIGKILL: int = 9
+pub const SIGUSR1: int = 10
+pub const SIGUSR2: int = 12
+pub const SIGTERM: int = 15
+pub const SIGCONT: int = 18
+pub const SIGSTOP: int = 19
+
+;; ── flock(2) operations ──────────────────────────────────────────────────────
+pub const LOCK_SH: int = 1
+pub const LOCK_EX: int = 2
+pub const LOCK_NB: int = 4
+pub const LOCK_UN: int = 8
+
+;; errno values worth comparing against
+pub const EPERM:  int = 1
+pub const ENOENT: int = 2
+pub const ESRCH:  int = 3
+pub const EEXIST: int = 17
+
+;; the shim returns >= 0 on success and -errno on failure
+fn to_err(code: int) -> err is
+    if code >= 0 is return "" end
+    return __builtin_posix_strerror(0 - code)
 end
 
-;; Parse `data` and return its single root element. Returns an empty
-;; Element (tag "") if `data` has no well-formed root tag.
-pub fn parse(data: string) -> Element is
-    let cleaned = strip_prolog(data)
-    let result = parse_element(cleaned, 0)
-    return result
+;; text of an errno value ("No such file or directory")
+pub fn strerror(code: int) -> string is
+    return __builtin_posix_strerror(code)
 end
 
-fn strip_prolog(s: string) -> string is
-    let mut out = s
-    while true is
-        let t = strings_trim(out)
-        if t.len() >= 2 && t[0..2] == "<?" is
-            let close = __builtin_str_index_of(t, "?>")
-            if close < 0 is break end
-            out = t[close + 2..t.len()]
-        else is
-            if t.len() >= 4 && t[0..4] == "<!--" is
-                let close = __builtin_str_index_of(t, "-->")
-                if close < 0 is break end
-                out = t[close + 3..t.len()]
-            else is
-                return t
-            end
-        end
+pub fn getpid() -> int is
+    return __builtin_posix_getpid()
+end
+
+pub fn getppid() -> int is
+    return __builtin_posix_getppid()
+end
+
+;; kill(2). `std -> process`'s `kill(pid)` forks `sh`; this is the bare syscall.
+pub fn kill(pid: int, sig: int) -> err is
+    return to_err(__builtin_posix_kill(pid, sig))
+end
+
+;; Is there a process with this pid? (signal 0). EPERM still means "exists, just not ours".
+pub fn alive(pid: int) -> bool is
+    if pid <= 0 is return false end
+    let r: int = __builtin_posix_kill(pid, 0)
+    if r >= 0 is return true end
+    return (0 - r) == EPERM
+end
+
+;; open(2) -> (fd, err). fd is -1 when err != "".
+pub fn open(path: string, flags: int, mode: int) -> (int, err) is
+    let r: int = __builtin_posix_open(path, flags, mode)
+    if r < 0 is return (-1, to_err(r)) end
+    return (r, "")
+end
+
+;; Atomic "create, fail if it already exists" (O_WRONLY | O_CREAT | O_EXCL) — the primitive behind lock files.
+pub fn create_exclusive(path: string, mode: int) -> (int, err) is
+    return open(path, O_WRONLY | O_CREAT | O_EXCL, mode)
+end
+
+pub fn close(fd: int) -> err is
+    return to_err(__builtin_posix_close(fd))
+end
+
+;; read(2) up to `size` bytes (text/UTF-8: the runtime's strings are NUL-terminated). End of file is
+;; `("", "eof")`, which is deliberately distinguishable from a real failure such as `("", "Bad file descriptor")`.
+pub fn read(fd: int, size: int) -> (string, err) is
+    let data: string = __builtin_posix_read(fd, size)
+    if data.len() > 0 is return (data, "") end
+    let e: int = __builtin_posix_errno()
+    if e == 0 is return ("", "eof") end
+    return ("", __builtin_posix_strerror(e))
+end
+
+;; write(2) everything -> (bytes written, err)
+pub fn write(fd: int, data: string) -> (int, err) is
+    let r: int = __builtin_posix_write(fd, data)
+    if r < 0 is return (0, to_err(r)) end
+    return (r, "")
+end
+
+pub fn fsync(fd: int) -> err is
+    return to_err(__builtin_posix_fsync(fd))
+end
+
+pub fn flock(fd: int, op: int) -> err is
+    return to_err(__builtin_posix_flock(fd, op))
+end
+
+pub fn unlink(path: string) -> err is
+    return to_err(__builtin_posix_unlink(path))
+end
+
+pub fn rename(from: string, to: string) -> err is
+    return to_err(__builtin_posix_rename(from, to))
+end
+
+pub fn mkdir(path: string, mode: int) -> err is
+    return to_err(__builtin_posix_mkdir(path, mode))
+end
+
+pub fn file_size(path: string) -> (int, err) is
+    let r: int = __builtin_posix_stat_size(path)
+    if r < 0 is return (0, to_err(r)) end
+    return (r, "")
+end
+
+;; ── lock files ───────────────────────────────────────────────────────────────
+;; Take a lock by exclusively creating `path` and writing our pid into it. A lock left behind by a process that is no
+;; longer running is reclaimed. Returns err "locked by pid N" while somebody else holds it. Release with `unlock_file`.
+pub fn lock_file(path: string) -> err is
+    let (fd, e) = create_exclusive(path, 420)
+    if e == "" is
+        defer close(fd)
+        let (_n, we) = write(fd, to_string(getpid()))
+        return we
     end
-    return strings_trim(out)
-end
-
-;; Returns the parsed element; ignores everything after its closing tag
-;; (only the first top-level element is parsed — matching `parse`'s
-;; "single root" contract).
-fn parse_element(s: string, depth: int) -> Element is
-    let t = strings_trim(s)
-    if t.len() == 0 || t[0..1] != "<" is return Element { tag: "", text: "", children: [] } end
-    let tag_end = __builtin_str_index_of(t, ">")
-    if tag_end < 0 is return Element { tag: "", text: "", children: [] } end
-    let mut open_inner = t[1..tag_end]
-    let self_closing = open_inner.len() > 0 && open_inner[open_inner.len()-1..open_inner.len()] == "/"
-    if self_closing is open_inner = open_inner[0..open_inner.len()-1] end
-    let tag = first_word(strings_trim(open_inner))
-    if self_closing is
-        return Element { tag: tag, text: "", children: [] }
+    let (held, re) = read_pid(path)
+    if re == "" && held > 0 && !alive(held) is
+        let ue: err = unlink(path)
+        if ue == "" is return lock_file(path) end
     end
-    let close_tag = "</" + tag + ">"
-    let body_start = tag_end + 1
-    let close_pos = find_matching_close(t, tag, body_start)
-    if close_pos < 0 is return Element { tag: tag, text: "", children: [] } end
-    let body = t[body_start..close_pos]
-    return Element { tag: tag, text: extract_text(body), children: extract_children(body) }
+    if re == "" && held > 0 is return "locked by pid " + to_string(held) end
+    return e
 end
 
-fn first_word(s: string) -> string is
-    let mut i = 0
-    while i < s.len() && s[i..i+1] != " " is i += 1 end
-    return s[0..i]
+pub fn unlock_file(path: string) -> err is
+    return unlink(path)
 end
 
-;; Naively finds the closing tag matching depth-0 nesting of same-named
-;; tags — a real gap for documents with many same-named nested siblings
-;; deep in the tree, but correct for the common shallow case.
-fn find_matching_close(s: string, tag: string, from: int) -> int is
-    let open_tag = "<" + tag
-    let close_tag = "</" + tag + ">"
-    let mut depth = 1
-    let mut pos = from
-    while pos < s.len() is
-        let next_open = index_of_from(s, open_tag, pos)
-        let next_close = index_of_from(s, close_tag, pos)
-        if next_close < 0 is return -1 end
-        if next_open >= 0 && next_open < next_close is
-            depth += 1
-            pos = next_open + open_tag.len()
-        else is
-            depth -= 1
-            if depth == 0 is return next_close end
-            pos = next_close + close_tag.len()
-        end
-    end
-    return -1
+fn read_pid(path: string) -> (int, err) is
+    let (fd, e) = open(path, O_RDONLY, 0)
+    if e != "" is return (0, e) end
+    defer close(fd)
+    let (s, re) = read(fd, 32)
+    if re != "" is return (0, re) end
+    return (to_int(s), "")
 end
-
-fn index_of_from(s: string, needle: string, from: int) -> int is
-    if from >= s.len() is return -1 end
-    let rel = __builtin_str_index_of(s[from..s.len()], needle)
-    if rel < 0 is return -1 end
-    return from + rel
-end
-
-fn extract_text(body: string) -> string is
-    let t = strings_trim(body)
-    if t.len() == 0 || t[0..1] != "<" is return decode_entities(t) end
-    return ""
-end
-
-fn extract_children(body: string) -> [Element] is
-    let mut children: [Element] = []
-    let mut rest = strings_trim(body)
-    while rest.len() > 0 && rest[0..1] == "<" is
-        let el = parse_element(rest, 0)
-        if el.tag == "" is break end
-        children.push(el)
-        let close_tag = "</" + el.tag + ">"
-        let pos = __builtin_str_index_of(rest, close_tag)
-        if pos < 0 is break end
-        rest = strings_trim(rest[pos + close_tag.len()..rest.len()])
-    end
-    return children
-end
-
-fn decode_entities(s: string) -> string is
-    let mut out = s
-    out = __builtin_str_replace_all(out, "&lt;", "<")
-    out = __builtin_str_replace_all(out, "&gt;", ">")
-    out = __builtin_str_replace_all(out, "&quot;", "\"")
-    out = __builtin_str_replace_all(out, "&apos;", "'")
-    out = __builtin_str_replace_all(out, "&amp;", "&")
-    return out
-end
-
-pub fn find_child(el: Element, tag: string) -> Element is
-    let mut i = 0
-    while i < el.children.len() is
-        if el.children[i].tag == tag is return el.children[i] end
-        i += 1
-    end
-    return Element { tag: "", text: "", children: [] }
-end
-
-pub fn find_all(el: Element, tag: string) -> [Element] is
-    let mut out: [Element] = []
-    let mut i = 0
-    while i < el.children.len() is
-        if el.children[i].tag == tag is out.push(el.children[i]) end
-        i += 1
-    end
-    return out
-end
-
-fn strings_trim(s: string) -> string is return __builtin_str_trim(s) end
