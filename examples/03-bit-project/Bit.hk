@@ -10,7 +10,7 @@
 !   toolchain : minimum H#  — `h# --version` must report this or NEWER (older = error)
 [edition]
 -> edition   => 2026
--> toolchain => 0.9
+-> toolchain => 1.0
 
 [layout]
 -> src => src
