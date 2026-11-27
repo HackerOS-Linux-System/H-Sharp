@@ -1,0 +1,45 @@
+use "std -> test" from "test"
+use "bit -> hlib" from "hlib"
+
+;; The toolchain talks to .hlib archives through the `hlib` library from bit.io (`use "bit -> hlib"`).
+;; Checks the pieces the compiler relies on: static_lib artifacts with their link libs, facade api/owner on exports,
+;; and the `cstr` ABI type used for H# strings.
+
+#[test]
+fn test_exports_roundtrip_with_facade_fields() is
+    let e: hlib_manifest::Export = hlib_manifest::Export { name: "Counter_next", kind: "function", signature: "fn next(c: Counter) -> string", params: ["opaque:Counter", "cstr"], returns: "cstr", generic: false, is_macro: false, api: "ffi_Counter_next", owner: "Counter" }
+    match hlib::parse_exports_text(hlib::exports_json([e])) is
+        option::Result::Ok(xs) => is
+            test::assert_eq(xs.len(), 1)
+            test::assert_true(xs[0].api == "ffi_Counter_next")
+            test::assert_true(xs[0].owner == "Counter")
+            test::assert_true(xs[0].returns == "cstr")
+            test::assert_true(xs[0].params[1] == "cstr")
+        end
+        option::Result::Err(err) => is test::fail(hlib::error_text(err)) end
+    end
+end
+
+#[test]
+fn test_bad_abi_type_is_rejected() is
+    let e: hlib_manifest::Export = hlib_manifest::Export { name: "f", kind: "function", signature: "fn f()", params: ["wat"], returns: "void", generic: false, is_macro: false, api: "", owner: "" }
+    match hlib::parse_exports_text(hlib::exports_json([e])) is
+        option::Result::Ok(_) => is test::fail("an unknown ABI type must be rejected") end
+        option::Result::Err(_) => is end
+    end
+end
+
+#[test]
+fn test_static_lib_artifact() is
+    match hlib_build::builder_new("sl", "1.0.0", "hsharp") is
+        option::Result::Err(e) => is test::fail(hlib::error_text(e)) end
+        option::Result::Ok(b) => is
+            match hlib::add_static_lib(b, "x86_64-unknown-linux-gnu", hlib::buf_from_str("!<arch>"), ["m", "pthread"]) is
+                option::Result::Err(e) => is test::fail(hlib::error_text(e)) end
+                option::Result::Ok(_) => is end
+            end
+            test::assert_true(b.artifacts[0].kind == "static_lib")
+            test::assert_eq(b.artifacts[0].link_libs.len(), 2)
+        end
+    end
+end
