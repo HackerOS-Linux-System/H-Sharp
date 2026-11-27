@@ -1,5 +1,5 @@
 # ![H# - Programming Language for HackerOS.](https://github.com/HackerOS-Linux-System/H-Sharp/blob/main/images/logo.png)
-# H# Language — v0.9
+# H# Language — v1.0
 
 **H#** (H-Sharp) to kompilowany język programowania pisany z myślą o HackerOS — bezpieczny, ekstremalnie szybki, z natywnym wsparciem dla cybersecurity, systemów i narzędzi CLI.
 
@@ -20,13 +20,28 @@ end
 
 ### HackerOS
 ```bash
-hacker unpack h#          # kompilator + interpreter
+hacker unpack h#          # kompilator H# (backend C++)
+hacker unpack h#-utils    # biblioteka standardowa
 ```
 
-### Z kodu źródłowego (wymaga LLVM 21 + Rust 1.85+)
+### Dowolny Linux
 ```bash
-LLVM_SYS_210_PREFIX=/usr/lib/llvm-21 cargo build --release
+sudo curl -L https://github.com/HackerOS-Linux-System/H-Sharp/releases/download/v1.0/hsharp -o /usr/bin/h#
+sudo chmod a+x /usr/bin/h#
 ```
+Biblioteka standardowa (`std/`) trafia do `/usr/lib/HackerOS/H#/std`; skrypt: `install-remove/Every-Linux/install.sh`.
+
+### Z kodu źródłowego
+Kompilator jest napisany w H# i buduje się sam (bootstrap), potrzebuje istniejącego `h#` w `PATH`, `bit` oraz `g++`:
+```bash
+bit build                                    # buduje workspace (parser, typecheck, compiler, cli, lsp, runtime)
+python3 tools/gen_runtime_embed.py           # po zmianie source-code/compiler/runtime: odśwież osadzony runtime
+```
+Wymagane pakiety systemowe: `libzstd-dev`, `libsodium-dev`, `libsqlite3-dev`. Przy pracy nad runtime możesz wskazać katalog
+źródłowy zmienną `HSHARP_RUNTIME_DIR=source-code/compiler/runtime`.
+
+Obsługa archiwów `.hlib` nie jest zaimplementowana w tym repozytorium: `source-code/hlib` to cienki most (zob. jego `README.md`),
+który przez `use "bit -> hlib"` (zależność `-> hlib => newest` w jego `Bit.hk`) wywołuje bibliotekę `hlib` z bit.io. Kompilator i `h# lib` wołają tylko ten most.
 
 ---
 
@@ -34,16 +49,18 @@ LLVM_SYS_210_PREFIX=/usr/lib/llvm-21 cargo build --release
 
 | Narzędzie | Opis | Backend |
 |-----------|------|---------|
-| `h#` | Kompilator + interpreter CLI | LLVM 21 (release) / interpreter (preview) |
-| `hhc` | Kompilator | Na bazie gcc |
+| `h#` | Kompilator + CLI | C++ (g++), statyczne binarki (musl), cross-compilation |
+| `bit` | Menedżer projektów i bibliotek | — |
+
+Interpretera nie ma: `h# run` kompiluje plik do tymczasowej binarki i od razu ją uruchamia.
 
 ### Komendy
 
 ```bash
-# Interpreter — natychmiastowe uruchomienie
-h# preview src/main.h#
+# Kompilacja i uruchomienie
+h# run src/main.h#
 
-# Kompilacja LLVM — domyślnie binarka natywna
+# Natywna binarka
 h# compile src/main.h#
 h# compile src/main.h# --release -o myapp
 h# compile src/main.h# --target linux-aarch64
@@ -58,15 +75,29 @@ h# compile src/main.h# --emit lib    # -> archiwum statyczne .a
 h# check src/main.h#
 h# check a.h# b.h# c.h#
 
-# Nowy projekt
+# Testy (#[test])
+h# test tests/main_test.h#
+
+# Nowy projekt (domyślnie edycja 2027)
 h# new myapp
 h# new myapp --template cybersec
 h# new myapp --template web
 h# new myapp --template tui
 h# new myapp --template lib
 
-# Dostępne targety
+# Edycje, cele, archiwa .hlib
+h# editions
 h# targets
+h# lib build src/lib.h# -o lib.hlib --lib-version 1.0.0
+```
+
+### Testy
+
+`h# test plik.h#` kompiluje plik i uruchamia każdą funkcję `#[test]`. Raport ma jedną linię na test
+(`test nazwa ... ok`) i podsumowanie `test result: ok. N run; 0 failed; 0 skipped`. Testy bibliotek, które plik importuje,
+są dołączane do raportu. Uwaga: `assert_eq` na napisach z różnych źródeł może porównywać adresy — dla napisów użyj
+`assert_true(a == b)`.
+
 ---
 
 ## Składnia H#
@@ -79,7 +110,7 @@ h# targets
 ;; Import
 use "std -> io"           from "io"
 use "std -> crypto"       from "crypto"
-use "std -> net_http"     from "http"
+use "std -> net_http"       from "http"    ;; klient (get/post/put/delete/request, nagłówki) + serwer (new_server, route, bind, serve) [2027]
 use "std -> json"         from "json"
 use "python -> numpy"     from "np"
 use "github.com/u/repo"   from "repo"
@@ -154,7 +185,7 @@ impl Point : Printable is
     end
 end
 
-;; Closures (read-only capture; see Known Limitations for mutable capture)
+;; Closures (także zwracane z funkcji; zmienne `let mut` przypisywane w closure są współdzielone)
 let double = |x: int| -> int is x * 2 end
 let sum = arr.iter().map(|x| x * 2).filter(|x| x > 4).collect()
 
@@ -249,28 +280,81 @@ end
 **Edycja** to nazwana migawka składni i reguł języka, wybierana **osobno dla każdego pliku**:
 
 ```hsharp
-using "2026"
+using "2027"
 
 fn main() is
-    write("Hello from H# 2026")
+    defer writeln("koniec")
+    writeln("Hello from H# 2027")
 end
 ```
 
-Dziś istnieje tylko `2026` (obecna składnia); mechanizm jest gotowy na kolejne.
+Istnieją dwie edycje: **2026** (domyślna) i **2027**.
 
-- **Brak `using` = najnowsza edycja** znana kompilatorowi — stare pliki kompilują się bez zmian.
+| Obszar | 2026 | 2027 |
+|--------|------|------|
+| Wypisywanie z nową linią | `println(x)` (i `write(x)`) | `writeln(x)` (`println` jest błędem) |
+| Wypisywanie bez nowej linii | `print(x)` | `write(x)` (i `print(x)`) — **`write` przestaje dopisywać nową linię** |
+| Wypisywanie na stderr | — | `ewrite(x)` |
+| Sprzątanie zasobów | ręczne zwalnianie przy każdym `return` | `defer` (wykonuje się przy wyjściu z bloku, w odwrotnej kolejności) |
+| Zwracanie błędów | struktury z polem błędu | krotki `(T, err)` (`err` to alias `string`, `""` = brak błędu) i operator `?` |
+| Sprzątanie tylko przy błędzie | ręczne `if` przy każdym `return` | `errdefer` |
+| Współbieżność | `async fn` | `std -> conc`: grupy zadań, kanały, `select`, timeouty, anulowanie |
+| https | — | `https://` w kliencie HTTP (OpenSSL ładowany w czasie działania, weryfikacja domyślnie) |
+| Operacje systemowe | `proc::shell` (proces `sh`) | `use "std -> posix"`: natywne `kill`, `open` z `O_EXCL`, `flock`, `lock_file` |
+
+Nowe konstrukcje w starszym pliku, i nazwy usunięte w nowszej edycji, są błędem kompilacji z informacją o edycji:
+
+```
+error: the `defer` statement was introduced in edition "2027" and is not available in edition "2026"
+  help: write `using "2027"` (or newer) at the top of the file, or pass `--edition 2027` ...
+error: `println` is not available in edition "2027" — edition "2027" replaced it with `writeln`
+  help: use `writeln` instead, or declare `using "2026"` at the top of the file to keep the old name
+```
+
+- **Brak `using` = edycja 2026**, nie najnowsza — stary kod kompiluje się bez zmian po aktualizacji kompilatora.
+  Nowe projekty z `h# new` startują w 2027.
 - **Każdy plik żyje we własnej edycji**: `main.h#`, pliki `mod`, biblioteki `bit` / `hlib` / `workspace` mogą
-  być napisane w starszej lub nowszej edycji niż plik, który je importuje. Edycje nigdy nie „przeciekają”.
-- Nieznana edycja (np. `using "2099"`) to twardy błąd z podpowiedzią (też w pliku `mod`);
+  być napisane w starszej lub nowszej edycji niż plik, który je importuje. Edycje nigdy nie przeciekają.
+- Nieznana edycja (np. `using "2099"`) to twardy błąd z podpowiedzią;
   `using` musi być jedno, przed pierwszym elementem (`fn`/`struct`/…).
 - Domyślna edycja dla plików bez `using` (od najwyższego priorytetu):
-  `--edition <rok>` → `HSHARP_EDITION=<rok>` → `Bit.hk` `[edition]` → najnowsza.
-- Biblioteka z własnym `Bit.hk` używa **własnego** `[edition]`; `std` zawsze ma edycję, w której powstał;
+  `--edition <rok>` → `HSHARP_EDITION=<rok>` → `Bit.hk` `[edition]` → 2026.
+- Biblioteka z własnym `Bit.hk` używa **własnego** `[edition]`; `std` ma edycję pliku (moduły `posix` i `net_http` są w 2027);
   `.hlib` zapisuje edycję w manifeście (`h# lib inspect`).
+- Własna funkcja o nazwie `println`/`ewrite`/`err` w Twoim pliku nie jest mylona z wbudowaną.
+- `writeln` i `ewrite` istnieją od 2027: w pliku 2026 `writeln` jest błędem (wcześniej działało jako nieudokumentowany alias).
+
+### Operator `?`, `errdefer`, `h# fix`
+
+```hsharp
+using "2027"
+
+fn calc(a: int, b: int) -> (int, err) is
+    let x = div(a, b)?          ;; błąd => return (0, <błąd>)
+    check(x)?                   ;; funkcja zwracająca err: instrukcja bez wartości
+    return (x * 2, "")
+end
+
+fn write_atomic(path: string, data: string) -> err is
+    let tmp = path + ".tmp"
+    errdefer posix::unlink(tmp)  ;; tylko gdy funkcja zwróci błąd
+    ...
+end
+```
+
+`?` działa w funkcji zwracającej `(T, err)` lub `err` (jako inicjalizator `let` albo samodzielna instrukcja); pierwsza część wyniku
+dostaje wartość zerową dla `int`/`f64`/`bool`/`string`/`err`. `errdefer` wymaga takiej funkcji i nie działa w closure.
+
+Migracja istniejącego kodu: **`h# fix --edition 2027`** przepisuje `println(`→`writeln(`, `write(`→`writeln(` (żeby wynik programu
+został ten sam — w 2027 `write` nie dopisuje nowej linii), `proc::shell("kill -9 " + …)`→`posix::kill(…, posix::SIGKILL)`, ustawia
+`using "2027"` i `[edition]` w `Bit.hk`. Działa na tokenach (nie rusza napisów, komentarzy ani Twoich funkcji o tych nazwach),
+jest idempotentne; `--dry-run` pokazuje zmiany, `--check` zwraca kod 1, gdy coś by się zmieniło.
 
 ```bash
+h# fix --edition 2027 --dry-run
+h# fix --edition 2027
 h# editions                          # lista edycji + skąd pochodzi domyślna
-h# preview main.h# --edition 2026    # flaga działa przy każdej komendzie (compile, check, preview, lib build…)
+h# run main.h# --edition 2027        # flaga działa przy każdej komendzie (compile, check, run, lib build)
 h# compile main.h# --verbose         # pokazuje edycję każdego pliku; ostrzega, gdy build miesza edycje
 ```
 
@@ -278,8 +362,10 @@ W `Bit.hk` (sekcja tylko dla `lang => h#`, dla `hl`/`hs` ignorowana z ostrzeżen
 
 ```
 [edition]
--> edition   => 2026     ;; domyślna edycja plików bez `using`
--> toolchain => 0.9      ;; minimalna wersja H#: `h# --version` ≥ 0.9 — nowsza OK, starsza = błąd
+-> edition   => 2027     ;; domyślna edycja plików bez `using`
+
+[package]
+-> toolchain => 1.0      ;; minimalna wersja H#: `h# --version` ≥ 1.0, starsza = błąd
 ```
 
 Przykłady: [`examples/editions/`](examples/editions/README.md).
@@ -333,7 +419,7 @@ z gotową listą (patrz README bita). Testy: `tests/parser/conditional_test.h#`.
 
 ---
 
-## Standard Library (84 modułów)
+## Standard Library (87 modułów)
 
 ```hsharp
 use "std -> io"             from "io"      ;; read_line, write
@@ -347,12 +433,12 @@ use "std -> math_ext"       from "mx"      ;; mean, median, std_dev
 use "std -> strings"        from "str"     ;; trim, split, join, replace
 use "std -> fs"             from "fs"      ;; read, write, mkdir, exists
 use "std -> path"           from "path"    ;; join, parent, stem, ext
-use "std -> net_tcp"        from "tcp"     ;; connect, listen, recv, send
+use "std -> net_tcp"        from "tcp"     ;; connect, listen, accept, accept_timeout, try_recv, send, set_timeout
 use "std -> net_udp"        from "udp"     ;; bind, send_to, recv_from
-use "std -> net_http"       from "http"    ;; get, post, put, delete, listen
-use "std -> net_dns"        from "dns"     ;; resolve, lookup_mx, lookup_ptr
+use "std -> net_http"       from "http"    ;; klient (get/post/put/delete/request, nagłówki) + serwer (new_server, route, bind, serve) [2027]
+use "std -> net_dns"        from "dns"     ;; resolve, resolve_all, reverse_lookup, mx, txt, ns, cname, query_server (protokół DNS po UDP)
 use "std -> net_ssh"        from "ssh"     ;; connect, exec_ssh, sftp
-use "std -> net_ip"         from "ip"      ;; parse_ip, is_private, cidr_match
+use "std -> net_ip"         from "ip"      ;; is_ipv4/is_ipv6 (inet_pton), normalize_ipv6, is_private, cidr_match, public_ip
 use "std -> os"             from "os"      ;; platform, hostname, username
 use "std -> env"            from "env"     ;; get, set, args, home
 use "std -> sys"            from "sys"     ;; cpu_count, memory_total, uptime
@@ -367,7 +453,7 @@ use "std -> regex"          from "re"      ;; is_match, find, replace, split
 use "std -> collections"    from "col"     ;; HashMap, HashSet, Queue, Stack
 use "std -> sort"           from "sort"    ;; sort_ints, sort_by, binary_search
 use "std -> iter"           from "iter"    ;; map, filter, reduce, zip, chain
-use "std -> hash"           from "hash"    ;; fnv1a, murmur3, crc32, blake3
+use "std -> hash"           from "hash"    ;; fnv1a, fnv1a_64, murmur3, xxh32, crc32
 use "std -> mem"            from "mem"     ;; alloc, free_ptr, copy_mem
 use "std -> sync"           from "sync"    ;; Mutex, RwLock, Channel, atomic
 use "std -> async_"         from "async"   ;; spawn, await, select, timeout
@@ -384,7 +470,7 @@ use "std -> db"             from "db"      ;; sqlite_open, pg_connect, query
 use "std -> sqlite"         from "sqlite"  ;; open, exec, query, close
 use "std -> postgres"       from "pg"      ;; connect, query, transaction
 use "std -> redis"          from "redis"   ;; connect, get, set, expire
-use "std -> uuid"           from "uuid"    ;; v4, v5, is_valid, parse
+use "std -> uuid"           from "uuid"    ;; v4, v5 (SHA-1, deterministyczne), is_valid
 use "std -> config"         from "cfg"     ;; load, get, get_int, get_bool
 use "std -> cli"            from "cli"     ;; ArgParser, Flag, prompt
 use "std -> term"           from "term"    ;; width, height, read_key, clear
@@ -393,7 +479,7 @@ use "std -> archive"        from "arc"     ;; tar_create, zip_extract, gz
 use "std -> container"      from "ctr"     ;; pull, run, exec_container, stop
 use "std -> cron"           from "cron"    ;; new_job, run_job, parse_expr
 use "std -> gtk"            from "gtk"     ;; GTK4 GUI (HackerOS)
-use "std -> http"           from "http"    ;; HTTP/1.1 client
+use "std -> http"           from "http"    ;; klient HTTP/1.1 i https: request, get/post/put/delete (+ _full), nagłówki, chunked, przekierowania, tls_ca/tls_insecure
 use "std -> websocket"      from "ws"      ;; connect, send, on_message
 use "std -> grpc"           from "grpc"    ;; channel, call, stream
 use "std -> graphql"        from "gql"     ;; query, mutation, subscribe
@@ -403,10 +489,10 @@ use "std -> pubsub"         from "pubsub"  ;; publish, subscribe, channel
 use "std -> rate_limit"     from "rl"      ;; new, check, reset
 use "std -> cache"          from "cache"   ;; get, set, ttl, invalidate
 use "std -> image"          from "img"     ;; load, resize, save, convert
-use "std -> audio"          from "audio"   ;; load, play, record, convert
+use "std -> audio"          from "audio"   ;; load, to_wav, play/stop (paplay/aplay/afplay/ffplay), try_to_mp3 (lame/ffmpeg)
 use "std -> pdf_gen"        from "pdf"     ;; create, add_page, add_text
 use "std -> template"       from "tpl"     ;; render, compile, from_file
-use "std -> diff"           from "diff"    ;; unified, patch, apply
+use "std -> diff"           from "diff"    ;; diff_lines, diff_chars, patch, patch_checked
 use "std -> money"          from "money"   ;; parse, add, format, convert
 use "std -> msgpack"        from "mp"      ;; encode, decode
 use "std -> protobuf"       from "proto"   ;; encode, decode, from_schema
@@ -459,6 +545,9 @@ Pisanie testów:
 
 ```hsharp
 use "std -> test" from "test"
+use "std -> posix"          from "posix"   ;; kill, open (O_EXCL), read, write, flock, lock_file  [tylko edycja 2027]
+use "std -> conc"           from "conc"    ;; group/spawn/join_timeout/cancel, chan/send/recv, select, scope, with_timeout  [edycja 2027]
+use "std -> num"            from "num"     ;; wrapping_*, checked_* -> (int, string), u32: add_u32, rotl32, ...
 
 #[test]
 fn test_arithmetic() is
