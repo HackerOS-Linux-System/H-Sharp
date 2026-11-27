@@ -23,6 +23,10 @@ pub fn gen_fn(g: cg::Gen, f: ast::Node, gens: [string]) -> string is
     g.cur_mode = f.kids[6].text
     if g.cur_mode == "Safety" is g.drop_names = drops::candidates(f) end
     g.cur_fn = f.text
+    let bn_set: map::Set<string> = map::Set::new()
+    box_scan(f, bn_set)
+    g.box_names = bn_set
+    g.has_errdefer = has_errdefer_scan(f.kids[4])
     let file: string = cg::replace_all(f.fl, "\\", "/")
     g.cur_fn_is_std = cg::has_sub(file, "/std/") || cg::has_suffix(file, "std")
     cg::push_scope(g)
@@ -32,6 +36,7 @@ pub fn gen_fn(g: cg::Gen, f: ast::Node, gens: [string]) -> string is
     end
     let ret: string = cg::ret_ty(g, f.kids[3])
     let mut body: string = "    using hs_ret_t = {ret};\n"
+    if g.has_errdefer is body = body + "    bool __hs_err_exit = false;\n" end
     if g.cur_mode == "Arena" is body = body + "    hs::ArenaScope _fn_arena(0, 1048576);\n" end
     g.depth = 0
     let stmts_n: [ast::Node] = f.kids[4].kids
@@ -144,7 +149,15 @@ fn let_stmt(g: cg::Gen, s: ast::Node) -> string is
     end
     let c: string = cg::declare(g, name, t)
     let mut out: string = ""
-    if has_rhs is
+    if s.kids[0].text == "true" && g.box_names.has(name) is
+        if has_rhs is
+            out = "    {decl_ty} {c}__v = {rhs};\n"
+        else
+            out = "    {decl_ty} {c}__v{{}};\n"
+        end
+        out = out + "    auto {c}__box = std::make_shared<std::decay_t<decltype({c}__v)>>(std::move({c}__v));\n    auto& {c} = *{c}__box;\n"
+        g.boxed.add(c)
+    elsif has_rhs is
         out = "    {decl_ty} {c} = {rhs};\n"
     else
         out = "    {decl_ty} {c}{{}};\n"
@@ -181,6 +194,7 @@ fn ret_stmt(g: cg::Gen, e: ast::Node) -> string is
     let rt: ast::Node = g.cur_ret
     let mut v: string = expr_h(g, e, rt)
     if g.cur_mode == "Arena" is v = "hs::arena_escape(" + v + ")" end
+    if g.has_errdefer is return "    {{ hs_ret_t __hs_r = {v}; __hs_err_exit = hs::is_err_exit(__hs_r); return __hs_r; }}\n" end
     if e.tag == "Ident" is
         if cg::in_list(g.arc_tracked, e.text) is
             let c: string = cg::lookup(g, e.text)
@@ -968,6 +982,39 @@ fn collect_mutations(body: [ast::Node], a: map::Set<string>, l: map::Set<string>
     end
 end
 
+;; ── closures that mutate captured variables ───────────────────────────────────
+;; A closure used to capture an assigned variable by C++ reference (`[&n]`): fine while the closure dies with its
+;; creator, a dangling reference (crash) once it is returned or stored. `let mut` variables that some closure assigns
+;; are therefore declared as a shared heap box (`std::shared_ptr`) and every closure that mentions them keeps the box
+;; alive and refers to its contents, so the creator and all closures see one variable for as long as any of them lives.
+fn has_errdefer_scan(n: ast::Node) -> bool is
+    if n.tag == "Let" && n.text.len() > 11 && n.text[0..11] == "__errdefer_" is return true end
+    if n.tag == "Closure" is return false end
+    for k in n.kids is
+        if has_errdefer_scan(k) is return true end
+    end
+    return false
+end
+
+fn box_scan(n: ast::Node, out: map::Set<string>) is
+    if n.tag == "Closure" is
+        let assigned: map::Set<string> = map::Set::new()
+        let local: map::Set<string> = map::Set::new()
+        for p in n.kids[0].kids is local.add(p.text) end
+        collect_mutations(n.kids[2].kids, assigned, local)
+        for a in assigned.items() is
+            if !local.has(a) is out.add(a) end
+        end
+    end
+    for k in n.kids is box_scan(k, out) end
+end
+
+fn idents_of(n: ast::Node, out: map::Set<string>) is
+    if n.tag == "Ident" is out.add(n.text) end
+    for k in n.kids is idents_of(k, out) end
+end
+
+
 fn closure(g: cg::Gen, e: ast::Node) -> string is
     let params: [ast::Node] = e.kids[0].kids
     let ret: ast::Node = e.kids[1]
@@ -989,15 +1036,37 @@ fn closure(g: cg::Gen, e: ast::Node) -> string is
         if uniq.len() == 0 || uniq[uniq.len() - 1] != c is uniq.push(c) end
     end
     let mut capture: string = "="
-    if uniq.len() > 0 is
-        let mut rs: [string] = []
-        for c in uniq is rs.push("&" + c) end
-        capture = "=, " + cg::jc(rs)
+    let mut rs: [string] = []
+    let mut boxed_done: map::Set<string> = map::Set::new()
+    for c in uniq is
+        if g.boxed.has(c) is
+            rs.push("&" + c + " = *" + c + "__box")
+            rs.push(c + "__keep = " + c + "__box")
+            boxed_done.add(c)
+        else
+            rs.push("&" + c)
+        end
     end
+    ;; boxed variables that the closure only reads still have to be shared (not copied at creation time)
+    let used: map::Set<string> = map::Set::new()
+    for s in body is idents_of(s, used) end
+    for n in cg::sort_strs(used.items()) is
+        if !local.has(n) is
+            let c: string = cg::lookup(g, n)
+            if c != "" && g.boxed.has(c) && !boxed_done.has(c) is
+                rs.push("&" + c + " = *" + c + "__box")
+                rs.push(c + "__keep = " + c + "__box")
+                boxed_done.add(c)
+            end
+        end
+    end
+    if rs.len() > 0 is capture = "=, " + cg::jc(rs) end
     let saved_ret: ast::Node = g.cur_ret
     let saved_mode: string = g.cur_mode
     let saved_depth: int = g.depth
     g.cur_ret = ret
+    let saved_errdefer: bool = g.has_errdefer
+    g.has_errdefer = false
     cg::push_scope(g)
     let mut ps: [string] = []
     for p in params is
@@ -1037,6 +1106,7 @@ fn closure(g: cg::Gen, e: ast::Node) -> string is
     if !done is b = b + stmts(g, body) end
     cg::pop_scope(g)
     g.cur_ret = saved_ret
+    g.has_errdefer = saved_errdefer
     g.cur_mode = saved_mode
     g.depth = saved_depth
     let mut arrow: string = ""
@@ -1185,6 +1255,7 @@ fn call_named_h(g: cg::Gen, n: string, args: [ast::Node], hint: ast::Node, at: a
         let r: string = cg::resolve_builtin_c(g, n)
         g.used_builtins.add(r)
         let a: string = args_with_hints(g, args, [], [])
+        if r == "errdefer_guard" is return "hs_b_errdefer_guard(&__hs_err_exit, {a})" end
         return "hs_b_{r}({a})"
     end
     cg::fail_at(g, at, "undefined fn: {n}")
