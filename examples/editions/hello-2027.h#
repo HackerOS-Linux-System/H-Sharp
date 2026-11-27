@@ -1,0 +1,16 @@
+using "2027"
+
+;; Edition 2027: `writeln` replaces `println`, `ewrite` prints to stderr, `defer` cleans up on every exit,
+;; and errors travel as `(T, err)` tuples.
+fn divide(a: int, b: int) -> (int, err) is
+    if b == 0 is return (0, "division by zero") end
+    return (a / b, "")
+end
+
+fn main() is
+    defer writeln("bye")
+    let (q, e) = divide(84, 2)
+    writeln("84 / 2 = " + to_string(q))
+    let (_x, e2) = divide(1, 0)
+    if e2 != "" is ewrite("error: " + e2) end
+end
