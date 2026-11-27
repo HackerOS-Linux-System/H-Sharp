@@ -32,7 +32,7 @@ fn eprint(s: string) is
     fflush(f)
 end
 
-fn version() -> string is return "0.9.0" end
+fn version() -> string is return "1.0.0" end
 
 ;; ── terminal colours (the `colors` library through cli_style.h#; only on a terminal, never with NO_COLOR) ──
 fn color_on() -> bool is
@@ -190,8 +190,13 @@ fn delegate(args: [string], edition_flag: string) is
 end
 
 ;; ── editions (edition_cmd.rs) ─────────────────────────────────────────────────
-fn latest_edition() -> string is return "2026" end
-fn edition_summary() -> string is
+fn latest_edition() -> string is return "2027" end
+;; edition of a file that declares none and is not told otherwise: kept at 2026 so code written before 2027 compiles unchanged
+fn default_edition_s() -> string is return "2026" end
+fn edition_summary(year: string) -> string is
+    if year == "2027" is
+        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), native `use \"std -> posix\"`"
+    end
     return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `@: mode`, hlib/bit/workspace imports"
 end
 
@@ -204,11 +209,11 @@ fn edition_error(raw: string) -> string is
         if byte_at(t, i) < 48 || byte_at(t, i) > 57 is digits = false end
         i += 1
     end
-    let supported: string = "supported editions: " + latest_edition()
+    let supported: string = "supported editions: 2026, 2027"
     if !digits is
         return "invalid edition `" + raw + "` in `using` declaration (expected a four-digit year, e.g. \"" + latest_edition() + "\")\n  hint: write it as `using \"" + latest_edition() + "\"`; " + supported
     end
-    if t == latest_edition() is return "" end
+    if t == "2026" || t == "2027" is return "" end
     if to_int(t) > to_int(latest_edition()) is
         return "edition \"" + t + "\" is newer than this H# toolchain (v" + version() + ") understands\n  hint: upgrade H# (`hsharp --version` shows v" + version() + "), or change the file to `using \"" + latest_edition() + "\"`; this file was written for edition " + t + "; " + supported
     end
@@ -314,7 +319,7 @@ fn describe_source(s: string) -> string is
     if s == "flag" is return "--edition flag" end
     if s == "env" is return "HSHARP_EDITION" end
     if s == "bit" is return "Bit.hk [edition]" end
-    return "newest known edition"
+    return "the default edition (files that declare nothing stay on 2026)"
 end
 
 fn resolve_edition(flag: string, envv: string, anchor: string) -> EditionInfo is
@@ -345,18 +350,21 @@ fn resolve_edition(flag: string, envv: string, anchor: string) -> EditionInfo is
             end
         end
     end
-    return EditionInfo { edition: latest_edition(), source: "latest", err: "" }
+    return EditionInfo { edition: default_edition_s(), source: "default", err: "" }
 end
 
 fn cmd_editions(info: EditionInfo) is
     out_line(bold("Supported H# editions:"))
-    let mark: string = if latest_edition() == info.edition is "*" else " " end
-    out_line("  " + mark + " " + cyan_b(latest_edition()) + "  " + green("stable") + " (latest)  " + dim(edition_summary()))
+    for y in ["2027", "2026"] is
+        let mark: string = if y == info.edition is "*" else " " end
+        let tag: string = if y == latest_edition() is " (latest)" else " (default for files without `using`)" end
+        out_line("  " + mark + " " + cyan_b(y) + "  " + green("stable") + tag + "  " + dim(edition_summary(y)))
+    end
     out_line("")
     out_line("  " + bold("default for files without `using`:") + " " + cyan(info.edition) + "  " + dim("(from " + describe_source(info.source) + ")"))
-    out_line(dim("  pick one per file:      using \"2026\""))
-    out_line(dim("  pick one per run:       h# compile main.h# --edition 2026   (or HSHARP_EDITION=2026)"))
-    out_line(dim("  pick one per project:   Bit.hk  [edition] -> edition => 2026   (needs lang => h#)"))
+    out_line(dim("  pick one per file:      using \"2027\"  (or \"2026\")"))
+    out_line(dim("  pick one per run:       h# compile main.h# --edition 2027   (or HSHARP_EDITION=2027)"))
+    out_line(dim("  pick one per project:   Bit.hk  [edition] -> edition => 2027   (needs lang => h#)"))
 end
 
 ;; ── docs ──────────────────────────────────────────────────────────────────────
@@ -384,6 +392,94 @@ fn collect_sources() -> [string] is
         if (ends_with(p, ".h#") || ends_with(p, ".hsp") || ends_with(p, ".h-sharp")) && !starts_with(p, "./build") is out.push(p) end
     end
     return out
+end
+
+;; ── h# fix ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+fn project_edition_is_2027() -> bool is
+    if !fs::exists("Bit.hk") is return false end
+    for line in str_split(fs::read("Bit.hk"), "\n") is
+        let l: string = __builtin_str_trim(line)
+        if starts_with(l, "-> edition") && has_sub(l, "2027") is return true end
+    end
+    return false
+end
+
+fn has_sub(s: string, needle: string) -> bool is
+    return __builtin_str_index_of(s, needle) >= 0
+end
+
+fn fix_collect(paths: [string]) -> [string] is
+    if paths.len() == 0 is return collect_sources() end
+    let mut out: [string] = []
+    for p in paths is
+        if !fs::exists(p) is die("cannot read `" + p + "`: No such file or directory (os error 2)") end
+        if fs::is_dir(p) is
+            for f in fs::walk(p) is
+                if (ends_with(f, ".h#") || ends_with(f, ".hsp") || ends_with(f, ".h-sharp")) && !has_sub(f, "/build/") && !has_sub(f, "/cache/") && !has_sub(f, "/.bit/") is out.push(f) end
+            end
+        else
+            out.push(p)
+        end
+    end
+    return out
+end
+
+;; h# fix [--edition 2027] [--dry-run] [--check] [PATHS...] — move source files up to the newest edition
+fn cmd_fix(paths: [string], target: string, dry: bool, check: bool) -> int is
+    if target != "" && target != "2027" is
+        die("`h# fix` migrates to edition 2027 (got --edition " + target + ")")
+    end
+    let files: [string] = fix_collect(paths)
+    if files.len() == 0 is die("no .h# files found") end
+    let p27: bool = project_edition_is_2027()
+    let mut changed: int = 0
+    let mut untouched: int = 0
+    let mut n_println: int = 0
+    let mut n_write: int = 0
+    let mut n_kill: int = 0
+    let mut n_shell: int = 0
+    for path in files is
+        let src: string = fs::read(path)
+        let r: migrate::Report = migrate::migrate(src, p27)
+        if !r.changed is
+            untouched += 1
+            if r.skipped != "" && !has_sub(r.skipped, "already") is out_line(yellow_b("skipped:") + " " + path + " — " + r.skipped) end
+            continue
+        end
+        changed += 1
+        n_println += r.n_println
+        n_write += r.n_write
+        n_kill += r.n_kill
+        n_shell += r.n_shell_left
+        let mut what: [string] = []
+        if r.using_changed is what.push("using \"2027\"") end
+        if r.n_println > 0 is what.push("println→writeln ×" + to_string(r.n_println)) end
+        if r.n_write > 0 is what.push("write→writeln ×" + to_string(r.n_write)) end
+        if r.n_kill > 0 is what.push("proc::shell kill→posix::kill ×" + to_string(r.n_kill)) end
+        let verb: string = if dry || check is "would fix:" else "fixed:" end
+        out_line(green_b(verb) + " " + path + "  " + cli_join(what, ", "))
+        if !dry && !check is fs::write(path, r.out) end
+    end
+    ;; the project-wide default edition in Bit.hk
+    if paths.len() == 0 && fs::exists("Bit.hk") && !p27 is
+        let bit: string = fs::read("Bit.hk")
+        if has_sub(bit, "-> edition => 2026") is
+            if !dry && !check is fs::write("Bit.hk", replace(bit, "-> edition => 2026", "-> edition => 2027")) end
+            out_line(green_b(if dry || check is "would fix:" else "fixed:" end) + " Bit.hk  [edition] -> 2027")
+        end
+    end
+    out_line("")
+    let verb2: string = if dry || check is "would migrate" else "migrated" end
+    out_line(verb2 + " " + to_string(changed) + " file(s), " + to_string(untouched) + " left alone")
+    if n_write > 0 is
+        out_line(dim("note: in edition 2026 `write` printed a newline and in 2027 it does not; the " + to_string(n_write) + " `write(...)` call(s) became `writeln(...)` so the output stays the same."))
+    end
+    if n_shell > 0 is
+        out_line(dim("note: " + to_string(n_shell) + " other `proc::shell(...)` call(s) were not rewritten; see `std -> posix` for native replacements."))
+    end
+    if changed > 0 && !dry && !check is out_line(dim("next: run `h# check` to confirm the project builds under edition 2027.")) end
+    if check && changed > 0 is return 1 end
+    return 0
 end
 
 fn cmd_fmt(files: [string], check: bool) -> int is
@@ -419,7 +515,7 @@ end
 
 ;; ── new (new.rs) ──────────────────────────────────────────────────────────────
 fn json_str(s: string) -> string is
-    return hlib::jstr_pub(s)
+    return hlib::quote_json(s)
 end
 
 fn cmd_new(name: string, template: string) is
@@ -434,7 +530,7 @@ fn cmd_new(name: string, template: string) is
 
     let is_lib: bool = template == "lib"
     let mut bit: string = "[package]\n-> name        => " + name + "\n-> version     => 0.1.0\n-> lang        => h#\n\n"
-    bit += "! default edition for files without `using \"<year>\"` (only read for lang => h#)\n[edition]\n-> edition => 2026\n\n"
+    bit += "! default edition for files without `using \"<year>\"` (only read for lang => h#)\n[edition]\n-> edition => 2027\n\n"
     bit += "[layout]\n-> src => src\n"
     if is_lib is bit += "-> hsharp-lib-entry => src/main.h#\n" end
     bit += "\n[build]\n-> link => static\n"
@@ -476,7 +572,7 @@ fn cmd_new(name: string, template: string) is
     end
     ;; every generated source states its edition right after the template's first line
     let nl: int = index_of(main_src, "\n")
-    main_src = main_src[0..nl] + "\nusing \"2026\"\n\n" + main_src[nl + 1..main_src.len()]
+    main_src = main_src[0..nl] + "\nusing \"2027\"\n\n" + main_src[nl + 1..main_src.len()]
     fs::write(name + "/src/main.h#", main_src)
     fs::write(name + "/README.md", readme)
     fs::write(name + "/tests/main_test.h#", test_src)
@@ -497,12 +593,12 @@ fn cmd_new(name: string, template: string) is
 end
 
 ;; ── lib inspect | verify | keygen | bind (hlib_cmd.rs) ───────────────────────────
-fn open_archive(file: string) -> hlib::HlibArchive is
-    match hlib::archive_open(file) is
+fn open_archive(file: string) -> hlib_archive::Archive is
+    match hlib::open(file) is
         option::Result::Ok(a) => is return a end
-        option::Result::Err(e) => is die(e) end
+        option::Result::Err(e) => is die(hlib::error_text(e)) end
     end
-    return hlib::HlibArchive { manifest: hlib::empty_manifest(), entries: [] }
+    return hlib::empty_archive()
 end
 
 fn kind_debug(k: string) -> string is
@@ -521,8 +617,8 @@ fn pad_right(s: string, w: int) -> string is
 end
 
 fn cmd_inspect(file: string) is
-    let a: hlib::HlibArchive = open_archive(file)
-    let m: hlib::Manifest = a.manifest
+    let a: hlib_archive::Archive = open_archive(file)
+    let m: hlib_manifest::Manifest = a.manifest
     out_line(bold("hlib:") + " " + m.name + " v" + m.version + " (" + m.language + ")")
     out_line("  spec version:     " + to_string(m.spec_version))
     out_line("  abi version:      " + to_string(m.abi_version))
@@ -543,16 +639,16 @@ fn cmd_inspect(file: string) is
 end
 
 fn cmd_verify(file: string, pubkey: string) is
-    let a: hlib::HlibArchive = open_archive(file)
+    let a: hlib_archive::Archive = open_archive(file)
     match hlib::verify_checksums(a) is
         option::Result::Ok(_) => is end
-        option::Result::Err(e) => is die("checksum verification failed: " + e) end
+        option::Result::Err(e) => is die("checksum verification failed: " + hlib::error_text(e)) end
     end
     out_line(green_b("✓") + " checksums OK (" + to_string(a.manifest.artifacts.len()) + " entries)")
     if pubkey != "" is
         match hlib::verify_signature(a, pubkey) is
             option::Result::Ok(_) => is end
-            option::Result::Err(e) => is die("signature verification failed: " + e) end
+            option::Result::Err(e) => is die("signature verification failed: " + hlib::error_text(e)) end
         end
         out_line(green_b("✓") + " signature OK (public key " + (if pubkey.len() > 16 is pubkey[0..16] else pubkey end) + "…)")
     else
@@ -561,7 +657,7 @@ fn cmd_verify(file: string, pubkey: string) is
 end
 
 fn cmd_keygen(out: string) is
-    let kp: hlib::KeyPair = hlib::generate_keypair()
+    let kp: hlib_crypto::KeyPair = hlib::generate_keypair()
     fs::write(out, kp.signing_hex)
     chmod(out, 384)                       ;; 0o600
     out_line(green_b("✓") + " secret signing key written to " + out + " (keep it private!)")
@@ -569,18 +665,26 @@ fn cmd_keygen(out: string) is
     out_line("  " + bold(kp.verifying_hex))
 end
 
+fn new_builder(name: string, ver: string, lang: string) -> hlib_build::Builder is
+    match hlib::builder_new(name, ver, lang) is
+        option::Result::Ok(b) => is return b end
+        option::Result::Err(e) => is die(hlib::error_text(e)) end
+    end
+    return hlib::empty_builder()
+end
+
 fn cmd_bind(file: string, into: string) is
-    let a: hlib::HlibArchive = open_archive(file)
+    let a: hlib_archive::Archive = open_archive(file)
     match hlib::verify_checksums(a) is
         option::Result::Ok(_) => is end
-        option::Result::Err(e) => is die("checksum verification failed: " + e) end
+        option::Result::Err(e) => is die("checksum verification failed: " + hlib::error_text(e)) end
     end
     hlib::make_dirs(into)
     match hlib::extract_to_dir(a, into) is
         option::Result::Ok(_) => is end
-        option::Result::Err(e) => is die(e) end
+        option::Result::Err(e) => is die(hlib::error_text(e)) end
     end
-    let m: hlib::Manifest = a.manifest
+    let m: hlib_manifest::Manifest = a.manifest
     let mut stub: string = "// Auto-generated by `h# lib bind` from " + file + "\n"
     stub += "// " + m.name + " v" + m.version + " (" + m.language + ") — do not edit by hand, re-run `h# lib bind` instead.\n\n"
     let mut so_path: string = ""
@@ -599,8 +703,8 @@ fn cmd_bind(file: string, into: string) is
         if e.generic is generic_names.push(e.name) end
     end
     if generic_names.len() > 0 is
-        stub += "\n// The following exports carry unresolved type parameters and are only\n// available via the AST artifact — see " + into + "/ast/" + m.name + ".ast.json.\n"
-        stub += "// H# does not yet auto-splice these into your module; for now, copy the\n// relevant source from the AST (or from the producer's own source) directly:\n// " + cli_join(generic_names, ", ") + "\n"
+        stub += "\n// Generic exports (" + cli_join(generic_names, ", ") + ") cannot cross the C ABI, so they are not in the extern block above.\n"
+        stub += "// They are carried as AST in " + into + "/ast/" + m.name + ".ast.json; `use \"hlib -> " + m.name + "\"` expands them into your program automatically.\n"
     end
     let stub_path: string = into + "/" + m.name + "_hlib_bind.h#"
     fs::write(stub_path, stub)
@@ -639,7 +743,7 @@ fn is_opt(a: string, long_name: string, short_name: string) -> bool is
 end
 
 fn banner(info: EditionInfo) is
-    out_line(cyan_b("  H# v" + version() + "  LLVM backend  (default edition " + info.edition + ")"))
+    out_line(cyan_b("  H# v" + version() + "  C++ backend  (default edition " + info.edition + ", newest 2027)"))
     let bf: [string] = conditional::active()
     if bf.len() > 0 is out_line(dim("  features: " + cli_join(bf, ", "))) end
     out_line("")
@@ -729,7 +833,7 @@ fn cmd_lib_build(rest: [string], year: int) -> int is
     let recs: [edition::EditionRecord] = edition::take_records(rec)
     let mut lib_edition: string = to_string(year)
     if recs.len() > 0 is lib_edition = to_string(recs[0].year) end
-    if lib_edition == "0" is lib_edition = latest_edition() end
+    if lib_edition == "0" is lib_edition = default_edition_s() end
     let note: string = edition::describe_mix(recs)
     if note != "" is eprint(yellow(trim_s(note)) + "\n") end
     let module: ast::Node = ast::nd("Module", r.module.text, [r.module.kids[0], r.module.kids[1], r.module.kids[2], ast::nd("Items", "", e.items)])
@@ -743,8 +847,8 @@ fn cmd_lib_build(rest: [string], year: int) -> int is
         if cr.diag is return die_ret("compilation failed (type errors above).") end
         return die_ret(cr.err)
     end
-    let mut a_bytes: hlib::Buf = hlib::buf_new(0)
-    let mut ffi_syms: [hlib::Export] = []
+    let mut a_bytes: hlib_bytes::Buf = hlib::buf_new(0)
+    let mut ffi_syms: [hlib_manifest::Export] = []
     if ffi is
         ;; second build of the same module as a static archive (what a fully static consumer links)
         let sopts: options::CompileOptions = options::CompileOptions { target: triple, optimize: release, static_link: true, debug_info: false,
@@ -753,14 +857,13 @@ fn cmd_lib_build(rest: [string], year: int) -> int is
         if !sr.ok is return die_ret(sr.err) end
         match hlib::read_file(tmp_stem + "-static.a") is
             option::Result::Ok(b2) => is a_bytes = b2 end
-            option::Result::Err(er) => is return die_ret("static archive vanished: " + er) end
+            option::Result::Err(er) => is return die_ret("static archive vanished: " + hlib::error_text(er)) end
         end
         fs::remove(tmp_stem + "-static.a")
         if !fs::exists(ffi_exports_path) is return die_ret("--ffi: the facade generator produced no export list") end
-        let wrapped: string = "\{\"name\":\"x\",\"version\":\"1\",\"language\":\"hsharp\",\"artifacts\":[],\"exports\":" + fs::read(ffi_exports_path) + "}"
-        match hlib::manifest_parse(wrapped) is
-            option::Result::Ok(m) => is ffi_syms = m.exports end
-            option::Result::Err(er) => is return die_ret("--ffi: bad export list: " + er) end
+        match hlib::parse_exports_text(fs::read(ffi_exports_path)) is
+            option::Result::Ok(m) => is ffi_syms = m end
+            option::Result::Err(er) => is return die_ret("--ffi: bad export list: " + hlib::error_text(er)) end
         end
         let sk: string = trim_s(fs::read(ffi_exports_path + ".skipped"))
         fs::remove(ffi_exports_path)
@@ -768,10 +871,10 @@ fn cmd_lib_build(rest: [string], year: int) -> int is
         if sk != "" is eprint(yellow("  --ffi skipped (not expressible through a C ABI):\n    " + sk) + "\n") end
     end
     let so_path: string = tmp_stem + options::file_suffix("SharedLib", triple)
-    let mut so_bytes: hlib::Buf = hlib::buf_new(0)
+    let mut so_bytes: hlib_bytes::Buf = hlib::buf_new(0)
     match hlib::read_file(so_path) is
         option::Result::Ok(b) => is so_bytes = b end
-        option::Result::Err(er) => is return die_ret("compiled .so vanished at `" + so_path + "`: " + er) end
+        option::Result::Err(er) => is return die_ret("compiled .so vanished at `" + so_path + "`: " + hlib::error_text(er)) end
     end
 
     let summary: hlib_export::ExportSummary = hlib_export::summarize_exports(e.items)
@@ -783,27 +886,27 @@ fn cmd_lib_build(rest: [string], year: int) -> int is
     end
     out_line("  " + green_b("Exports:") + " " + to_string(summary.symbols.len()) + " export(s) (" + to_string(generic_count) + " generic — carried via AST only)")
 
-    let b: hlib::HlibBuilder = hlib::builder_new(stem, lib_version, "hsharp")
+    let b: hlib_build::Builder = new_builder(stem, lib_version, "hsharp")
     b.language_version = version()
     b.edition = lib_edition
     match hlib::add_shared_object(b, triple.llvm_triple, so_bytes) is
         option::Result::Ok(_) => is end
-        option::Result::Err(er) => is return die_ret(er) end
+        option::Result::Err(er) => is return die_ret(hlib::error_text(er)) end
     end
     match hlib::add_header(b, hlib::buf_from_str(header_json)) is
         option::Result::Ok(_) => is end
-        option::Result::Err(er) => is return die_ret(er) end
+        option::Result::Err(er) => is return die_ret(hlib::error_text(er)) end
     end
     if summary.pub_items.len() > 0 is
         match hlib::add_ast(b, hlib::buf_from_str(ast_json)) is
             option::Result::Ok(_) => is end
-            option::Result::Err(er) => is return die_ret(er) end
+            option::Result::Err(er) => is return die_ret(hlib::error_text(er)) end
         end
     end
     b.exports = summary.symbols
     if ffi is
         ;; keep type/const/generic entries, drop the (non-C-ABI) plain function entries, add the facade
-        let mut kept: [hlib::Export] = []
+        let mut kept: [hlib_manifest::Export] = []
         for sy in summary.symbols is
             if sy.kind != "function" || sy.generic is kept.push(sy) end
         end
@@ -811,7 +914,7 @@ fn cmd_lib_build(rest: [string], year: int) -> int is
         b.exports = kept
         match hlib::add_static_lib(b, triple.llvm_triple, a_bytes, ["stdc++", "m", "pthread", "dl"]) is
             option::Result::Ok(_) => is end
-            option::Result::Err(er) => is return die_ret(er) end
+            option::Result::Err(er) => is return die_ret(hlib::error_text(er)) end
         end
     end
     let mut key_hex: string = ""
@@ -819,10 +922,10 @@ fn cmd_lib_build(rest: [string], year: int) -> int is
         if !fs::exists(sign) is return die_ret("cannot read signing key `" + sign + "`: No such file or directory (os error 2)") end
         key_hex = trim_s(fs::read(sign))
     end
-    let mut mf: hlib::Manifest = hlib::empty_manifest()
-    match hlib::builder_finish(b, out_hlib, key_hex) is
+    let mut mf: hlib_manifest::Manifest = hlib::empty_manifest()
+    match hlib::finish(b, out_hlib, key_hex) is
         option::Result::Ok(m) => is mf = m end
-        option::Result::Err(er) => is return die_ret(er) end
+        option::Result::Err(er) => is return die_ret(hlib::error_text(er)) end
     end
     fs::remove(so_path)
     let mut sg: string = ", unsigned"
@@ -907,20 +1010,19 @@ fn cmd_lib_pack_static(rest: [string]) -> int is
         if !tl.found is return die_ret("unknown target `" + target_s + "`. Run `h# targets` to list them.") end
         triple = tl.target
     end
-    let wrapped: string = "\{\"name\":\"x\",\"version\":\"1\",\"language\":\"hsharp\",\"artifacts\":[],\"exports\":" + fs::read(exports_file) + "}"
-    let b: hlib::HlibBuilder = hlib::builder_new(name, ver, lang)
-    match hlib::manifest_parse(wrapped) is
-        option::Result::Ok(m) => is b.exports = m.exports end
-        option::Result::Err(er) => is return die_ret("`" + exports_file + "` is not a valid exports array: " + er) end
+    let b: hlib_build::Builder = new_builder(name, ver, lang)
+    match hlib::parse_exports_text(fs::read(exports_file)) is
+        option::Result::Ok(m) => is b.exports = m end
+        option::Result::Err(er) => is return die_ret("`" + exports_file + "` is not a valid exports array: " + hlib::error_text(er)) end
     end
     match hlib::read_file(lib_file) is
         option::Result::Ok(data) => is
             match hlib::add_static_lib(b, triple.llvm_triple, data, split_csv(link_libs)) is
                 option::Result::Ok(_) => is end
-                option::Result::Err(er) => is return die_ret(er) end
+                option::Result::Err(er) => is return die_ret(hlib::error_text(er)) end
             end
         end
-        option::Result::Err(er) => is return die_ret(er) end
+        option::Result::Err(er) => is return die_ret(hlib::error_text(er)) end
     end
     let mut key_hex: string = ""
     if sign != "" is
@@ -930,12 +1032,12 @@ fn cmd_lib_pack_static(rest: [string]) -> int is
     let mut parent: string = parent_dir(out_hlib)
     if parent == "" is parent = "." end
     mkdir_p(parent)
-    match hlib::builder_finish(b, out_hlib, key_hex) is
+    match hlib::finish(b, out_hlib, key_hex) is
         option::Result::Ok(m) => is
             out_line(green_b("✓") + " " + bold(out_hlib) + " (static_lib for " + triple.llvm_triple + ", " + to_string(m.exports.len()) + " export(s))")
             return 0
         end
-        option::Result::Err(er) => is return die_ret(er) end
+        option::Result::Err(er) => is return die_ret(hlib::error_text(er)) end
     end
     return 1
 end
@@ -1878,7 +1980,7 @@ pub fn run(argv: [string]) -> int is
     if cmd == "compile" || cmd == "run" || cmd == "test" is
         return cmd_compile_native(cmd, rest, info)
     end
-    let known: [string] = ["new", "fmt", "lsp", "docs", "editions", "lib"]
+    let known: [string] = ["new", "fmt", "fix", "lsp", "docs", "editions", "lib"]
     let mut is_known: bool = false
     for kcmd in known is
         if kcmd == cmd is is_known = true end
@@ -1916,6 +2018,18 @@ pub fn run(argv: [string]) -> int is
         end
         banner(info)
         return cmd_fmt(files, check)
+    end
+    if cmd == "fix" is
+        let mut paths: [string] = []
+        let mut dry: bool = false
+        let mut check: bool = false
+        for r in rest is
+            if r == "--dry-run" is dry = true
+            elsif r == "--check" is check = true
+            else paths.push(r) end
+        end
+        banner(info)
+        return cmd_fix(paths, edition_flag, dry, check)
     end
     if cmd == "lsp" is return langserver::run() end
     if cmd == "docs" is
