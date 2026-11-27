@@ -1,0 +1,176 @@
+using "2027"
+;; H# standard library — std -> conc                                         (edition 2027 and newer)
+;;
+;; Structured concurrency. `async fn` is still there for "run this and await the result"; this module is for the cases
+;; where tasks have to be owned, stopped, and waited for.
+;;
+;;   Group    owns the tasks started with `spawn`. Leaving the scope means `join`: nothing outlives it. A group is also a
+;;            cancellation scope: `cancel(g)` (or the first task that returns an error) makes `cancelled(g)` true for the
+;;            group, its children (`child`) and everything that waits on it.
+;;   Chan<T>  a typed channel, buffered (`chan(8)`) or a rendezvous (`chan(0)`). Values of any H# type can travel in it.
+;;   select   waits on several channels at once, with a timeout and cancellation.
+;;
+;; Cancellation is cooperative: a task stops when it looks (`cancelled(g)`) or when it blocks in a call that takes the
+;; group (`sleep`, `send_in`, `recv_in`, `select`), which returns "cancelled" at once. `join_timeout` cancels the group when
+;; the time is up, then gives the tasks a grace period to notice.
+;;
+;;     let g = conc::group()
+;;     let results = conc::chan(4, 0)                  ;; Chan<int>
+;;     conc::spawn(g, |g2: conc::Group| -> err is
+;;         conc::send(results, 42)
+;;         return ""
+;;     end)
+;;     let e = conc::join_timeout(g, 2000)            ;; "" | first task error | "timeout"
+;;     let (v, re) = conc::recv(results)
+;;
+;; Tasks run on OS threads and share memory: share through channels. A `let mut` that two tasks both assign is a data race.
+
+pub struct Group is
+    pub id: int
+end
+
+pub struct Chan<T> is
+    pub id: int
+end
+
+;; ── groups ───────────────────────────────────────────────────────────────────
+pub fn group() -> Group is
+    return Group { id: __builtin_conc_group_new(0) }
+end
+
+;; a group that is cancelled whenever `parent` is
+pub fn child(parent: Group) -> Group is
+    return Group { id: __builtin_conc_group_new(parent.id) }
+end
+
+;; Start a task. It receives its group so it can poll `cancelled` and use the cancel-aware calls. A non-empty return value
+;; is the task's error: it is kept (the first one wins) and cancels the group, so siblings stop instead of running on.
+pub fn spawn(g: Group, f: fn(Group) -> err) is
+    __builtin_conc_group_spawn(g.id, || -> err is return f(g) end)
+end
+
+pub fn cancel(g: Group) is
+    __builtin_conc_group_cancel(g.id)
+end
+
+pub fn cancelled(g: Group) -> bool is
+    return __builtin_conc_group_cancelled(g.id)
+end
+
+;; Sleep `ms` milliseconds; false when the group was cancelled before the time was up.
+pub fn sleep(g: Group, ms: int) -> bool is
+    return __builtin_conc_sleep(g.id, ms)
+end
+
+;; Wait for every task. Returns "" or the first task error.
+pub fn join(g: Group) -> err is
+    __builtin_conc_group_join(g.id, -1)
+    return __builtin_conc_group_error(g.id)
+end
+
+;; Wait at most `ms` milliseconds. On timeout the group is cancelled, the tasks get a grace period to stop, and the result
+;; is "timeout" (or "timeout (a task did not stop after being cancelled)" when one ignored the cancellation).
+pub fn join_timeout(g: Group, ms: int) -> err is
+    let r: int = __builtin_conc_group_join(g.id, ms)
+    if r == 0 is return "timeout" end
+    if r < 0 is return "timeout (a task did not stop after being cancelled)" end
+    return __builtin_conc_group_error(g.id)
+end
+
+;; Run `f` with a fresh group in the calling thread, then join everything it spawned. An error from `f` cancels the
+;; tasks; the result is `f`'s error, else the first task error.
+pub fn scope(f: fn(Group) -> err) -> err is
+    let g: Group = group()
+    let e: err = f(g)
+    if e != "" is cancel(g) end
+    let je: err = join(g)
+    if e != "" is return e end
+    return je
+end
+
+;; Run `f` as a task and give it `ms` milliseconds: "" / its error / "timeout".
+pub fn with_timeout(ms: int, f: fn(Group) -> err) -> err is
+    let g: Group = group()
+    spawn(g, f)
+    return join_timeout(g, ms)
+end
+
+;; ── channels ─────────────────────────────────────────────────────────────────
+;; `cap` slots of buffer; 0 = rendezvous (a send returns when a receiver took the value). The second argument is only a sample
+;; value of the element type (H# infers generics from arguments, not from the result): `chan(8, 0)` is a channel of int,
+;; `chan(0, "")` a channel of string, `chan(4, my_struct)` a channel of that struct.
+pub fn chan<T>(cap: int, sample: T) -> Chan<T> is
+    return Chan { id: __builtin_conc_chan_new(cap) }
+end
+
+fn status(r: int) -> err is
+    if r == 1 is return "" end
+    if r == 0 is return "timeout" end
+    if r == -2 is return "cancelled" end
+    return "closed"
+end
+
+;; Blocking send. "closed" once the channel is closed.
+pub fn send<T>(c: Chan<T>, v: T) -> err is
+    return status(__builtin_conc_chan_send(c.id, v, 0, -1))
+end
+
+;; Send, but give up after `ms` milliseconds (ms < 0 = wait forever) or when `g` is cancelled: "" | "timeout" | "cancelled" | "closed".
+pub fn send_in<T>(c: Chan<T>, v: T, g: Group, ms: int) -> err is
+    return status(__builtin_conc_chan_send(c.id, v, g.id, ms))
+end
+
+;; Blocking receive. A closed channel is still drained first; then `(zero, "closed")`.
+pub fn recv<T>(c: Chan<T>) -> (T, err) is
+    let r: int = __builtin_conc_chan_recv(c.id, 0, -1)
+    let v: T = __builtin_conc_chan_value()
+    return (v, status(r))
+end
+
+;; Receive with a timeout and cancellation: `(value, "")` | `(zero, "timeout" | "cancelled" | "closed")`.
+pub fn recv_in<T>(c: Chan<T>, g: Group, ms: int) -> (T, err) is
+    let r: int = __builtin_conc_chan_recv(c.id, g.id, ms)
+    let v: T = __builtin_conc_chan_value()
+    return (v, status(r))
+end
+
+;; No more sends. Receivers drain what is buffered and then see "closed".
+pub fn close<T>(c: Chan<T>) is
+    __builtin_conc_chan_close(c.id)
+end
+
+;; values waiting in the buffer
+pub fn len<T>(c: Chan<T>) -> int is
+    return __builtin_conc_chan_len(c.id)
+end
+
+;; Wait on several channels of the same element type. Returns `(index, value, "")` for the first one (in list order) that has
+;; a value, or `(-1, zero, "timeout" | "cancelled" | "closed")` — "closed" when every channel is closed and empty.
+;; `ms` < 0 waits forever.
+pub fn select<T>(cs: [Chan<T>], g: Group, ms: int) -> (int, T, err) is
+    let mut waited: int = 0
+    while true is
+        let mut open: int = 0
+        let mut i: int = 0
+        while i < cs.len() is
+            let st: int = __builtin_conc_chan_ready(cs[i].id)
+            if st == 1 is
+                __builtin_conc_chan_recv(cs[i].id, 0, 0)
+                let v: T = __builtin_conc_chan_value()
+                return (i, v, "")
+            end
+            if st == 0 is open += 1 end
+            i += 1
+        end
+        __builtin_conc_chan_recv(0, 0, 0)
+        let z: T = __builtin_conc_chan_value()
+        if open == 0 is return (-1, z, "closed") end
+        if __builtin_conc_group_cancelled(g.id) is return (-1, z, "cancelled") end
+        if ms >= 0 && waited >= ms is return (-1, z, "timeout") end
+        __builtin_conc_sleep(0, 1)
+        waited += 1
+    end
+    __builtin_conc_chan_recv(0, 0, 0)
+    let z2: T = __builtin_conc_chan_value()
+    return (-1, z2, "closed")
+end
