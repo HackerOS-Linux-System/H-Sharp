@@ -1,0 +1,22 @@
+use "std -> test" from "test"
+use "std -> http" from "http"
+
+;; https needs a TLS server to talk to, so these only cover what does not: unreachable hosts and bad URLs fail cleanly,
+;; and the TLS status call never crashes (it is "" when OpenSSL is installed).
+#[test]
+fn test_https_to_a_closed_port_fails_cleanly() is
+    let r = http::get_full("https://127.0.0.1:1/")
+    test::assert_true(r.status == 0 && r.body.contains("connection failed"))
+end
+
+#[test]
+fn test_unknown_scheme_is_reported() is
+    let r = http::get_full("ftp://example.org/")
+    test::assert_true(r.status == 0 && r.body.contains("http:// or https://"))
+end
+
+#[test]
+fn test_tls_status_is_a_string() is
+    let s = http::tls_status()
+    test::assert_true(s == "" || s.contains("TLS"))
+end
