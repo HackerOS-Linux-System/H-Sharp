@@ -22,11 +22,22 @@ pub fn send(stream: TcpStream, data: string) -> bool is
     return __builtin_tcp_send(stream.handle, data)
 end
 
-;; Read up to `size` bytes from the socket (blocking). Returns "" both
-;; on a clean EOF and on a read error — there's currently no way to
-;; distinguish the two from this call alone.
+;; Read up to `size` bytes from the socket (blocking). Returns "" both on a clean EOF and on a read error — use
+;; `try_recv` when you need to tell them apart.
 pub fn recv(stream: TcpStream, size: int) -> string is
     return __builtin_tcp_recv(stream.handle, size)
+end
+
+;; Like `recv`, but the end of the stream and failures are told apart: returns `(data, "")` when bytes arrived,
+;; `("", "eof")` when the peer closed the connection cleanly, `("", "timeout")` when `set_timeout` expired and
+;; `("", "<errno text>")` for anything else.
+pub fn try_recv(stream: TcpStream, size: int) -> (string, string) is
+    let data: string = __builtin_tcp_recv_ex(stream.handle, size)
+    let st: int = __builtin_tcp_status()
+    if st == 1 is return (data, "") end
+    if st == 0 is return ("", "eof") end
+    if (0 - st) == 11 || (0 - st) == 110 is return ("", "timeout") end
+    return ("", __builtin_posix_strerror(0 - st))
 end
 
 pub fn close(stream: TcpStream) is
@@ -38,10 +49,43 @@ pub fn scan_port(host: string, port: int, timeout_ms: int) -> bool is
     return __builtin_tcp_scan_port(host, port, timeout_ms)
 end
 
-;; `listen(host, port)` — TCP *server* support is not implemented in
-;; this runtime yet (see module doc comment above). Calling this
-;; currently just returns a disconnected handle rather than silently
-;; pretending to listen.
+;; ── server side ─────────────────────────────────────────────────────────────────────────────────────────────────────
+;; Start listening on `host:port` ("" or "0.0.0.0" = every interface; port 0 = let the OS pick one, read it back from
+;; `stream.port`). `handle` is -1 on failure — `last_error()` says why. The returned stream is a *listener*: pass it to
+;; `accept`, never to send/recv.
 pub fn listen(host: string, port: int) -> TcpStream is
-    return TcpStream { handle: -1, host: host, port: port }
+    let h: int = __builtin_tcp_listen(host, port, 128)
+    if h < 0 is return TcpStream { handle: -1, host: host, port: port } end
+    return TcpStream { handle: h, host: host, port: __builtin_tcp_local_port(h) }
+end
+
+;; Block until a client connects. The returned stream's `host` is the peer address ("203.0.113.9:51234"), its `port` is
+;; the local port. `handle` is -1 on failure.
+pub fn accept(listener: TcpStream) -> TcpStream is
+    let h: int = __builtin_tcp_accept(listener.handle, -1)
+    if h < 0 is return TcpStream { handle: -1, host: "", port: listener.port } end
+    return TcpStream { handle: h, host: __builtin_tcp_peer(h), port: listener.port }
+end
+
+;; `accept` that gives up after `timeout_ms`: `(client, "")`, or `(disconnected, "timeout")` / `(disconnected, "<errno text>")`.
+pub fn accept_timeout(listener: TcpStream, timeout_ms: int) -> (TcpStream, string) is
+    let h: int = __builtin_tcp_accept(listener.handle, timeout_ms)
+    if h == -2 is return (TcpStream { handle: -1, host: "", port: listener.port }, "timeout") end
+    if h < 0 is return (TcpStream { handle: -1, host: "", port: listener.port }, last_error()) end
+    return (TcpStream { handle: h, host: __builtin_tcp_peer(h), port: listener.port }, "")
+end
+
+;; "ip:port" of the other end of a connected stream
+pub fn peer(stream: TcpStream) -> string is
+    return __builtin_tcp_peer(stream.handle)
+end
+
+;; Receive/send timeout for this socket, in milliseconds (0 = none). Returns whether it could be set.
+pub fn set_timeout(stream: TcpStream, timeout_ms: int) -> bool is
+    return __builtin_tcp_set_timeout(stream.handle, timeout_ms) >= 0
+end
+
+;; errno text of the last failed listen/accept
+pub fn last_error() -> string is
+    return __builtin_posix_strerror(__builtin_posix_errno())
 end
