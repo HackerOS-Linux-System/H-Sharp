@@ -1,0 +1,29 @@
+use "std -> test" from "test"
+use "std -> num" from "num"
+
+#[test]
+fn test_wrapping_and_checked() is
+    test::assert_eq(num::wrapping_add(9223372036854775807, 1), -9223372036854775807 - 1)
+    test::assert_eq(num::wrapping_mul(4611686018427387904, 2), -9223372036854775807 - 1)
+    let (v, e) = num::checked_add(1, 2)
+    test::assert_true(v == 3 && e == "")
+    let (_m, e2) = num::checked_mul(9223372036854775807, 2)
+    test::assert_true(e2 == "overflow")
+    test::assert_true(num::overflows_sub(-9223372036854775807 - 1, 1))
+    test::assert_true(!num::overflows_add(1, 1))
+end
+
+#[test]
+fn test_u32_arithmetic() is
+    test::assert_eq(num::add_u32(4294967295, 1), 0)
+    test::assert_eq(num::sub_u32(0, 1), 4294967295)
+    test::assert_eq(num::mul_u32(65536, 65536), 0)
+    test::assert_eq(num::rotl32(2147483649, 1), 3)
+    test::assert_eq(num::rotr32(3, 1), 2147483649)
+    test::assert_eq(num::to_i32(4294967295), -1)
+    test::assert_eq(num::to_u32(-1), 4294967295)
+    test::assert_eq(num::shr_u64(-1, 63), 1)
+    test::assert_eq(num::popcount(255), 8)
+    test::assert_eq(num::leading_zeros(1), 63)
+    test::assert_eq(num::trailing_zeros(8), 3)
+end
