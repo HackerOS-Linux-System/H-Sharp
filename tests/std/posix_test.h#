@@ -1,0 +1,60 @@
+using "2027"
+use "std -> test" from "test"
+use "std -> posix" from "posix"
+
+#[test]
+fn test_lock_file_is_exclusive_and_reclaims_dead_locks() is
+    let path: string = "/tmp/hsharp_posix_test.lock"
+    posix::unlink(path)
+    test::assert_true(posix::lock_file(path) == "")
+    let second: string = posix::lock_file(path)
+    test::assert_true(second != "")
+    test::assert_true(posix::unlock_file(path) == "")
+    ;; a lock owned by a pid that does not exist is taken over
+    let (fd, e) = posix::open(path, posix::O_WRONLY | posix::O_CREAT, 420)
+    test::assert_true(e == "")
+    posix::write(fd, "99999999")
+    posix::close(fd)
+    test::assert_true(posix::lock_file(path) == "")
+    posix::unlink(path)
+end
+
+#[test]
+fn test_o_excl_reports_eexist() is
+    let path: string = "/tmp/hsharp_posix_excl"
+    posix::unlink(path)
+    let (fd, e) = posix::create_exclusive(path, 384)
+    test::assert_true(e == "")
+    defer posix::unlink(path)
+    defer posix::close(fd)
+    let (fd2, e2) = posix::create_exclusive(path, 384)
+    test::assert_true(fd2 == -1)
+    test::assert_true(e2 == posix::strerror(posix::EEXIST))
+end
+
+#[test]
+fn test_read_write_eof_and_errors() is
+    let path: string = "/tmp/hsharp_posix_rw"
+    let (w, we) = posix::open(path, posix::O_WRONLY | posix::O_CREAT | posix::O_TRUNC, 420)
+    test::assert_true(we == "")
+    let (n, wr) = posix::write(w, "hello")
+    test::assert_true(n == 5 && wr == "")
+    posix::close(w)
+    let (r, re) = posix::open(path, posix::O_RDONLY, 0)
+    test::assert_true(re == "")
+    let (data, e1) = posix::read(r, 100)
+    test::assert_true(data == "hello" && e1 == "")
+    let (empty, e2) = posix::read(r, 100)
+    test::assert_true(empty == "" && e2 == "eof")
+    posix::close(r)
+    let (_x, e3) = posix::read(r, 10)
+    test::assert_true(e3 != "" && e3 != "eof")
+    posix::unlink(path)
+end
+
+#[test]
+fn test_kill_and_alive() is
+    test::assert_true(posix::alive(posix::getpid()))
+    test::assert_true(!posix::alive(99999999))
+    test::assert_true(posix::kill(99999999, 0) == posix::strerror(posix::ESRCH))
+end
