@@ -1205,7 +1205,7 @@ pub struct EditionParse is
     pub hints: [string]
 end
 
-pub fn toolchain_version() -> string is return "0.9.0" end
+pub fn toolchain_version() -> string is return "1.0.0" end
 
 pub fn parse_edition(s: string) -> EditionParse is
     let t: string = str::trim(s)
