@@ -1,16 +1,27 @@
-struct P is
-    x: int
+use "std -> test" from "test"
+
+;; structs by value across `extern` (C ABI): libc's div_t / ldiv_t are returned in registers
+struct DivT is
+    quot: i32
+    rem: i32
 end
+
+struct LDivT is
+    quot: int
+    rem: int
+end
+
 extern [c] is
-    fn bad(p: P) -> int
+    fn div(a: i32, b: i32) -> DivT
+    fn ldiv(a: int, b: int) -> LDivT
 end
-fn go() is
-    let f = |a: int| a + 1
-end
-async fn af() is
-end
-fn main() is
-    let v = af().await
-    unsafe arena is
-    end
+
+#[test]
+fn test_struct_returned_by_value() is
+    let r = div(17, 5)
+    test::assert_eq(r.quot, 3)
+    test::assert_eq(r.rem, 2)
+    let l = ldiv(100000000000, 7)
+    test::assert_eq(l.quot, 14285714285)
+    test::assert_eq(l.rem, 5)
 end
