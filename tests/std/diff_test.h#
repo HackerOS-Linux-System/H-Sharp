@@ -1,0 +1,23 @@
+use "std -> test" from "test"
+use "std -> diff" from "diff"
+
+#[test]
+fn test_patch_roundtrip() is
+    let a: string = "one\ntwo\nthree"
+    let b: string = "one\n2\nthree\nfour"
+    let d: string = diff::diff_lines(a, b)
+    test::assert_true(diff::patch(a, d) == b)
+end
+
+#[test]
+fn test_patch_rejects_foreign_diff() is
+    let d: string = diff::diff_lines("a\nb", "a\nc")
+    let (r, e) = diff::patch_checked("zzz", d)
+    test::assert_true(e != "" && r == "zzz")
+end
+
+#[test]
+fn test_diff_chars_marks_changes() is
+    let d: string = diff::diff_chars("kitten", "sitting")
+    test::assert_true(d == "- k\n+ s\n  itt\n- e\n+ i\n  n\n+ g\n")
+end
