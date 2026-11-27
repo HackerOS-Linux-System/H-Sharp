@@ -13,10 +13,12 @@ struct Audio is
     ;; WAV missing a `fmt `/`data` chunk) — every other field is
     ;; meaningless when this is false.
     pub valid:           bool
+    ;; pid of the player process started by `play` (0 = nothing playing); `stop` ends it
+    pub player:          int
 end
 
 fn empty_audio() -> Audio is
-    return Audio { sample_rate: 0, channels: 0, bits_per_sample: 0, pcm: string_to_bytes(""), valid: false }
+    return Audio { sample_rate: 0, channels: 0, bits_per_sample: 0, pcm: string_to_bytes(""), valid: false, player: 0 }
 end
 
 ;; Read a little-endian unsigned integer `width` bytes wide (1, 2, or 4)
@@ -104,19 +106,46 @@ pub fn load(path: string) -> Audio is
         bits_per_sample: bits_per_sample,
         pcm:             __builtin_bytes_from_ints(pcm_ints),
         valid:           true,
+        player:          0,
     }
 end
 
-;; Genuinely play the clip — **not implemented**: the H# runtime has no
-;; cross-platform audio output primitive to call. Kept as a documented
-;; no-op (rather than removed) so existing call sites keep compiling;
-;; unlike the previous version, this doesn't pretend `Audio` is a live
-;; "handle" to something actually playing.
-pub fn play(audio: Audio) is end
+;; The first of these that is installed plays WAV files: paplay (PulseAudio/PipeWire), aplay (ALSA), afplay (macOS),
+;; ffplay (FFmpeg).
+fn find_player() -> string is
+    for name in ["paplay", "aplay", "afplay", "ffplay"] is
+        if __builtin_process_which(name) != "" is return name end
+    end
+    return ""
+end
 
-;; See `play` — nothing is ever actually playing, so there's nothing to
-;; stop either.
-pub fn stop(audio: Audio) is end
+;; Play the clip through whatever player the system has (see `find_player`): the clip is written to a temp .wav and the
+;; player runs in the background. Returns "" when playback started, otherwise the reason (no player installed, empty
+;; clip). The player's pid is kept in `audio.player` so `stop` can end it.
+pub fn try_play(audio: Audio) -> string is
+    if !audio.valid || __builtin_bytes_len(audio.pcm) == 0 is return "nothing to play (empty or invalid clip)" end
+    let player = find_player()
+    if player == "" is return "no audio player found (install paplay, aplay, afplay or ffplay)" end
+    let path = "/tmp/hsharp_audio_" + to_string(__builtin_os_pid()) + "_" + to_string(__builtin_time_now_ms()) + ".wav"
+    to_wav(audio, path)
+    let mut cmd = player + " " + path
+    if player == "ffplay" is cmd = "ffplay -nodisp -autoexit -loglevel quiet " + path end
+    audio.player = __builtin_process_spawn(cmd + " >/dev/null 2>&1; rm -f " + path)
+    return ""
+end
+
+;; `try_play` without the reason.
+pub fn play(audio: Audio) is
+    let e = try_play(audio)
+end
+
+;; Stop a clip started with `play`/`try_play` (no-op when nothing is playing).
+pub fn stop(audio: Audio) is
+    if audio.player > 0 is
+        __builtin_process_kill(audio.player)
+        audio.player = 0
+    end
+end
 
 ;; Real duration from the decoded fields — `0` only for an
 ;; invalid/empty clip (`bits_per_sample`/`channels` would otherwise
@@ -160,7 +189,27 @@ pub fn to_wav(audio: Audio, path: string) is
     fs::write_bytes(path, out)
 end
 
-;; **Not implemented** — a real MP3 encoder needs a full psychoacoustic
-;; model and isn't something a std-lib wrapper can provide. Writes
-;; nothing rather than silently emitting a fake/corrupt .mp3.
-pub fn to_mp3(audio: Audio, path: string) is end
+;; MP3 needs a real encoder, which this library does not contain: the clip is written to a temp .wav and handed to
+;; `lame` or `ffmpeg` if one is installed (arguments are passed directly, no shell). Returns "" when `path` was written,
+;; otherwise the reason.
+pub fn try_to_mp3(audio: Audio, path: string) -> string is
+    if !audio.valid || __builtin_bytes_len(audio.pcm) == 0 is return "nothing to encode (empty or invalid clip)" end
+    let tmp = "/tmp/hsharp_mp3_" + to_string(__builtin_os_pid()) + "_" + to_string(__builtin_time_now_ms()) + ".wav"
+    to_wav(audio, tmp)
+    if __builtin_process_which("lame") != "" is
+        __builtin_process_run_args("lame", ["--quiet", tmp, path])
+    elsif __builtin_process_which("ffmpeg") != "" is
+        __builtin_process_run_args("ffmpeg", ["-loglevel", "error", "-y", "-i", tmp, path])
+    else is
+        __builtin_process_run_args("rm", ["-f", tmp])
+        return "no MP3 encoder found (install lame or ffmpeg)"
+    end
+    __builtin_process_run_args("rm", ["-f", tmp])
+    if !fs::exists(path) is return "the encoder did not produce " + path end
+    return ""
+end
+
+;; Older name for `try_to_mp3` that drops the result.
+pub fn to_mp3(audio: Audio, path: string) is
+    let e = try_to_mp3(audio, path)
+end
