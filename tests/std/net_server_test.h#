@@ -1,0 +1,60 @@
+using "2027"
+use "std -> test" from "test"
+use "std -> tcp" from "tcp"
+use "std -> http" from "http"
+use "std -> net_http" from "nh"
+
+#[test]
+fn test_tcp_listen_accept_try_recv() is
+    let srv: tcp::TcpStream = tcp::listen("127.0.0.1", 0)
+    test::assert_true(srv.handle >= 0 && srv.port > 0)
+    let c: tcp::TcpStream = tcp::connect("127.0.0.1", srv.port)
+    let cl: tcp::TcpStream = tcp::accept(srv)
+    tcp::send(c, "ping")
+    let (d, e) = tcp::try_recv(cl, 64)
+    test::assert_true(d == "ping" && e == "")
+    tcp::close(c)
+    let (d2, e2) = tcp::try_recv(cl, 64)
+    test::assert_true(d2 == "" && e2 == "eof")
+    let (_none, e3) = tcp::accept_timeout(srv, 20)
+    test::assert_true(e3 == "timeout")
+    tcp::close(cl)
+    tcp::close(srv)
+end
+
+fn hello(req: nh::Request) -> http::Response is
+    return http::Response { status: 200, body: "hi " + req.path + " " + req.query + " " + nh::header(req, "X-Test") + " " + req.body }
+end
+
+;; the request is sent before `serve_once` runs: the kernel queues the connection in the listen backlog
+fn exchange(s: nh::Server, raw: string) -> string is
+    let c: tcp::TcpStream = tcp::connect("127.0.0.1", nh::port(s))
+    tcp::send(c, raw)
+    nh::serve_once(s)
+    let (resp, _e) = tcp::try_recv(c, 4096)
+    tcp::close(c)
+    return resp
+end
+
+#[test]
+fn test_http_server_routes_and_errors() is
+    let s: nh::Server = nh::new_server()
+    nh::route(s, "GET", "/hi", hello)
+    nh::route(s, "POST", "/echo/*", hello)
+    test::assert_true(nh::bind(s, "127.0.0.1", 0) == "")
+    let r1: string = exchange(s, "GET /hi?a=1 HTTP/1.1\r\nHost: x\r\nX-Test: yes\r\n\r\n")
+    test::assert_true(r1.contains("200 OK") && r1.contains("hi /hi a=1 yes"))
+    let r2: string = exchange(s, "POST /echo/z HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcd")
+    test::assert_true(r2.contains("200 OK") && r2.contains("abcd"))
+    let r3: string = exchange(s, "GET /nope HTTP/1.1\r\n\r\n")
+    test::assert_true(r3.contains("404 Not Found"))
+    let r4: string = exchange(s, "DELETE /hi HTTP/1.1\r\n\r\n")
+    test::assert_true(r4.contains("405 Method Not Allowed"))
+    nh::shutdown(s)
+end
+
+#[test]
+fn test_http_client_rejects_bad_headers() is
+    let r2: http::Response = http::get_with_headers("http://127.0.0.1:1/", ["bad header without colon"])
+    test::assert_true(r2.status == 0 && r2.body.contains("invalid header"))
+end
