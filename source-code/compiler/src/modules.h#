@@ -323,16 +323,16 @@ pub fn resolve_hlib_import(r: Resolver, name: string, has_version: bool, version
     if r.inlined_files.has(canon) is return ex_ok([]) end
     r.inlined_files.add(canon)
 
-    let mut archive: hlib::HlibArchive = hlib::HlibArchive { manifest: hlib::empty_manifest(), entries: [] }
-    match hlib::archive_open(path) is
+    let mut archive: hlib_archive::Archive = hlib::empty_archive()
+    match hlib::open(path) is
         option::Result::Ok(a) => is archive = a end
-        option::Result::Err(e) => is return ex_err("cannot open .hlib '" + name + "' at " + path + ": " + e) end
+        option::Result::Err(e) => is return ex_err("cannot open .hlib '" + name + "' at " + path + ": " + hlib::error_text(e)) end
     end
     match hlib::verify_checksums(archive) is
         option::Result::Ok(_) => is end
-        option::Result::Err(e) => is return ex_err(".hlib '" + name + "' failed its internal integrity check: " + e) end
+        option::Result::Err(e) => is return ex_err(".hlib '" + name + "' failed its internal integrity check: " + hlib::error_text(e)) end
     end
-    let m: hlib::Manifest = archive.manifest
+    let m: hlib_manifest::Manifest = archive.manifest
     let same_language: bool = m.language == "hsharp"
     let sub_dir: string = bit_resolve::parent_of(path).path
 
