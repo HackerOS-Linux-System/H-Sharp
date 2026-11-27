@@ -27,3 +27,27 @@ end
 pub fn listen(host: string, port: int) -> tcp::TcpStream is
     return tcp::listen(host, port)
 end
+
+pub fn accept(listener: tcp::TcpStream) -> tcp::TcpStream is
+    return tcp::accept(listener)
+end
+
+pub fn accept_timeout(listener: tcp::TcpStream, timeout_ms: int) -> (tcp::TcpStream, string) is
+    return tcp::accept_timeout(listener, timeout_ms)
+end
+
+pub fn try_recv(stream: tcp::TcpStream, size: int) -> (string, string) is
+    return tcp::try_recv(stream, size)
+end
+
+pub fn peer(stream: tcp::TcpStream) -> string is
+    return tcp::peer(stream)
+end
+
+pub fn set_timeout(stream: tcp::TcpStream, timeout_ms: int) -> bool is
+    return tcp::set_timeout(stream, timeout_ms)
+end
+
+pub fn last_error() -> string is
+    return tcp::last_error()
+end
