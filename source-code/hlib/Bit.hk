@@ -1,5 +1,5 @@
 [package]
--> name        => hsharp_hlib
+-> name        => hlib
 -> version     => 1.0.0
 -> description => H# toolchain bridge to the `hlib` library from bit.io (no archive code lives here)
 -> license     => MPL-2.0
