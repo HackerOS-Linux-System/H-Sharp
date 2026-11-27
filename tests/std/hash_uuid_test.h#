@@ -1,0 +1,44 @@
+use "std -> test" from "test"
+use "std -> hash" from "hash"
+use "std -> uuid" from "uuid"
+use "std -> net_ip" from "ip"
+
+;; reference values: murmur3_x86_32 / xxHash32 / FNV-1a-64 / RFC 4122 v5 test vectors
+#[test]
+fn test_murmur3_reference_vectors() is
+    test::assert_eq(hash::murmur3("", 0), 0)
+    test::assert_eq(hash::murmur3("", 1), 1364076727)
+    test::assert_eq(hash::murmur3("hello", 0), 613153351)
+    test::assert_eq(hash::murmur3("The quick brown fox jumps over the lazy dog", 0), 776992547)
+end
+
+#[test]
+fn test_xxh32_reference_vectors() is
+    test::assert_eq(hash::xxh32("", 0), 46947589)
+    test::assert_eq(hash::xxh32("a", 0), 1426945110)
+    test::assert_eq(hash::xxh32("abc", 0), 852579327)
+    test::assert_eq(hash::xxh32("Nobody inspects the spammish repetition", 0), 3794352943)
+end
+
+#[test]
+fn test_fnv1a_64_and_crc32() is
+    test::assert_eq(hash::fnv1a_64("a"), -5808556873153909620)
+    test::assert_eq(hash::crc32("123456789"), 3421780262)
+end
+
+#[test]
+fn test_uuid_v5() is
+    test::assert_true(uuid::v5(uuid::namespace_dns(), "python.org") == "886313e1-3b8a-5372-9b90-0c9aee199e5d")
+    test::assert_true(uuid::v5("dns", "python.org") == "886313e1-3b8a-5372-9b90-0c9aee199e5d")
+    test::assert_true(uuid::v5("not-a-uuid", "x") == "")
+end
+
+#[test]
+fn test_ip_validation() is
+    test::assert_true(ip::is_ipv4("10.1.2.3"))
+    test::assert_true(!ip::is_ipv4("a.b.c.d"))
+    test::assert_true(!ip::is_ipv4("01.2.3.4"))
+    test::assert_true(ip::is_ipv6("2001:db8::1"))
+    test::assert_true(!ip::is_ipv6("zzz"))
+    test::assert_true(ip::normalize_ipv6("2001:0db8:0000:0000:0000:0000:0000:0001") == "2001:db8::1")
+end
