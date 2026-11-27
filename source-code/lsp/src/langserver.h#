@@ -175,8 +175,8 @@ fn compute_diagnostics(text: string) -> [string] is
     return diags
 end
 
-;; NOTE: H# has no GC and `@arena` crashes here (invalid free when the JSON string is copied out),
-;; so every request leaks what it allocates — see "known limitations" in bootstraping/PROGRESS.md.
+;; NOTE: H# has no GC. The server process itself never parses: every request runs in a short-lived worker
+;; (`job`, below), so whatever a request allocates is returned to the OS when the worker exits.
 fn diag_params(uri: string, text: string) -> string is
     return lsp::proto::publish_diagnostics_params(uri, compute_diagnostics(text))
 end
@@ -360,7 +360,7 @@ end
 
 ;; ── server loop (lib.rs `run`) ────────────────────────────────────────────────
 pub fn run() -> int is
-    let mut srv: lsp::Server = lsp::new_server("hsharp-lsp", "0.9.0")
+    let mut srv: lsp::Server = lsp::new_server("hsharp-lsp", "1.0.0")
     srv = lsp::set_sync(srv, LSP_SYNC_FULL)
     srv = lsp::enable(srv, "hoverProvider")
     srv = lsp::enable(srv, "documentSymbolProvider")
