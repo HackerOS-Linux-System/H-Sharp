@@ -2,11 +2,9 @@ fn byte_at(s: string, i: int) -> int is
     return __builtin_str_to_char_code(s[i..i+1])
 end
 
-;; H#'s `int` doesn't wrap like a real 32-bit register, so every hash
-;; below reduces modulo 2^32 by hand after each operation that could
-;; overflow it, to stay a well-defined (if not bit-identical to a
-;; native uint32) hash rather than silently overflowing into H#'s
-;; wider integer range.
+;; `int` is a signed 64-bit value. The 32-bit hashes below keep their running value in 0..2^32-1 and use `std -> num`'s
+;; wrapping primitives for every multiplication that could leave that range, so they are bit-for-bit the same as the
+;; reference uint32_t implementations. `fnv1a_64` returns the 64-bit pattern as a (possibly negative) int.
 fn m32(n: int) -> int is
     return n % 4294967296
 end
@@ -23,13 +21,14 @@ pub fn fnv1a(s: string) -> int is
 end
 
 pub fn fnv1a_64(s: string) -> int is
-    ;; Uses the 32-bit FNV prime/offset above — H#'s `int` (64-bit
-    ;; signed) can't safely hold the real FNV-1a 64-bit prime's
-    ;; multiplication without risking sign issues, so this is
-    ;; deliberately the same 32-bit variant as `fnv1a`, not a distinct
-    ;; 64-bit hash. Kept for API compatibility, not bit-for-bit
-    ;; correctness with a real 64-bit FNV-1a.
-    return fnv1a(s)
+    ;; offset basis 14695981039346656037 does not fit a signed literal; this is the same bit pattern
+    let mut hash: int = -3750763034362895579
+    let mut i = 0
+    while i < s.len() is
+        hash = __builtin_num_wrapping_mul(hash ^ byte_at(s, i), 1099511628211)
+        i += 1
+    end
+    return hash
 end
 
 pub fn djb2(s: string) -> int is
@@ -64,13 +63,96 @@ pub fn adler32(s: string) -> int is
     return b * 65536 + a
 end
 
-;; NOT IMPLEMENTED — see module doc comment.
+fn read32(s: string, o: int) -> int is
+    return byte_at(s, o) | (byte_at(s, o + 1) << 8) | (byte_at(s, o + 2) << 16) | (byte_at(s, o + 3) << 24)
+end
+
+;; MurmurHash3, x86 32-bit variant (the one everybody means by "murmur3"), Austin Appleby's reference algorithm.
 pub fn murmur3(s: string, seed: int) -> int is
-    return fnv1a(s)
+    let c1: int = 3432918353
+    let c2: int = 461845907
+    let n: int = s.len()
+    let mut h: int = __builtin_num_u32(seed)
+    let blocks: int = n / 4
+    let mut i: int = 0
+    while i < blocks is
+        let mut k: int = read32(s, i * 4)
+        k = __builtin_num_mul_u32(k, c1)
+        k = __builtin_num_rotl32(k, 15)
+        k = __builtin_num_mul_u32(k, c2)
+        h = h ^ k
+        h = __builtin_num_rotl32(h, 13)
+        h = __builtin_num_add_u32(__builtin_num_mul_u32(h, 5), 3864292196)
+        i += 1
+    end
+    let t: int = blocks * 4
+    let rem: int = n & 3
+    let mut k1: int = 0
+    if rem == 3 is k1 = k1 ^ (byte_at(s, t + 2) << 16) end
+    if rem >= 2 is k1 = k1 ^ (byte_at(s, t + 1) << 8) end
+    if rem >= 1 is
+        k1 = k1 ^ byte_at(s, t)
+        k1 = __builtin_num_mul_u32(k1, c1)
+        k1 = __builtin_num_rotl32(k1, 15)
+        k1 = __builtin_num_mul_u32(k1, c2)
+        h = h ^ k1
+    end
+    h = h ^ __builtin_num_u32(n)
+    h = h ^ (h >> 16)
+    h = __builtin_num_mul_u32(h, 2246822507)
+    h = h ^ (h >> 13)
+    h = __builtin_num_mul_u32(h, 3266489909)
+    h = h ^ (h >> 16)
+    return h
+end
+
+;; xxHash32 with an explicit seed (reference algorithm, https://github.com/Cyan4973/xxHash)
+pub fn xxh32(s: string, seed: int) -> int is
+    let p1: int = 2654435761
+    let p2: int = 2246822519
+    let p3: int = 3266489917
+    let p4: int = 668265263
+    let p5: int = 374761393
+    let n: int = s.len()
+    let mut i: int = 0
+    let mut h: int = 0
+    if n >= 16 is
+        let mut v1: int = __builtin_num_add_u32(__builtin_num_add_u32(seed, p1), p2)
+        let mut v2: int = __builtin_num_add_u32(seed, p2)
+        let mut v3: int = __builtin_num_u32(seed)
+        let mut v4: int = __builtin_num_sub_u32(seed, p1)
+        while i + 16 <= n is
+            v1 = __builtin_num_mul_u32(__builtin_num_rotl32(__builtin_num_add_u32(v1, __builtin_num_mul_u32(read32(s, i), p2)), 13), p1)
+            v2 = __builtin_num_mul_u32(__builtin_num_rotl32(__builtin_num_add_u32(v2, __builtin_num_mul_u32(read32(s, i + 4), p2)), 13), p1)
+            v3 = __builtin_num_mul_u32(__builtin_num_rotl32(__builtin_num_add_u32(v3, __builtin_num_mul_u32(read32(s, i + 8), p2)), 13), p1)
+            v4 = __builtin_num_mul_u32(__builtin_num_rotl32(__builtin_num_add_u32(v4, __builtin_num_mul_u32(read32(s, i + 12), p2)), 13), p1)
+            i += 16
+        end
+        h = __builtin_num_add_u32(__builtin_num_add_u32(__builtin_num_rotl32(v1, 1), __builtin_num_rotl32(v2, 7)), __builtin_num_add_u32(__builtin_num_rotl32(v3, 12), __builtin_num_rotl32(v4, 18)))
+    else
+        h = __builtin_num_add_u32(seed, p5)
+    end
+    h = __builtin_num_add_u32(h, __builtin_num_u32(n))
+    while i + 4 <= n is
+        h = __builtin_num_add_u32(h, __builtin_num_mul_u32(read32(s, i), p3))
+        h = __builtin_num_mul_u32(__builtin_num_rotl32(h, 17), p4)
+        i += 4
+    end
+    while i < n is
+        h = __builtin_num_add_u32(h, __builtin_num_mul_u32(byte_at(s, i), p5))
+        h = __builtin_num_mul_u32(__builtin_num_rotl32(h, 11), p1)
+        i += 1
+    end
+    h = h ^ (h >> 15)
+    h = __builtin_num_mul_u32(h, p2)
+    h = h ^ (h >> 13)
+    h = __builtin_num_mul_u32(h, p3)
+    h = h ^ (h >> 16)
+    return h
 end
 
 pub fn xxhash(s: string) -> int is
-    return fnv1a(s)
+    return xxh32(s, 0)
 end
 
 pub fn crc32(s: string) -> int is
