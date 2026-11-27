@@ -1,4 +1,7 @@
-use "std -> net -> ip" from "ip"
+pub struct Record is
+    pub kind:  string    ;; "A" "AAAA" "NS" "CNAME" "PTR" "MX" "TXT" "SRV" "SOA"
+    pub value: string    ;; MX: "10 mail.example.org."  SRV: "prio weight port target"  TXT: the text
+end
 
 pub fn resolve(hostname: string) -> string is
     let all = resolve_all(hostname)
@@ -6,72 +9,109 @@ pub fn resolve(hostname: string) -> string is
     return all[0]
 end
 
+;; every A / AAAA address of the name
 pub fn resolve_all(hostname: string) -> [string] is
-    let out = __builtin_process_run("getent hosts " + hostname + " 2>/dev/null | awk '{print $1}'")
-    let lines = str_split(__builtin_str_trim(out), "\n")
     let mut result: [string] = []
-    let mut i = 0
-    while i < lines.len() is
-        if lines[i] != "" is result.push(lines[i]) end
-        i += 1
+    for line in str_split(__builtin_dns_resolve_all(hostname), "\n") is
+        if line != "" is result.push(line) end
     end
     return result
 end
 
 pub fn reverse_lookup(ip: string) -> string is
-    let out = __builtin_process_run("getent hosts " + ip + " 2>/dev/null | awk '{print $2}'")
-    return __builtin_str_trim(out)
+    return __builtin_dns_reverse(ip)
 end
 
-;; NOT IMPLEMENTED — `getent` only resolves A/AAAA records; MX/TXT/NS
-;; need a real DNS client speaking the DNS wire protocol (or shelling
-;; out to `dig`, which isn't guaranteed to be installed the way `getent`
-;; is on any glibc system).
-pub fn lookup_mx(domain: string) -> string is return "" end
-pub fn lookup_txt(domain: string) -> string is return "" end
-pub fn lookup_ns(domain: string) -> string is return "" end
-
-pub fn is_valid_ip(ip: string) -> bool is
-    return ip::is_valid(ip)
+fn type_code(kind: string) -> int is
+    if kind == "A" is return 1 end
+    if kind == "NS" is return 2 end
+    if kind == "CNAME" is return 5 end
+    if kind == "SOA" is return 6 end
+    if kind == "PTR" is return 12 end
+    if kind == "MX" is return 15 end
+    if kind == "TXT" is return 16 end
+    if kind == "AAAA" is return 28 end
+    if kind == "SRV" is return 33 end
+    return 0
 end
 
-pub fn is_ipv6(ip: string) -> bool is
-    return ip::is_ipv6(ip)
-end
-
-;; Real (if simple) hostname syntax check — labels of letters/digits/
-;; hyphens, 1-63 chars each, joined by dots. Doesn't verify the domain
-;; actually resolves; use `resolve` for that.
-pub fn is_valid_domain(domain: string) -> bool is
-    if domain == "" || domain.len() > 253 is return false end
-    let labels = str_split(domain, ".")
-    if labels.len() < 2 is return false end
-    let mut i = 0
-    while i < labels.len() is
-        if !is_valid_label(labels[i]) is return false end
-        i += 1
+;; Ask `server` (an IP address; "" = the system resolver) for `kind` records of `name`. `(records, "")` on success —
+;; an empty list means "the name exists but has no such records" — or `([], reason)`.
+pub fn query_server(server: string, name: string, kind: string, timeout_ms: int) -> ([Record], string) is
+    let mut out: [Record] = []
+    let code: int = type_code(kind)
+    if code == 0 is return (out, "unsupported record type `" + kind + "`") end
+    let mut srv: string = server
+    if srv == "" is srv = __builtin_dns_system_server() end
+    let raw: string = __builtin_dns_query(srv, name, code, timeout_ms)
+    if raw.len() > 0 && raw[0..1] == "!" is return (out, raw[1..raw.len()]) end
+    for line in str_split(raw, "\n") is
+        let tab: int = __builtin_str_index_of(line, "\t")
+        if tab > 0 is out.push(Record { kind: line[0..tab], value: line[tab + 1..line.len()] }) end
     end
-    return true
+    return (out, "")
 end
 
-fn is_valid_label(label: string) -> bool is
-    if label.len() == 0 || label.len() > 63 is return false end
-    let mut i = 0
-    while i < label.len() is
-        let c = label[i..i+1]
-        let ok = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "-"
-        if !ok is return false end
-        i += 1
+pub fn query(name: string, kind: string) -> ([Record], string) is
+    return query_server("", name, kind, 3000)
+end
+
+fn values_of(recs: [Record], kind: string) -> [string] is
+    let mut out: [string] = []
+    for r in recs is
+        if r.kind == kind is out.push(r.value) end
     end
-    return true
+    return out
 end
 
-pub fn cidr_contains(cidr: string, ip: string) -> bool is
-    return ip::cidr_network(cidr) == ip::cidr_network(ip + "/" + cidr_prefix(cidr))
+;; MX hosts of a domain, best (lowest preference) first, as "10 mail.example.org."
+pub fn mx(domain: string) -> ([string], string) is
+    let (recs, e) = query(domain, "MX")
+    let vals: [string] = values_of(recs, "MX")
+    let mut sorted: [string] = []
+    let mut used: [bool] = []
+    for v in vals is used.push(false) end
+    let mut n: int = 0
+    while n < vals.len() is
+        let mut best: int = -1
+        let mut best_pref: int = 0
+        let mut i: int = 0
+        while i < vals.len() is
+            if !used[i] is
+                let pref: int = to_int(str_split(vals[i], " ")[0])
+                if best < 0 || pref < best_pref is
+                    best = i
+                    best_pref = pref
+                end
+            end
+            i += 1
+        end
+        used[best] = true
+        sorted.push(vals[best])
+        n += 1
+    end
+    return (sorted, e)
 end
 
-fn cidr_prefix(cidr: string) -> string is
-    let parts = str_split(cidr, "/")
-    if parts.len() != 2 is return "32" end
+pub fn txt(domain: string) -> ([string], string) is
+    let (recs, e) = query(domain, "TXT")
+    return (values_of(recs, "TXT"), e)
+end
+
+pub fn ns(domain: string) -> ([string], string) is
+    let (recs, e) = query(domain, "NS")
+    return (values_of(recs, "NS"), e)
+end
+
+pub fn cname(domain: string) -> ([string], string) is
+    let (recs, e) = query(domain, "CNAME")
+    return (values_of(recs, "CNAME"), e)
+end
+
+;; Kept for older callers: the host of the best MX record ("" when there is none or the lookup failed).
+pub fn lookup_mx(domain: string) -> string is
+    let (hosts, e) = mx(domain)
+    if e != "" || hosts.len() == 0 is return "" end
+    let parts: [string] = str_split(hosts[0], " ")
     return parts[1]
 end
