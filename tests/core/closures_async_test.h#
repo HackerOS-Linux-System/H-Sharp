@@ -1,0 +1,64 @@
+use "std -> test" from "test"
+
+;; closures that outlive the function that made them, with shared mutable captures
+fn make_counter() -> fn() -> int is
+    let mut n: int = 0
+    return || -> int is
+        n += 1
+        return n
+    end
+end
+
+fn make_pair() -> (fn() -> int, fn() -> int) is
+    let mut v: int = 10
+    let inc = || -> int is
+        v += 1
+        return v
+    end
+    let get = || -> int is return v end
+    return (inc, get)
+end
+
+#[test]
+fn test_returned_closure_keeps_its_state() is
+    let a = make_counter()
+    let b = make_counter()
+    test::assert_eq(a(), 1)
+    test::assert_eq(a(), 2)
+    test::assert_eq(b(), 1)
+end
+
+#[test]
+fn test_closures_share_one_captured_variable() is
+    let (inc, get) = make_pair()
+    inc()
+    inc()
+    test::assert_eq(get(), 12)
+end
+
+#[test]
+fn test_local_closure_mutates_enclosing_variable() is
+    let mut total: int = 0
+    let add = |x: int| is total += x end
+    add(3)
+    add(4)
+    test::assert_eq(total, 7)
+end
+
+async fn work(x: int) -> int is
+    return x * 2
+end
+
+async fn chain(x: int) -> int is
+    let a = await work(x)
+    return await work(a)
+end
+
+#[test]
+fn test_async_await() is
+    let h = chain(3)
+    test::assert_eq(await h, 12)
+    let h1 = work(1)
+    let h2 = work(2)
+    test::assert_eq((await h1) + (await h2), 6)
+end
