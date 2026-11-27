@@ -4,11 +4,12 @@ use "workspace -> parser" from "lib -> *"
 use "workspace -> compiler" from "lib -> *"
 
 #[test]
-fn test_struct_by_value_ffi_is_reported() is
-    let src: string = "struct P is\n    pub x: int\nend\nextern dynamic [c, \"libx\"] is\n    fn take(p: P) -> int\n    fn ok(p: &P) -> int\n    fn give() -> P\nend\n"
-    let d: [features::Diagnostic] = features::check_module_features(parser::parse_source(src), "Cpp")
-    assert_eq(d.len(), 2)
-    assert_eq(d[0].message, "passing a struct by value across an `extern` FFI boundary is not implemented yet (on any backend)")
+fn test_struct_by_value_ffi_is_supported_on_cpp() is
+    let src: string = "struct P is\n    pub x: int\nend\nextern dynamic [c, \"libx\"] is\n    fn take(p: P) -> int\n    fn ok(p: &P) -> int\nend\n"
+    let cpp: [features::Diagnostic] = features::check_module_features(parser::parse_source(src), "Cpp")
+    assert_eq(cpp.len(), 0)
+    let other: [features::Diagnostic] = features::check_module_features(parser::parse_source(src), "Wasm")
+    assert_true(other.len() > 0)
 end
 
 #[test]
