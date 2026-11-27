@@ -5,7 +5,7 @@ mod cg
 
 pub struct FacadeOut is
     pub cpp: string
-    pub exports: [hlib::Export]
+    pub exports: [hlib_manifest::Export]
     pub skipped: [string]
 end
 
@@ -22,7 +22,7 @@ pub struct Ctx is
     pub g: cg::Gen
     pub lib: string
     pub out: strbuf::StringBuilder
-    pub exports: [hlib::Export]
+    pub exports: [hlib_manifest::Export]
     pub skipped: [string]
     pub done: map::Map<string, bool>
     pub names: map::Map<string, bool>
@@ -186,7 +186,7 @@ fn emit_fn(c: Ctx, name: string, owner: string, ps: [Par], ret: TyK, call: strin
     if ret.k == "v" is line = line + call + "; " else line = line + "return " + to_abi(ret, call) + "; " end
     line = line + "}\n"
     c.out.push(line)
-    c.exports.push(hlib::Export { name: name, kind: "function", signature: sig, params: abis, returns: ret_abi, generic: false, is_macro: false, api: api, owner: owner })
+    c.exports.push(hlib_manifest::Export { name: name, kind: "function", signature: sig, params: abis, returns: ret_abi, generic: false, is_macro: false, api: api, owner: owner })
 end
 
 fn args_from(ps: [Par]) -> string is
