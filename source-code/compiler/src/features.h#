@@ -17,7 +17,7 @@ pub fn feature_supported_on(f: string, backend: string) -> bool is
     if f == "Await" || f == "AsyncFn" is return true end
     if f == "UnsafeArena" || f == "UnsafeManual" is return backend == "Cpp" end
     if f == "Closures" is return backend == "Cpp" end
-    if f == "StructByValueFfi" is return false end
+    if f == "StructByValueFfi" is return backend == "Cpp" end
     return true
 end
 
@@ -96,10 +96,10 @@ fn check_extern_block(ext: ast::Node, backend: string, structs: map::Set<string>
     for f in ext.kids[3].kids is
         for p in f.kids[0].kids is
             let ty: ast::Node = p.kids[1]
-            if ty.tag == "Named" && structs.has(ty.text) is push_feature(out, "StructByValueFfi", backend, f) end
+            if ty.tag == "Named" && structs.has(ty.text) && !feature_supported_on("StructByValueFfi", backend) is push_feature(out, "StructByValueFfi", backend, f) end
         end
         let r: ast::Node = f.kids[1]
-        if r.tag == "Named" && structs.has(r.text) is push_feature(out, "StructByValueFfi", backend, f) end
+        if r.tag == "Named" && structs.has(r.text) && !feature_supported_on("StructByValueFfi", backend) is push_feature(out, "StructByValueFfi", backend, f) end
     end
 end
 
