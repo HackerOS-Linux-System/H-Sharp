@@ -1,0 +1,265 @@
+pub struct Report is
+    pub out: string          ;; the migrated source
+    pub changed: bool
+    pub skipped: string      ;; non-empty: why the file was left alone
+    pub n_println: int
+    pub n_write: int
+    pub n_kill: int
+    pub n_shell_left: int    ;; other `proc::shell(..)` calls (nothing to rewrite automatically)
+    pub using_changed: bool
+    pub posix_added: bool
+end
+
+struct Edit is
+    pub a: int
+    pub b: int
+    pub text: string
+end
+
+fn is_op(t: lexer::Token, s: string) -> bool is
+    return t.kind == "op" && t.text == s
+end
+
+fn is_word(t: lexer::Token, s: string) -> bool is
+    return (t.kind == "ident" || t.kind == "kw") && t.text == s
+end
+
+fn user_fns(toks: [lexer::Token]) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i + 1 < toks.len() is
+        if is_word(toks[i], "fn") && (toks[i + 1].kind == "ident" || toks[i + 1].kind == "kw") is out.push(toks[i + 1].text) end
+        i += 1
+    end
+    return out
+end
+
+fn has_name(xs: [string], s: string) -> bool is
+    for x in xs is
+        if x == s is return true end
+    end
+    return false
+end
+
+;; alias of `use "std -> <module>" from "<alias>"`, "" when absent
+fn import_alias(toks: [lexer::Token], module: string) -> string is
+    let want: string = "std -> " + module
+    let mut i: int = 0
+    while i + 3 < toks.len() is
+        if is_word(toks[i], "use") && toks[i + 1].kind == "str" && toks[i + 1].text == want && is_word(toks[i + 2], "from") && toks[i + 3].kind == "str" is
+            return toks[i + 3].text
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn signal_of(flag: string) -> string is
+    if flag == "" || flag == "-15" || flag == "-TERM" || flag == "-SIGTERM" is return "SIGTERM" end
+    if flag == "-9" || flag == "-KILL" || flag == "-SIGKILL" is return "SIGKILL" end
+    if flag == "-1" || flag == "-HUP" || flag == "-SIGHUP" is return "SIGHUP" end
+    if flag == "-2" || flag == "-INT" || flag == "-SIGINT" is return "SIGINT" end
+    if flag == "-3" || flag == "-QUIT" || flag == "-SIGQUIT" is return "SIGQUIT" end
+    if flag == "-10" || flag == "-USR1" || flag == "-SIGUSR1" is return "SIGUSR1" end
+    if flag == "-12" || flag == "-USR2" || flag == "-SIGUSR2" is return "SIGUSR2" end
+    if flag == "-18" || flag == "-CONT" || flag == "-SIGCONT" is return "SIGCONT" end
+    if flag == "-19" || flag == "-STOP" || flag == "-SIGSTOP" is return "SIGSTOP" end
+    return ""
+end
+
+fn all_digits(s: string) -> bool is
+    if s.len() == 0 is return false end
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c < 48 || c > 57 is return false end
+        i += 1
+    end
+    return true
+end
+
+;; index of the `)` that closes the `(` at `open`, or -1
+fn close_paren(toks: [lexer::Token], open: int) -> int is
+    let mut depth: int = 0
+    let mut i: int = open
+    while i < toks.len() is
+        if is_op(toks[i], "(") is depth += 1 end
+        if is_op(toks[i], ")") is
+            depth -= 1
+            if depth == 0 is return i end
+        end
+        i += 1
+    end
+    return -1
+end
+
+fn apply(src: string, edits: [Edit]) -> string is
+    ;; edits are collected left to right and never overlap: rebuild the text in one pass
+    let mut out: string = ""
+    let mut pos: int = 0
+    for e in edits is
+        out = out + src[pos..e.a] + e.text
+        pos = e.b
+    end
+    return out + src[pos..src.len()]
+end
+
+;; end of the leading block of `;;` comment / blank lines (where a new `using` line may go)
+fn header_end(src: string) -> int is
+    let mut i: int = 0
+    let n: int = src.len()
+    let mut last: int = 0
+    while i < n is
+        let mut e: int = i
+        while e < n && byte_at(src, e) != 10 is e += 1 end
+        let line: string = src[i..e]
+        let mut k: int = 0
+        while k < line.len() && (byte_at(line, k) == 32 || byte_at(line, k) == 9 || byte_at(line, k) == 13) is k += 1 end
+        let blank: bool = k == line.len()
+        let comment: bool = k + 1 < line.len() && byte_at(line, k) == 59 && byte_at(line, k + 1) == 59
+        if !(blank || comment) is return last end
+        i = e + 1
+        last = if i > n is n else i end
+    end
+    return last
+end
+
+;; project_2027: files without `using` already read as 2027 (Bit.hk `[edition]`), so `write` must not be rewritten
+pub fn migrate(src: string, project_2027: bool) -> Report is
+    let toks: [lexer::Token] = lexer::tokenize(src)
+    let mut r: Report = Report { out: src, changed: false, skipped: "", n_println: 0, n_write: 0, n_kill: 0, n_shell_left: 0, using_changed: false, posix_added: false }
+    let n: int = toks.len()
+    ;; declared edition
+    let mut using_idx: int = -1
+    let mut i: int = 0
+    while i + 1 < n && using_idx < 0 is
+        if is_word(toks[i], "using") && toks[i + 1].kind == "str" is using_idx = i + 1 end
+        i += 1
+    end
+    let mut file_year: int = if project_2027 is 2027 else 2026 end
+    if using_idx >= 0 is
+        let y: string = toks[using_idx].text
+        if y == "2026" is file_year = 2026
+        elsif y == "2027" is file_year = 2027
+        else
+            r.skipped = "declares edition `" + y + "`, which `h# fix` does not know how to migrate"
+            return r
+        end
+    end
+    let from_2026: bool = file_year == 2026
+    let user: [string] = user_fns(toks)
+    let proc_alias: string = import_alias(toks, "process")
+    let mut posix_alias: string = import_alias(toks, "posix")
+    let mut need_posix: bool = false
+    let mut edits: [Edit] = []
+    i = 0
+    while i < n is
+        let t: lexer::Token = toks[i]
+        let mut handled: bool = false
+        if (t.kind == "ident" || t.kind == "kw") && i + 1 < n && is_op(toks[i + 1], "(") is
+            let after_dot: bool = i > 0 && (is_op(toks[i - 1], ".") || is_op(toks[i - 1], "::"))
+            if !after_dot && !has_name(user, t.text) is
+                if t.text == "println" is
+                    edits.push(Edit { a: t.bs, b: t.be, text: "writeln" })
+                    r.n_println += 1
+                elsif t.text == "write" && from_2026 is
+                    edits.push(Edit { a: t.bs, b: t.be, text: "writeln" })
+                    r.n_write += 1
+                end
+            end
+        end
+        if proc_alias != "" && t.kind == "ident" && t.text == proc_alias && i + 3 < n && is_op(toks[i + 1], "::") && is_word(toks[i + 2], "shell") && is_op(toks[i + 3], "(") is
+            let close: int = close_paren(toks, i + 3)
+            let mut done: bool = false
+            if close > 0 && toks[i + 4].kind == "str" && toks[i + 4].text.len() >= 4 && toks[i + 4].text[0..4] == "kill" is
+                let words: [string] = str_split(__builtin_str_trim(toks[i + 4].text), " ")
+                let mut flag: string = ""
+                let mut rest: string = ""
+                if words.len() >= 2 && words[1].len() > 0 && words[1][0..1] == "-" is
+                    flag = words[1]
+                    if words.len() >= 3 is rest = words[2] end
+                elsif words.len() >= 2 is
+                    rest = words[1]
+                end
+                let sig: string = signal_of(flag)
+                if sig != "" is
+                    let mut pidexpr: string = ""
+                    if all_digits(rest) && close == i + 5 is
+                        pidexpr = rest
+                    elsif rest == "" && close > i + 6 && is_op(toks[i + 5], "+") is
+                        let first: int = i + 6
+                        let last: int = close - 1
+                        if is_word(toks[first], "to_string") && is_op(toks[first + 1], "(") && close_paren(toks, first + 1) == last && last > first + 2 is
+                            pidexpr = src[toks[first + 2].bs..toks[last - 1].be]
+                        else
+                            pidexpr = "to_int(" + src[toks[first].bs..toks[last].be] + ")"
+                        end
+                    end
+                    if pidexpr != "" is
+                        if posix_alias == "" is posix_alias = "posix" end
+                        edits.push(Edit { a: t.bs, b: toks[close].be, text: posix_alias + "::kill(" + pidexpr + ", " + posix_alias + "::" + sig + ")" })
+                        r.n_kill += 1
+                        need_posix = true
+                        done = true
+                        i = close
+                    end
+                end
+            end
+            if !done is r.n_shell_left += 1 end
+        end
+        i += 1
+    end
+    ;; using line + posix import
+    let mut head: string = ""
+    if using_idx >= 0 is
+        if from_2026 is
+            let ut: lexer::Token = toks[using_idx]
+            let quoted: bool = ut.be - ut.bs >= 2 && src[ut.bs..ut.bs + 1] == "\""
+            edits.push(Edit { a: ut.bs, b: ut.be, text: if quoted is "\"2027\"" else "2027" end })
+            r.using_changed = true
+        end
+    elsif from_2026 is
+        head = "using \"2027\"\n"
+        r.using_changed = true
+    end
+    if need_posix && import_alias(toks, "posix") == "" is
+        head = head + "use \"std -> posix\" from \"posix\"\n"
+        r.posix_added = true
+    end
+    if head != "" is
+        if using_idx >= 0 is
+            ;; right after the `using` line
+            let ut2: lexer::Token = toks[using_idx]
+            let mut e2: int = ut2.be
+            while e2 < src.len() && byte_at(src, e2) != 10 is e2 += 1 end
+            if e2 < src.len() is e2 += 1 end
+            edits.push(Edit { a: e2, b: e2, text: head })
+        else
+            let at: int = header_end(src)
+            edits.push(Edit { a: at, b: at, text: head + "\n" })
+        end
+    end
+    ;; edits must be ordered by position for `apply`
+    let mut sorted: [Edit] = []
+    let mut used: [bool] = []
+    for e in edits is used.push(false) end
+    let mut k: int = 0
+    while k < edits.len() is
+        let mut best: int = -1
+        let mut j: int = 0
+        while j < edits.len() is
+            if !used[j] && (best < 0 || edits[j].a < edits[best].a || (edits[j].a == edits[best].a && edits[j].b < edits[best].b)) is best = j end
+            j += 1
+        end
+        used[best] = true
+        sorted.push(edits[best])
+        k += 1
+    end
+    if sorted.len() == 0 is
+        r.skipped = "already edition 2027, nothing to rewrite"
+        return r
+    end
+    r.out = apply(src, sorted)
+    r.changed = r.out != src
+    return r
+end
