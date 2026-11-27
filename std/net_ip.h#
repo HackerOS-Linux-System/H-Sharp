@@ -1,3 +1,5 @@
+use "std -> http" from "http"
+
 fn octets(s: string) -> [int] is
     let parts = str_split(s, ".")
     let mut out: [int] = []
@@ -9,20 +11,19 @@ fn octets(s: string) -> [int] is
     return out
 end
 
+;; Strict dotted-quad check (inet_pton): "1.2.3.4" yes; "01.2.3.4", "1.2.3", "a.b.c.d", "256.1.1.1" no.
 pub fn is_ipv4(s: string) -> bool is
-    let parts = octets(s)
-    if parts.len() != 4 is return false end
-    let mut i = 0
-    while i < parts.len() is
-        if parts[i] < 0 || parts[i] > 255 is return false end
-        i += 1
-    end
-    return true
+    return __builtin_ip_is_v4(s)
 end
 
-;; NOT IMPLEMENTED — see module doc comment.
+;; Any textual IPv6 form accepted by inet_pton: "::1", "2001:db8::ff00:42:8329", "::ffff:192.0.2.1".
 pub fn is_ipv6(s: string) -> bool is
-    return false
+    return __builtin_ip_is_v6(s)
+end
+
+;; Canonical (compressed, lowercase) form of an IPv6 address, "" when `s` is not one.
+pub fn normalize_ipv6(s: string) -> string is
+    return __builtin_ip_normalize_v6(s)
 end
 
 pub fn is_valid(s: string) -> bool is
@@ -113,9 +114,12 @@ pub fn my_ip() -> string is
     return __builtin_str_trim(out)
 end
 
-;; NOT IMPLEMENTED — would need an outbound HTTP call to a "what's my
-;; IP" service; std -> http is http-only (no TLS) and most such services
-;; are https-only, so this isn't wired up.
+;; The address the outside world sees for this machine, asked of a plain-http service (this runtime has no TLS, so the
+;; https-only "what is my IP" sites cannot be used). Needs outbound internet access; "" on any failure.
 pub fn public_ip() -> string is
+    let r = http::get_full("http://checkip.amazonaws.com")
+    if r.status != 200 is return "" end
+    let ip = __builtin_str_trim(r.body)
+    if is_valid(ip) is return ip end
     return ""
 end
