@@ -1,9 +1,6 @@
-pub fn diff_lines(a: string, b: string) -> string is
-    let la = str_split(a, "\n")
-    let lb = str_split(b, "\n")
+fn script(la: [string], lb: [string]) -> [string] is
     let n = la.len()
     let m = lb.len()
-
     ;; lcs[i][j] = length of the LCS of la[i..] and lb[j..]
     let mut lcs: [[int]] = []
     let mut i = 0
@@ -29,37 +26,114 @@ pub fn diff_lines(a: string, b: string) -> string is
         end
         i -= 1
     end
-
-    let mut out = ""
+    let mut out: [string] = []
     let mut x = 0
     let mut y = 0
     while x < n && y < m is
         if la[x] == lb[y] is
-            out = out + "  " + la[x] + "\n"
+            out.push("  " + la[x])
             x += 1
             y += 1
         else is
             if lcs[x + 1][y] >= lcs[x][y + 1] is
-                out = out + "- " + la[x] + "\n"
+                out.push("- " + la[x])
                 x += 1
             else is
-                out = out + "+ " + lb[y] + "\n"
+                out.push("+ " + lb[y])
                 y += 1
             end
         end
     end
-    while x < n is out = out + "- " + la[x] + "\n" x += 1 end
-    while y < m is out = out + "+ " + lb[y] + "\n" y += 1 end
+    while x < n is out.push("- " + la[x]) x += 1 end
+    while y < m is out.push("+ " + lb[y]) y += 1 end
     return out
 end
 
-;; NOT IMPLEMENTED — real gaps, not silently faked.
-pub fn diff_chars(a: string, b: string) -> string is
-    return diff_lines(a, b)
+pub fn diff_lines(a: string, b: string) -> string is
+    let ops = script(str_split(a, "\n"), str_split(b, "\n"))
+    let mut out = ""
+    for op in ops is out = out + op + "\n" end
+    return out
 end
 
+;; one UTF-8 character per element
+fn utf8_chars(s: string) -> [string] is
+    let mut out: [string] = []
+    let n = s.len()
+    let mut i = 0
+    while i < n is
+        let b = byte_at(s, i)
+        let mut w = 1
+        if b >= 240 is w = 4 elsif b >= 224 is w = 3 elsif b >= 192 is w = 2 end
+        let mut e = i + w
+        if e > n is e = n end
+        out.push(s[i..e])
+        i = e
+    end
+    return out
+end
+
+fn escape_nl(s: string) -> string is
+    if s == "\n" is return "\\n" end
+    return s
+end
+
+;; Character-level diff. Runs of equal / removed / added characters are merged into one entry each, in the same
+;; "  " / "- " / "+ " format as `diff_lines`; a newline inside a run is written as the two characters `\n`.
+pub fn diff_chars(a: string, b: string) -> string is
+    let ops = script(utf8_chars(a), utf8_chars(b))
+    let mut out = ""
+    let mut cur_tag = ""
+    let mut cur = ""
+    for op in ops is
+        let tag = op[0..2]
+        let ch = escape_nl(op[2..op.len()])
+        if tag == cur_tag is
+            cur = cur + ch
+        else is
+            if cur_tag != "" is out = out + cur_tag + cur + "\n" end
+            cur_tag = tag
+            cur = ch
+        end
+    end
+    if cur_tag != "" is out = out + cur_tag + cur + "\n" end
+    return out
+end
+
+;; Apply a `diff_lines` diff to `original`. Returns `(patched, "")`, or `(original, reason)` when the diff does not
+;; belong to this text (a "  " or "- " line differs from the original at that position) or is malformed.
+pub fn patch_checked(original: string, diff: string) -> (string, string) is
+    let ol = str_split(original, "\n")
+    let dl = str_split(diff, "\n")
+    let mut out: [string] = []
+    let mut oi = 0
+    let mut n = 0
+    for line in dl is
+        n += 1
+        if line.len() == 0 is continue end
+        if line.len() < 2 is return (original, "malformed diff line " + to_string(n)) end
+        let tag = line[0..2]
+        let text = line[2..line.len()]
+        if tag == "  " || tag == "- " is
+            if oi >= ol.len() || ol[oi] != text is
+                return (original, "diff does not apply: line " + to_string(n) + " does not match the original")
+            end
+            oi += 1
+            if tag == "  " is out.push(text) end
+        elsif tag == "+ " is
+            out.push(text)
+        else is
+            return (original, "malformed diff line " + to_string(n))
+        end
+    end
+    if oi != ol.len() is return (original, "diff does not apply: it covers " + to_string(oi) + " of " + to_string(ol.len()) + " lines") end
+    return (str_join(out, "\n"), "")
+end
+
+;; `patch_checked` without the error: the original text comes back unchanged when the diff does not apply.
 pub fn patch(original: string, diff: string) -> string is
-    return original
+    let (r, _e) = patch_checked(original, diff)
+    return r
 end
 
 pub fn is_equal(a: string, b: string) -> bool is
