@@ -1,0 +1,45 @@
+pub fn wrapping_add(a: int, b: int) -> int is return __builtin_num_wrapping_add(a, b) end
+pub fn wrapping_sub(a: int, b: int) -> int is return __builtin_num_wrapping_sub(a, b) end
+pub fn wrapping_mul(a: int, b: int) -> int is return __builtin_num_wrapping_mul(a, b) end
+
+;; ── 64-bit checked: (result, "") or (0, "overflow") ──────────────────────────
+pub fn checked_add(a: int, b: int) -> (int, string) is
+    if __builtin_num_add_overflows(a, b) is return (0, "overflow") end
+    return (a + b, "")
+end
+
+pub fn checked_sub(a: int, b: int) -> (int, string) is
+    if __builtin_num_sub_overflows(a, b) is return (0, "overflow") end
+    return (a - b, "")
+end
+
+pub fn checked_mul(a: int, b: int) -> (int, string) is
+    if __builtin_num_mul_overflows(a, b) is return (0, "overflow") end
+    return (a * b, "")
+end
+
+pub fn overflows_add(a: int, b: int) -> bool is return __builtin_num_add_overflows(a, b) end
+pub fn overflows_sub(a: int, b: int) -> bool is return __builtin_num_sub_overflows(a, b) end
+pub fn overflows_mul(a: int, b: int) -> bool is return __builtin_num_mul_overflows(a, b) end
+
+;; ── 32-bit: the value is kept in 0..4294967295 (u32) ─────────────────────────
+pub fn to_u32(a: int) -> int is return __builtin_num_u32(a) end          ;; a mod 2^32
+pub fn to_i32(a: int) -> int is return __builtin_num_i32(a) end          ;; reinterpret the low 32 bits as signed
+pub fn add_u32(a: int, b: int) -> int is return __builtin_num_add_u32(a, b) end
+pub fn sub_u32(a: int, b: int) -> int is return __builtin_num_sub_u32(a, b) end
+pub fn mul_u32(a: int, b: int) -> int is return __builtin_num_mul_u32(a, b) end
+pub fn shl_u32(a: int, n: int) -> int is return __builtin_num_shl_u32(a, n) end
+pub fn shr_u32(a: int, n: int) -> int is return __builtin_num_shr_u32(a, n) end
+pub fn rotl32(a: int, n: int) -> int is return __builtin_num_rotl32(a, n) end
+pub fn rotr32(a: int, n: int) -> int is return __builtin_num_rotr32(a, n) end
+
+;; ── 64-bit unsigned view ─────────────────────────────────────────────────────
+pub fn shr_u64(a: int, n: int) -> int is return __builtin_num_shr_u64(a, n) end   ;; logical shift (`>>` is arithmetic)
+pub fn div_u64(a: int, b: int) -> int is return __builtin_num_div_u64(a, b) end   ;; 0 when b == 0
+pub fn rem_u64(a: int, b: int) -> int is return __builtin_num_rem_u64(a, b) end
+pub fn rotl64(a: int, n: int) -> int is return __builtin_num_rotl64(a, n) end
+pub fn rotr64(a: int, n: int) -> int is return __builtin_num_rotr64(a, n) end
+
+pub fn popcount(a: int) -> int is return __builtin_num_popcount(a) end
+pub fn leading_zeros(a: int) -> int is return __builtin_num_clz(a) end
+pub fn trailing_zeros(a: int) -> int is return __builtin_num_ctz(a) end
