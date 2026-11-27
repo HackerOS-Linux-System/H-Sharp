@@ -1,14 +1,17 @@
+using "2027"
+;; H# standard library — std -> net_http                                   (HTTP client + a small HTTP/1.1 server)
 use "std -> http" from "http"
+use "std -> tcp" from "tcp"
 
+;; ── client ───────────────────────────────────────────────────────────────────
+;; `http://` and `https://` (system OpenSSL, certificate and host verified — see `std -> http` for tls_ca / tls_insecure).
 pub fn get(url: string) -> http::Response is
     return http::get_full(url)
 end
 
-;; NOT IMPLEMENTED — headers on outgoing requests aren't supported by
-;; the backend yet; this currently just ignores `headers` and issues a
-;; plain GET rather than silently pretending they were sent.
-pub fn get_with_headers(url: string, headers: any) -> http::Response is
-    return get(url)
+;; Headers are `"Name: value"` strings. (Used to be accepted and silently ignored.)
+pub fn get_with_headers(url: string, headers: [string]) -> http::Response is
+    return http::get_with_headers(url, headers)
 end
 
 pub fn post(url: string, body: string) -> http::Response is
@@ -16,22 +19,230 @@ pub fn post(url: string, body: string) -> http::Response is
 end
 
 pub fn put(url: string, body: string) -> http::Response is
-    return Response { status: 0, body: "put_full is not implemented in std/http.h# yet" }
+    return http::put_full(url, body)
 end
 
 pub fn delete(url: string) -> http::Response is
-    return Response { status: 0, body: "delete_full is not implemented in std/http.h# yet" }
+    return http::delete_full(url)
 end
 
-;; ── Server — NOT IMPLEMENTED ─────────────────────────────────────────
-struct Request is
-    pub method: string
-    pub path:   string
-    pub body:   string
+pub fn request(method: string, url: string, headers: [string], body: string) -> http::Response is
+    return http::request(method, url, headers, body)
 end
 
-pub fn listen(port: int) -> bool is
+;; ── server ───────────────────────────────────────────────────────────────────
+;;
+;;     fn hello(req: net_http::Request) -> http::Response is
+;;         return http::Response { status: 200, body: "hello " + req.path }
+;;     end
+;;
+;;     let s = net_http::new_server()
+;;     net_http::route(s, "GET", "/hello", hello)
+;;     net_http::route(s, "GET", "/static/*", hello)       ;; a trailing `*` matches any path with that prefix
+;;     let e = net_http::bind(s, "127.0.0.1", 8080)
+;;     if e == "" is net_http::serve(s) end                ;; blocks; serve_n(s, 1) handles exactly one request
+;;
+;; One connection at a time, `Connection: close`, request line + headers capped at 16 KiB and the body at 1 MiB,
+;; 5 s read timeout per connection. The Content-Type is guessed from the body (`{`/`[` = JSON, `<` = HTML, else text).
+pub struct Request is
+    pub method:  string
+    pub path:    string
+    pub query:   string
+    pub headers: string
+    pub body:    string
+    pub peer:    string
+end
+
+struct Route is
+    pub method:  string
+    pub path:    string
+    pub handler: fn(Request) -> http::Response
+end
+
+pub struct Server is
+    pub routes:   [Route]
+    pub listener: tcp::TcpStream
+    pub port:     int
+end
+
+pub fn new_server() -> Server is
+    return Server { routes: [], listener: tcp::TcpStream { handle: -1, host: "", port: 0 }, port: 0 }
+end
+
+;; method "*" matches every method
+pub fn route(s: Server, method: string, path: string, handler: fn(Request) -> http::Response) is
+    s.routes.push(Route { method: method, path: path, handler: handler })
+end
+
+;; Start listening ("" = every interface; port 0 picks a free one, see `port(s)`). Returns "" or the reason.
+pub fn bind(s: Server, host: string, port: int) -> string is
+    let l: tcp::TcpStream = tcp::listen(host, port)
+    if l.handle < 0 is return tcp::last_error() end
+    s.listener = l
+    s.port = l.port
+    return ""
+end
+
+pub fn port(s: Server) -> int is
+    return s.port
+end
+
+pub fn shutdown(s: Server) is
+    if s.listener.handle >= 0 is tcp::close(s.listener) end
+    s.listener = tcp::TcpStream { handle: -1, host: "", port: 0 }
+end
+
+;; header lookup on a request (case-insensitive, "" when absent)
+pub fn header(req: Request, name: string) -> string is
+    let want: string = __builtin_str_to_lower(name)
+    for line in str_split(req.headers, "\n") is
+        let l: string = __builtin_str_trim(line)
+        let c: int = __builtin_str_index_of(l, ":")
+        if c > 0 && __builtin_str_to_lower(l[0..c]) == want is
+            return __builtin_str_trim(l[c + 1..l.len()])
+        end
+    end
+    return ""
+end
+
+fn reason(status: int) -> string is
+    if status == 200 is return "OK" end
+    if status == 201 is return "Created" end
+    if status == 204 is return "No Content" end
+    if status == 301 is return "Moved Permanently" end
+    if status == 302 is return "Found" end
+    if status == 304 is return "Not Modified" end
+    if status == 400 is return "Bad Request" end
+    if status == 401 is return "Unauthorized" end
+    if status == 403 is return "Forbidden" end
+    if status == 404 is return "Not Found" end
+    if status == 405 is return "Method Not Allowed" end
+    if status == 413 is return "Payload Too Large" end
+    if status == 500 is return "Internal Server Error" end
+    if status == 503 is return "Service Unavailable" end
+    return "Status"
+end
+
+fn content_type(body: string) -> string is
+    let t: string = __builtin_str_trim(body)
+    if t.len() > 0 is
+        let c: string = t[0..1]
+        if c == "{" || c == "[" is return "application/json" end
+        if c == "<" is return "text/html; charset=utf-8" end
+    end
+    return "text/plain; charset=utf-8"
+end
+
+fn send_response(c: tcp::TcpStream, status: int, body: string) is
+    let head: string = "HTTP/1.1 " + to_string(status) + " " + reason(status) + "\r\nContent-Type: " + content_type(body) + "\r\nContent-Length: " + to_string(body.len()) + "\r\nConnection: close\r\n\r\n"
+    tcp::send(c, head + body)
+end
+
+fn path_matches(pattern: string, path: string) -> bool is
+    if pattern == path is return true end
+    let n: int = pattern.len()
+    if n > 0 && pattern[n - 1..n] == "*" is
+        let prefix: string = pattern[0..n - 1]
+        return path.len() >= prefix.len() && path[0..prefix.len()] == prefix
+    end
     return false
 end
 
-pub fn route(method: string, path: string, handler: fn(Request) -> http::Response) is end
+;; reads one request off the connection: (request, status, error). status != 0 means "answer with this error status".
+fn read_request(c: tcp::TcpStream) -> (Request, int, string) is
+    let empty: Request = Request { method: "", path: "", query: "", headers: "", body: "", peer: tcp::peer(c) }
+    let mut buf: string = ""
+    let mut head_end: int = -1
+    while head_end < 0 is
+        if buf.len() > 16384 is return (empty, 413, "headers too large") end
+        let (chunk, e) = tcp::try_recv(c, 4096)
+        if e != "" is return (empty, 0, e) end
+        buf = buf + chunk
+        head_end = __builtin_str_index_of(buf, "\r\n\r\n")
+    end
+    let head: string = buf[0..head_end]
+    let mut body: string = buf[head_end + 4..buf.len()]
+    let lines: [string] = str_split(head, "\r\n")
+    let parts: [string] = str_split(lines[0], " ")
+    if parts.len() < 2 is return (empty, 400, "bad request line") end
+    let target: string = parts[1]
+    let q: int = __builtin_str_index_of(target, "?")
+    let mut path: string = target
+    let mut query: string = ""
+    if q >= 0 is
+        path = target[0..q]
+        query = target[q + 1..target.len()]
+    end
+    let mut hdrs: string = ""
+    let mut i: int = 1
+    while i < lines.len() is
+        hdrs = hdrs + lines[i] + "\n"
+        i += 1
+    end
+    let req: Request = Request { method: parts[0], path: path, query: query, headers: hdrs, body: "", peer: tcp::peer(c) }
+    let cl: string = header(req, "Content-Length")
+    if cl != "" is
+        let want: int = to_int(cl)
+        if want > 1048576 is return (empty, 413, "body too large") end
+        while body.len() < want is
+            let (chunk, e) = tcp::try_recv(c, 65536)
+            if e != "" is return (empty, 0, e) end
+            body = body + chunk
+        end
+        if body.len() > want is body = body[0..want] end
+    end
+    return (Request { method: parts[0], path: path, query: query, headers: hdrs, body: body, peer: req.peer }, 0, "")
+end
+
+;; Accept one connection, answer it, close it. Returns "" or what went wrong (a failing client never stops `serve`).
+pub fn serve_once(s: Server) -> string is
+    if s.listener.handle < 0 is return "server is not bound (call net_http::bind first)" end
+    let c: tcp::TcpStream = tcp::accept(s.listener)
+    if c.handle < 0 is return tcp::last_error() end
+    defer tcp::close(c)
+    tcp::set_timeout(c, 5000)
+    let (req, status, e) = read_request(c)
+    if status != 0 is
+        send_response(c, status, e)
+        return e
+    end
+    if e != "" is return e end
+    let mut path_seen: bool = false
+    for r in s.routes is
+        if path_matches(r.path, req.path) is
+            path_seen = true
+            if r.method == "*" || r.method == req.method is
+                let h: fn(Request) -> http::Response = r.handler
+                let resp: http::Response = h(req)
+                send_response(c, resp.status, resp.body)
+                return ""
+            end
+        end
+    end
+    if path_seen is
+        send_response(c, 405, "method not allowed")
+    else
+        send_response(c, 404, "not found")
+    end
+    return ""
+end
+
+;; Handle exactly `n` connections, then return (handy in tests).
+pub fn serve_n(s: Server, n: int) -> string is
+    let mut i: int = 0
+    while i < n is
+        let e: string = serve_once(s)
+        if e == "server is not bound (call net_http::bind first)" is return e end
+        i += 1
+    end
+    return ""
+end
+
+;; Serve forever. Returns only if the server is not bound.
+pub fn serve(s: Server) -> string is
+    while true is
+        let e: string = serve_once(s)
+        if e == "server is not bound (call net_http::bind first)" is return e end
+    end
+    return ""
+end
