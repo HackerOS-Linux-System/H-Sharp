@@ -1,0 +1,102 @@
+using "2027"
+use "std -> test" from "test"
+use "std -> conc" from "conc"
+
+#[test]
+fn test_group_runs_tasks_and_channels_carry_values() is
+    let g = conc::group()
+    let c = conc::chan(8, 0)
+    conc::spawn(g, |x: conc::Group| -> err is
+        let mut i: int = 0
+        while i < 3 is
+            conc::send(c, i * 10)
+            i += 1
+        end
+        return ""
+    end)
+    test::assert_true(conc::join_timeout(g, 3000) == "")
+    let (a, _e1) = conc::recv(c)
+    let (b, _e2) = conc::recv(c)
+    let (d, e3) = conc::recv(c)
+    test::assert_true(a == 0 && b == 10 && d == 20 && e3 == "")
+end
+
+#[test]
+fn test_first_error_cancels_the_siblings() is
+    let g = conc::group()
+    conc::spawn(g, |x: conc::Group| -> err is
+        if conc::sleep(x, 5000) is return "slept the whole time" end
+        return ""
+    end)
+    conc::spawn(g, |x: conc::Group| -> err is return "boom" end)
+    test::assert_true(conc::join_timeout(g, 3000) == "boom")
+end
+
+#[test]
+fn test_timeout_cancels_and_reports() is
+    let e = conc::with_timeout(100, |x: conc::Group| -> err is
+        while !conc::cancelled(x) is conc::sleep(x, 5) end
+        return ""
+    end)
+    test::assert_true(e == "timeout")
+end
+
+#[test]
+fn test_child_group_is_cancelled_with_its_parent() is
+    let p = conc::group()
+    let ch = conc::child(p)
+    test::assert_true(!conc::cancelled(ch))
+    conc::cancel(p)
+    test::assert_true(conc::cancelled(ch))
+    test::assert_true(!conc::sleep(ch, 1000))
+end
+
+#[test]
+fn test_rendezvous_strings_close_and_recv_timeout() is
+    let s = conc::chan(0, "")
+    let g = conc::group()
+    conc::spawn(g, |x: conc::Group| -> err is
+        conc::send(s, "hello")
+        conc::send(s, "world")
+        conc::close(s)
+        return ""
+    end)
+    let (w1, _a) = conc::recv(s)
+    let (w2, _b) = conc::recv(s)
+    let (w3, e3) = conc::recv(s)
+    test::assert_true(w1 == "hello" && w2 == "world" && w3 == "" && e3 == "closed")
+    conc::join(g)
+    let idle = conc::chan(1, 0)
+    let (_v, e4) = conc::recv_in(idle, conc::group(), 40)
+    test::assert_true(e4 == "timeout")
+end
+
+#[test]
+fn test_select_picks_the_ready_channel() is
+    let a = conc::chan(1, 0)
+    let b = conc::chan(1, 0)
+    conc::send(b, 7)
+    let (i, v, e) = conc::select([a, b], conc::group(), 100)
+    test::assert_true(i == 1 && v == 7 && e == "")
+    let (i2, _v2, e2) = conc::select([a, b], conc::group(), 30)
+    test::assert_true(i2 == -1 && e2 == "timeout")
+    conc::close(a)
+    conc::close(b)
+    let (_i3, _v3, e3) = conc::select([a, b], conc::group(), 30)
+    test::assert_true(e3 == "closed")
+end
+
+#[test]
+fn test_scope_joins_what_it_spawned() is
+    let done = conc::chan(4, 0)
+    let e = conc::scope(|g: conc::Group| -> err is
+        conc::spawn(g, |x: conc::Group| -> err is
+            conc::sleep(x, 30)
+            conc::send(done, 1)
+            return ""
+        end)
+        return ""
+    end)
+    test::assert_true(e == "")
+    test::assert_true(conc::len(done) == 1)
+end
