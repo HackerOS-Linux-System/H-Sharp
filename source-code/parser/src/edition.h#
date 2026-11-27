@@ -1,25 +1,33 @@
 use "std -> strbuf" from "strbuf"
+use "std -> map" from "map"
 
 mod ast
 
 pub fn toolchain_version() -> string is
-    return "0.9.0"
+    return "1.0.0"
 end
 
+;; newest edition this toolchain understands
 pub fn latest_year() -> int is
-    return 2026
+    return 2027
 end
 
 pub fn latest() -> string is
-    return "2026"
+    return "2027"
+end
+
+;; edition of a file that declares no `using`, when nothing else (--edition, HSHARP_EDITION, Bit.hk) says otherwise.
+;; Deliberately NOT the newest one: code written before a new edition existed keeps compiling unchanged.
+pub fn default_year() -> int is
+    return 2026
 end
 
 pub fn supported_list() -> string is
-    return "2026"
+    return "2026,2027"
 end
 
 pub fn is_known_year(y: int) -> bool is
-    return y == 2026
+    return y == 2026 || y == 2027
 end
 
 ;; kind: "Malformed" | "TooNew" | "Retired"
@@ -68,10 +76,14 @@ pub fn parse_edition(s: string) -> EditionParse is
     return EditionParse { ok: false, year: 0, err: EditionError { kind: "Retired", text: "", year: year } }
 end
 
+pub fn supported_list_pretty() -> string is
+    return "2026, 2027"
+end
+
 pub fn edition_error_message(e: EditionError) -> string is
     let v: string = toolchain_version()
     if e.kind == "Malformed" is
-        return "invalid edition `{e.text}` in `using` declaration (expected a four-digit year, e.g. \"2026\")"
+        return "invalid edition `{e.text}` in `using` declaration (expected a four-digit year, e.g. \"2027\")"
     end
     if e.kind == "TooNew" is
         return "edition \"{e.year}\" is newer than this H# toolchain (v{v}) understands"
@@ -83,14 +95,14 @@ pub fn edition_error_hints(e: EditionError) -> [string] is
     let v: string = toolchain_version()
     let mut h: [string] = []
     if e.kind == "Malformed" is
-        h.push("write it as `using \"2026\"`")
+        h.push("write it as `using \"2027\"`")
     elsif e.kind == "TooNew" is
-        h.push("upgrade H# (`hsharp --version` shows v{v}), or change the file to `using \"2026\"`")
+        h.push("upgrade H# (`h# --version` shows v{v}), or change the file to `using \"2027\"` / `using \"2026\"`")
         h.push("this file was written for edition {e.year}")
     else
-        h.push("migrate the file to `using \"2026\"`")
+        h.push("migrate the file to `using \"2026\"` or `using \"2027\"`")
     end
-    h.push("supported editions: " + supported_list())
+    h.push("supported editions: " + supported_list_pretty())
     return h
 end
 
@@ -105,7 +117,7 @@ pub fn effective_year(declared: string, has_declared: bool, file_default_year: i
         if r.ok is return r.year end
     end
     if file_default_year > 0 is return file_default_year end
-    return latest_year()
+    return default_year()
 end
 
 ;; HSHARP_EDITION: Ok(0) when unset/blank, Ok(year), or the parse error
@@ -186,6 +198,7 @@ pub fn describe_mix(records: [EditionRecord]) -> string is
 end
 
 
+
 ;; ── the rest of edition.rs ────────────────────────────────────────────────────
 ;; Edition::status / summary / as_str / year / supports
 pub fn edition_status(year: int) -> string is
@@ -193,6 +206,9 @@ pub fn edition_status(year: int) -> string is
 end
 
 pub fn edition_summary(year: int) -> string is
+    if year >= 2027 is
+        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), native `use \"std -> posix\"` syscalls"
+    end
     return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `@: mode`, hlib/bit/workspace imports"
 end
 
@@ -200,7 +216,7 @@ pub fn std_edition() -> int is
     return 2026
 end
 
-;; DEFAULT_YEAR static -> explicit state value (0 = unset -> LATEST)
+;; DEFAULT_YEAR static -> explicit state value (0 = unset -> default_year())
 pub struct EditionState is
     pub default_year: int
 end
@@ -211,7 +227,7 @@ end
 
 pub fn default_edition(st: EditionState) -> int is
     if is_known_year(st.default_year) is return st.default_year end
-    return latest_year()
+    return default_year()
 end
 
 pub fn set_default_edition(st: EditionState, year: int) is
@@ -229,9 +245,28 @@ pub fn init_default_from_env(st: EditionState) -> EditionParse is
     return r
 end
 
-;; EditionFeature: "FileMemMode" | "StdImport" | "BitImport" | "HlibImport" | "WorkspaceImport"
+;; EditionFeature names:
+;;   2026: FileMemMode StdImport BitImport HlibImport WorkspaceImport
+;;   2027: PosixImport Defer ErrType WritelnCall EwriteCall
+;;   removed in 2027 (valid in 2026 only): PrintlnCall EprintCall
 pub fn feature_since(feature: string) -> int is
+    if feature == "PosixImport" || feature == "Defer" || feature == "Errdefer" || feature == "ErrType" || feature == "WritelnCall" || feature == "EwriteCall" is
+        return 2027
+    end
     return 2026
+end
+
+;; first edition in which the feature is gone; 0 = never removed
+pub fn feature_removed_in(feature: string) -> int is
+    if feature == "PrintlnCall" || feature == "EprintCall" is return 2027 end
+    return 0
+end
+
+;; what replaced a removed feature
+pub fn feature_replacement(feature: string) -> string is
+    if feature == "PrintlnCall" is return "writeln" end
+    if feature == "EprintCall" is return "ewrite" end
+    return ""
 end
 
 pub fn feature_name(feature: string) -> string is
@@ -239,23 +274,50 @@ pub fn feature_name(feature: string) -> string is
     if feature == "StdImport" is return "`use \"std -> …\"` imports" end
     if feature == "BitImport" is return "`use \"bit -> …\"` imports" end
     if feature == "HlibImport" is return "`use \"hlib -> …\"` imports" end
+    if feature == "PosixImport" is return "`use \"std -> posix\"` (native POSIX syscalls)" end
+    if feature == "Defer" is return "the `defer` statement" end
+    if feature == "Errdefer" is return "the `errdefer` statement" end
+    if feature == "ErrType" is return "the `err` type" end
+    if feature == "WritelnCall" is return "`writeln`" end
+    if feature == "EwriteCall" is return "`ewrite`" end
+    if feature == "PrintlnCall" is return "`println`" end
+    if feature == "EprintCall" is return "`eprint`" end
     return "`use \"workspace -> …\"` imports"
 end
 
 pub fn supports(year: int, feature: string) -> bool is
-    return year >= feature_since(feature)
+    if year < feature_since(feature) is return false end
+    let gone: int = feature_removed_in(feature)
+    if gone > 0 && year >= gone is return false end
+    return true
 end
 
 pub struct FeatureViolation is
     pub feature: string
     pub year:    int
     pub sp:      ast::Sp
+    pub removed: bool
 end
 
 pub fn violation_message(v: FeatureViolation) -> string is
     let fname: string = feature_name(v.feature)
+    if v.removed is
+        let gone: int = feature_removed_in(v.feature)
+        let repl: string = feature_replacement(v.feature)
+        return "{fname} is not available in edition \"{v.year}\" — edition \"{gone}\" replaced it with `{repl}`"
+    end
     let since: int = feature_since(v.feature)
-    return "{fname} requires edition \"{since}\" or newer, but this file uses \"{v.year}\""
+    return "{fname} was introduced in edition \"{since}\" and is not available in edition \"{v.year}\" (this file uses \"{v.year}\")"
+end
+
+pub fn violation_hint(v: FeatureViolation) -> string is
+    if v.removed is
+        let repl: string = feature_replacement(v.feature)
+        let gone: int = feature_removed_in(v.feature)
+        return "use `{repl}` instead, or declare `using \"{gone - 1}\"` at the top of the file to keep the old name"
+    end
+    let since: int = feature_since(v.feature)
+    return "write `using \"{since}\"` (or newer) at the top of the file, or pass `--edition {since}` / set `[edition] -> edition => {since}` in Bit.hk"
 end
 
 ;; effective_edition_with(module, file_default): declared edition if it parses, else file default, else the state default
@@ -277,6 +339,51 @@ fn dummy_sp() -> ast::Sp is
     return ast::Sp { sl: 1, sc: 1, so: 0, el: 1, ec: 1, eo: 0 }
 end
 
+fn viol(feature: string, year: int, sp: ast::Sp, removed: bool) -> FeatureViolation is
+    return FeatureViolation { feature: feature, year: year, sp: sp, removed: removed }
+end
+
+;; every name the file declares itself (fn / extern fn / struct / enum / trait / type alias): a user-defined `println`
+;; or `err` is the user's own and must never be mistaken for the builtin
+fn collect_user_names(n: ast::Node, out: map::Set<string>) is
+    let t: string = n.tag
+    if n.text.len() > 0 && (t == "Fn" || t == "ExternFn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "TypeAlias" || t == "Type") is
+        out.add(n.text)
+    end
+    for k in n.kids is collect_user_names(k, out) end
+end
+
+fn is_posix_import(im: ast::Node) -> bool is
+    if im.text != "Std" || im.kids.len() == 0 is return false end
+    let path: ast::Node = im.kids[0]
+    if path.kids.len() == 0 is return false end
+    return path.kids[0].text == "posix"
+end
+
+fn gate_walk(n: ast::Node, year: int, out: [FeatureViolation], user: map::Set<string>, cur: ast::Sp) is
+    let mut here: ast::Sp = cur
+    if n.sp is here = ast::sp_of(n) end
+    let t: string = n.tag
+    if t == "Call" && n.kids.len() > 0 && n.kids[0].tag == "Ident" is
+        let name: string = n.kids[0].text
+        if !user.has(name) is
+            if name == "println" && !supports(year, "PrintlnCall") is out.push(viol("PrintlnCall", year, here, true)) end
+            if name == "eprint" && !supports(year, "EprintCall") is out.push(viol("EprintCall", year, here, true)) end
+            if name == "writeln" && !supports(year, "WritelnCall") is out.push(viol("WritelnCall", year, here, false)) end
+            if name == "ewrite" && !supports(year, "EwriteCall") is out.push(viol("EwriteCall", year, here, false)) end
+        end
+    elsif t == "Let" && n.text.len() > 8 && n.text[0..8] == "__defer_" is
+        if !supports(year, "Defer") is out.push(viol("Defer", year, here, false)) end
+    elsif t == "Let" && n.text.len() > 11 && n.text[0..11] == "__errdefer_" is
+        if !supports(year, "Errdefer") is out.push(viol("Errdefer", year, here, false)) end
+    elsif t == "Named" && n.text == "err" is
+        if !user.has("err") && !supports(year, "ErrType") is out.push(viol("ErrType", year, here, false)) end
+    elsif t == "Import" is
+        if is_posix_import(n) && !supports(year, "PosixImport") is out.push(viol("PosixImport", year, here, false)) end
+    end
+    for k in n.kids is gate_walk(k, year, out, user, here) end
+end
+
 ;; check_features(module, edition) — Module = (Edition, FileMem, Imports, Items, …)
 pub fn check_features(module: ast::Node, year: int) -> [FeatureViolation] is
     let mut out: [FeatureViolation] = []
@@ -284,7 +391,7 @@ pub fn check_features(module: ast::Node, year: int) -> [FeatureViolation] is
     let mut decl: ast::Sp = dummy_sp()
     if ed.sp is decl = ast::sp_of(ed) end
     if module.kids[1].text.len() > 0 && !supports(year, "FileMemMode") is
-        out.push(FeatureViolation { feature: "FileMemMode", year: year, sp: decl })
+        out.push(viol("FileMemMode", year, decl, false))
     end
     for im in module.kids[2].kids is
         let mut f: string = ""
@@ -293,13 +400,37 @@ pub fn check_features(module: ast::Node, year: int) -> [FeatureViolation] is
         elsif im.text == "Hlib" is f = "HlibImport"
         elsif im.text == "Workspace" is f = "WorkspaceImport" end
         if f.len() > 0 && !supports(year, f) is
-            out.push(FeatureViolation { feature: f, year: year, sp: ast::sp_of(im) })
+            out.push(viol(f, year, ast::sp_of(im), false))
         end
     end
+    let user: map::Set<string> = map::Set::new()
+    collect_user_names(module, user)
+    gate_walk(module, year, out, user, decl)
     return out
 end
 
-;; lower_module: identity for the only edition
+;; `err` is a readable alias of `string` for the error half of a `(T, err)` result tuple ("" = no error): after the
+;; edition check it is rewritten to `string`, so the typechecker and the code generator never see it
+;; edition 2027: `write` prints WITHOUT a newline (it was the same as `writeln` in 2026), so it becomes the builtin `print`
+fn lower_write(n: ast::Node, user: map::Set<string>) is
+    if n.tag == "Call" && n.kids.len() > 0 && n.kids[0].tag == "Ident" && n.kids[0].text == "write" && !user.has("write") is
+        n.kids[0].text = "print"
+    end
+    for k in n.kids is lower_write(k, user) end
+end
+
+fn lower_err(n: ast::Node) is
+    if n.tag == "Named" && n.text == "err" is n.text = "string" end
+    for k in n.kids is lower_err(k) end
+end
+
+;; lower_module: edition-specific syntax -> the common core the typechecker understands
 pub fn lower_module(module: ast::Node, from: int) is
+    if from >= 2027 is
+        let user: map::Set<string> = map::Set::new()
+        collect_user_names(module, user)
+        if !user.has("err") is lower_err(module) end
+        lower_write(module, user)
+    end
     return
 end
