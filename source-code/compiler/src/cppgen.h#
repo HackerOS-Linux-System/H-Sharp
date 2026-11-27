@@ -345,6 +345,61 @@ fn gen_enum(g: cg::Gen, name: string) -> string is
     return out
 end
 
+;; ── structs by value across `extern` ──────────────────────────────────────────
+;; An H# struct is a C++ class (with a base), not a C struct, so it cannot cross the C ABI as is. For every struct that an
+;; `extern` function takes or returns by value we emit a plain mirror (`hxs_<Name>`: the same fields in the same order,
+;; each in its C ABI type — int = int64_t, i32 = int32_t, f64 = double, bool/i8/u8 = int8_t, string = const char*) and copy
+;; field by field in the wrapper. The C side must declare the struct with those field types. Only flat structs (scalar and
+;; string fields, no generics) qualify.
+fn byval_struct(g: cg::Gen, t: ast::Node) -> bool is
+    if t.tag != "Named" is return false end
+    if !g.structs.has(t.text) is return false end
+    return true
+end
+
+fn byval_mirror(g: cg::Gen, name: string) -> string is
+    let si: cg::StructInfo = g.structs.get(name).unwrap_or(cg::StructInfo { params: [], fields: [] })
+    let mut out: string = "#ifndef HXS_{name}\n#define HXS_{name}\nstruct hxs_{name} {{\n"
+    if si.params.len() > 0 is
+        out = out + "    static_assert(sizeof(int) == 0, \"h#: a generic struct cannot cross an extern boundary by value\");\n"
+    end
+    for f in si.fields is
+        let ft: ast::Node = f.kids[1]
+        if ft.tag != "Named" || g.structs.has(ft.text) is
+            out = out + "    static_assert(sizeof(int) == 0, \"h#: struct {name} has a field `{f.text}` that is not a plain scalar or string, so it cannot cross an extern boundary by value\");\n"
+        end
+        out = out + "    {cg::c_abi_ty(ft)} {cg::kw(f.text)};\n"
+    end
+    return out + "}};\n#endif\n"
+end
+
+;; H# struct value `v` -> mirror
+fn byval_to_c(g: cg::Gen, name: string, v: string) -> string is
+    let si: cg::StructInfo = g.structs.get(name).unwrap_or(cg::StructInfo { params: [], fields: [] })
+    let mut b: string = "[&]{{ hxs_{name} m; "
+    for f in si.fields is
+        let fname: string = cg::kw(f.text)
+        b = b + "m.{fname} = ({cg::c_abi_ty(f.kids[1])}){v}->{fname}; "
+    end
+    return b + "return m; }}()"
+end
+
+;; mirror expression `v` -> H# struct value
+fn byval_from_c(g: cg::Gen, name: string, v: string) -> string is
+    let si: cg::StructInfo = g.structs.get(name).unwrap_or(cg::StructInfo { params: [], fields: [] })
+    let mut b: string = "[&]{{ hxs_{name} r = {v}; {cg::tname(name)}* h = hs::mk<{cg::tname(name)}>(); "
+    for f in si.fields is
+        let fname: string = cg::kw(f.text)
+        let cty: string = cg::c_abi_ty(f.kids[1])
+        if cty == "const char*" is
+            b = b + "h->{fname} = hs::Str(std::string(r.{fname} ? r.{fname} : \"\")); "
+        else
+            b = b + "h->{fname} = ({cg::ty(g, f.kids[1])})r.{fname}; "
+        end
+    end
+    return b + "return h; }}()"
+end
+
 ;; ── externs ───────────────────────────────────────────────────────────────────
 fn gen_extern(g: cg::Gen, name: string) -> string is
     let f: ast::Node = g.externs.get(name).unwrap_or(ast::nn())
@@ -352,9 +407,22 @@ fn gen_extern(g: cg::Gen, name: string) -> string is
     let ret: ast::Node = f.kids[1]
     let variadic: bool = f.kids[2].text == "true"
     let mut cps: [string] = []
-    for p in params is cps.push(cg::c_abi_ty(p.kids[1])) end
+    let mut mirrors: string = ""
+    for p in params is
+        if byval_struct(g, p.kids[1]) is
+            cps.push("hxs_" + p.kids[1].text)
+            mirrors = mirrors + byval_mirror(g, p.kids[1].text)
+        else
+            cps.push(cg::c_abi_ty(p.kids[1]))
+        end
+    end
     let mut cret: string = "void"
     if !cg::is_none(ret) is cret = cg::c_abi_ty(ret) end
+    let ret_byval: bool = !cg::is_none(ret) && byval_struct(g, ret)
+    if ret_byval is
+        cret = "hxs_" + ret.text
+        mirrors = mirrors + byval_mirror(g, ret.text)
+    end
     let hret: string = cg::ret_ty(g, ret)
     let mut hps: [string] = []
     let mut i: int = 0
@@ -397,17 +465,20 @@ fn gen_extern(g: cg::Gen, name: string) -> string is
     if variadic is vd = ", ..." end
     let mut sym: string = name
     if f.kids.len() > 3 is sym = f.kids[3].text end
-    let mut out: string = "extern \"C\" {cret} hx_{name}({cg::jc(cps)}{vd}) __asm__(\"{sym}\");\n"
+    let mut out: string = mirrors + "extern \"C\" {cret} hx_{name}({cg::jc(cps)}{vd}) __asm__(\"{sym}\");\n"
     let mut args: [string] = []
     i = 0
     while i < params.len() is
         let c: string = cg::c_abi_ty(params[i].kids[1])
-        if c == "int64_t" is args.push("hs::pack(a{i})") else args.push("hs::cv<{c}>(a{i})") end
+        if byval_struct(g, params[i].kids[1]) is
+            args.push(byval_to_c(g, params[i].kids[1].text, "a{i}"))
+        elsif c == "int64_t" is args.push("hs::pack(a{i})") else args.push("hs::cv<{c}>(a{i})") end
         i += 1
     end
     let call: string = "hx_{name}({cg::jc(args)})"
     let mut body: string = ""
-    if hret == "void" is body = call + ";"
+    if ret_byval is body = "return " + byval_from_c(g, ret.text, call) + ";"
+    elsif hret == "void" is body = call + ";"
     ;; a returned `const char*` is borrowed from the callee (static / thread-local buffer): copy it right away, otherwise the
     ;; next call into the library silently rewrites an earlier result
     elsif cret == "const char*" is body = "return [&]{{ const char* r = {call}; return hs::Str(std::string(r ? r : \"\")); }}();"
