@@ -1,0 +1,16 @@
+using "2027"
+use "std -> posix" from "posix"
+
+;; `std -> posix` (edition 2027 only): native syscalls, no `sh`. A lock file taken with O_EXCL, released with `defer`
+;; on every way out of the function.
+fn main() is
+    let path = "/tmp/hsharp-example.lock"
+    let e = posix::lock_file(path)
+    if e != "" is
+        ewrite("cannot start: " + e)        ;; e.g. "locked by pid 4242"
+        return
+    end
+    defer posix::unlock_file(path)
+
+    writeln("holding the lock as pid " + to_string(posix::getpid()))
+end
