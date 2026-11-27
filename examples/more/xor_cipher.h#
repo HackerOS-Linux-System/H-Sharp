@@ -1,6 +1,3 @@
-;; H# XOR Cipher Tool — HackerOS crypto example
-;; Preview: hsharp preview examples/xor_cipher.h#
-
 use "std -> crypto -> hex" from "hex"
 use "std -> sec"           from "sec"
 use "std -> encoding -> base64" from "b64"
