@@ -368,7 +368,7 @@ end
 
 ;; core.c hsh_http_get / hsh_http_post: the same curl command lines through the shell (url / body are pasted in unescaped, like the C)
 pub fn http_get(url: string) -> string is
-    return shell("curl -s -L --max-time 15 -A 'H#/0.9' '" + url + "' 2>/dev/null")
+    return shell("curl -s -L --max-time 15 -A 'H#/1.0' '" + url + "' 2>/dev/null")
 end
 pub fn http_post(url: string, body: string) -> string is
     return shell("curl -s -L -X POST --max-time 15 -H 'Content-Type: application/json' -d '" + body + "' '" + url + "' 2>/dev/null")
