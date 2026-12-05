@@ -1,0 +1,161 @@
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+use "std -> strings" from "str"
+
+fn find_root() -> string is
+    for cand in ["../runtime", "source-code/runtime", "runtime", "."] is
+        if fs::is_file(cand + "/src/rt_entry.h#") is return cand end
+    end
+    return ""
+end
+
+fn hex2(c: int) -> string is
+    let digits: string = "0123456789abcdef"
+    return digits[c / 16..c / 16 + 1] + digits[c % 16..c % 16 + 1]
+end
+
+;; string literal body (without the quotes): only escapes the lexer understands; braces become the bytes 1 and 2
+fn lit(text: string) -> string is
+    let mut parts: [string] = []
+    let n: int = text.len()
+    let mut run: int = 0
+    let mut i: int = 0
+    while i < n is
+        let c: int = byte_at(text, i)
+        let mut esc: string = ""
+        if c == 92 is esc = "\\\\"
+        else if c == 34 is esc = "\\\""
+        else if c == 123 is esc = "\\x01"
+        else if c == 125 is esc = "\\x02"
+        else if c == 10 is esc = "\\n"
+        else if c == 9 is esc = "\\t"
+        else if c == 13 is esc = "\\r"
+        else if c < 32 || c == 127 is esc = "\\x" + hex2(c) end
+        if esc.len() > 0 is
+            if i > run is parts.push(text[run..i]) end
+            parts.push(esc)
+            run = i + 1
+        end
+        i += 1
+    end
+    if n > run is parts.push(text[run..n]) end
+    return str::join(parts, "")
+end
+
+;; a content id for the cache directory name: two polynomial hashes + length
+fn content_id(s: string) -> string is
+    let mut h1: int = 7
+    let mut h2: int = 11
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        h1 = (h1 * 131 + c) % 1000000007
+        h2 = (h2 * 137 + c) % 998244353
+        i += 1
+    end
+    return to_string(h1) + "-" + to_string(h2) + "-" + to_string(s.len())
+end
+
+fn sorted(names: [string]) -> [string] is
+    let mut v: [string] = names
+    let mut i: int = 1
+    while i < v.len() is
+        let x: string = v[i]
+        let mut j: int = i - 1
+        while j >= 0 && v[j] > x is
+            v[j + 1] = v[j]
+            j -= 1
+        end
+        v[j + 1] = x
+        i += 1
+    end
+    return v
+end
+
+fn ends_with(s: string, suffix: string) -> bool is
+    return s.len() >= suffix.len() && s[s.len() - suffix.len()..s.len()] == suffix
+end
+
+fn starts_with(s: string, prefix: string) -> bool is
+    return s.len() >= prefix.len() && s[0..prefix.len()] == prefix
+end
+
+;; the H# runtime modules without tests and fuzzers (development only)
+fn shipped_src(root: string) -> [string] is
+    let mut out: [string] = []
+    for f in fs::list_dir(root + "/src") is
+        let mut name: string = f
+        let slash: int = str::index_of(name, "/")
+        if slash >= 0 is
+            let parts: [string] = str::split(name, "/")
+            name = parts[parts.len() - 1]
+        end
+        if ends_with(name, ".h#") && !starts_with(name, "rt_test") && !starts_with(name, "rt_fuzz") is out.push(name) end
+    end
+    return sorted(out)
+end
+
+;; every `mod x` of a shipped module must be shipped too
+fn closure_ok(root: string, names: [string]) -> bool is
+    let mut ok: bool = true
+    for n in names is
+        for line in str::split(fs::read(root + "/src/" + n), "\n") is
+            if starts_with(line, "mod ") is
+                let m: string = str::trim(line[4..line.len()]) + ".h#"
+                let mut found: bool = false
+                for x in names is
+                    if x == m is found = true end
+                end
+                if !found is
+                    println("pack_runtime: " + n + " needs module " + m + " which is not shipped")
+                    ok = false
+                end
+            end
+        end
+    end
+    return ok
+end
+
+fn add_file(files: [string], rel: string, content: string) -> [string] is
+    let mut v: [string] = files
+    v.push(to_string(content.len()) + " " + rel + "\n" + content + "\n")
+    return v
+end
+
+fn main() is
+    let root: string = find_root()
+    if root.len() == 0 is
+        println("pack_runtime: source-code/runtime not found (run it from source-code/compiler or from the repository root)")
+        exit(1)
+    end
+    let names: [string] = shipped_src(root)
+    if !closure_ok(root, names) is exit(1) end
+    let mut entries: [string] = []
+    for n in names is
+        entries = add_file(entries, "src/" + n, fs::read(root + "/src/" + n))
+    end
+    for n in ["hsharp_rt.hpp", "hsh_rt_decls.h", "c_abi_thunks.cpp"] is
+        entries = add_file(entries, "cpp/" + n, fs::read(root + "/cpp/" + n))
+    end
+    let blob: string = "H#LIB 1\n" + str::join(entries, "")
+    let out: string = root + "/../compiler/src/rt_embedded.h#"
+    let src: string = ";; GENERATED at build time by source-code/runtime/tools/pack_runtime.h# — do not edit, do not commit.\n" +
+        ";; The runtime of this compiler as a .h#lib blob (see srclib.h#); braces are stored as bytes 1/2.\n\n" +
+        "pub fn id() -> string is\n    return \"" + content_id(blob) + "\"\nend\n\n" +
+        "pub fn raw() -> string is\n    return \"" + lit(blob) + "\"\nend\n"
+    if !fs::exists(out) || fs::read(out) != src is
+        fs::write(out, src)
+        println("pack_runtime: wrote " + out + " (" + to_string(src.len()) + " bytes, " + to_string(names.len() + 3) + " files)")
+    else
+        println("pack_runtime: " + out + " up to date")
+    end
+    let a: [string] = env::args()
+    let mut i: int = 0
+    while i + 1 < a.len() is
+        if a[i] == "--lib" is
+            fs::write(a[i + 1], blob)
+            println("pack_runtime: wrote " + a[i + 1])
+        end
+        i += 1
+    end
+end
