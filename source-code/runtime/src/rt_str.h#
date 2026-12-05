@@ -225,23 +225,38 @@ pub fn split_count(s: string, sep: string) -> int is
     return count
 end
 
+;; byte offset of the first occurrence of `sub` at or after `from`, -1 when absent (no copies: callers scanning a long string must not slice the rest)
+pub fn index_of_from(s: string, sub: string, from: int) -> int is
+    let n: int = s.len()
+    let m: int = sub.len()
+    if m == 0 is return from end
+    let mut i: int = from
+    while i + m <= n is
+        let mut j: int = 0
+        while j < m && byte_at(s, i + j) == byte_at(sub, j) is j += 1 end
+        if j == m is return i end
+        i += 1
+    end
+    return -1
+end
+
 pub fn split_part(s: string, sep: string, index: int) -> string is
     if index < 0 is return "" end
     if sep.len() == 0 is
         if index >= s.len() is return "" end
         return s[index..index + 1]
     end
+    let n: int = s.len()
     let mut at_: int = 0
     let mut cur: int = 0
     while true is
-        let rest: string = s[at_..s.len()]
-        let k: int = index_of(rest, sep)
+        let k: int = index_of_from(s, sep, at_)
         if cur == index is
-            if k < 0 is return rest end
-            return rest[0..k]
+            if k < 0 is return s[at_..n] end
+            return s[at_..k]
         end
         if k < 0 is return "" end
-        at_ += k + sep.len()
+        at_ = k + sep.len()
         cur += 1
     end
     return ""
@@ -270,6 +285,22 @@ extern static [c] is
     fn memcpy(dst: int, src: string, n: int) -> int
     fn memset(p: int, c: int, n: int) -> int
     fn strdup(p: int) -> string
+    fn strcmp(a: string, b: string) -> int
+end
+
+;; string `==` / `<` of generated code (hs::eq / hs::lt on Str) — byte order, like C strcmp. strcmp is called through the FFI, so these
+;; functions never use `==` / `<` on strings themselves (the compiler lowers those to the very functions defined here).
+pub fn str_eq(a: string, b: string) -> int is
+    if (strcmp(a, b) & 4294967295) == 0 is return 1 end
+    return 0
+end
+
+;; strcmp returns a C `int` (32 bits): through the FFI the upper half of the 64-bit result is not a sign extension, so -1 arrives as
+;; 4294967295 — the sign is bit 31 of the low half
+pub fn str_lt(a: string, b: string) -> int is
+    let r: int = strcmp(a, b) & 4294967295
+    if r >= 2147483648 is return 1 end
+    return 0
 end
 
 pub fn strcat(a: string, b: string) -> string is
