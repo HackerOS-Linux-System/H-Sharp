@@ -96,37 +96,31 @@ end
 ;; core.c hsh_int_to_str / hsh_int_to_string: snprintf("%lld"), also for INT64_MIN
 pub fn int_to_str(n: int) -> string is
     if n == 0 is return "0" end
-    let mut out: string = ""
-    if n < 0 is
-        ;; peel the last digit off first: -n would overflow for INT64_MIN
-        let q: int = n / 10
-        let r: int = n % 10
-        let mut d: int = r
-        let mut head: int = q
-        if r > 0 is
-            ;; floored division: bring it to the C (truncating) convention
-            d = r - 10
-            head = q + 1
+    ;; digits are taken from a NEGATIVE number (-INT64_MIN does not fit), least significant first; `%` and `/` floor, so a
+    ;; positive remainder is brought back to the C (truncating) convention. One array, ONE string — no string per digit.
+    let mut rev: [int] = []
+    let mut m: int = n
+    if n > 0 is m = -n end
+    while m != 0 is
+        let q0: int = m / 10
+        let r0: int = m % 10
+        let mut d: int = r0
+        let mut q: int = q0
+        if r0 > 0 is
+            d = r0 - 10
+            q = q0 + 1
         end
-        out = "-"
-        if head != 0 is
-            let ds: [int] = digits_of(-head, 10)
-            let mut i: int = 0
-            while i < ds.len() is
-                out += digit_char(ds[i])
-                i += 1
-            end
-        end
-        out += digit_char(-d)
-        return out
+        rev.push(48 - d)
+        m = q
     end
-    let ds2: [int] = digits_of(n, 10)
-    let mut j: int = 0
-    while j < ds2.len() is
-        out += digit_char(ds2[j])
-        j += 1
+    if n < 0 is rev.push(45) end
+    let mut out: [int] = []
+    let mut i: int = rev.len() - 1
+    while i >= 0 is
+        out.push(rev[i])
+        i -= 1
     end
-    return out
+    return rt_raw::string_from_ints(out)
 end
 
 pub fn int_to_string(n: int) -> string is
