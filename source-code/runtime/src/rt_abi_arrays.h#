@@ -1,139 +1,192 @@
+use "std -> test" from "test"
+
+mod rt_abi
+mod rt_abi_arrays
+mod rt_mem
 mod rt_marshal
-mod rt_bytes
-mod rt_codec
-mod rt_crypto
-mod rt_os
-mod rt_proc
-mod rt_rand
-mod rt_sort
-mod rt_str
-mod rt_sys
 
-pub fn hsh_crypto_sha256_bytes(p0: int) -> string is
-    return rt_crypto::sha256_bytes(rt_marshal::ints_from_raw(p0))
+;; rt_test_abi_arrays — the C-name wrappers that take or return a raw HshArray* (rt_abi_arrays.h#).  Arrays are built and read through the
+;; C API itself (hsh_array_new / push / get / len), so these tests exercise exactly what C code linked against the runtime would do.
+;; Raw <-> typed array conversion is rt_marshal (pure H#), so this runs on any toolchain, h# 0.9.0 included.
+
+fn eq_s(actual: string, expected: string) is
+    if actual != expected is test::fail("expected `" + expected + "`, got `" + actual + "`") end
 end
 
-pub fn hsh_crypto_pbkdf2(p0: string, p1: int, p2: int, p3: int) -> int is
-    return rt_marshal::ints_to_raw(rt_crypto::pbkdf2(p0, rt_marshal::ints_from_raw(p1), p2, p3))
+fn eq_i(actual: int, expected: int) is
+    if actual != expected is test::fail("expected " + to_string(expected) + ", got " + to_string(actual)) end
 end
 
-pub fn hsh_crypto_random_bytes(p0: int) -> int is
-    return rt_marshal::ints_to_raw(rt_rand::crypto_random_bytes(p0))
+fn ints3(a: int, b: int, c: int) -> int is
+    let r: int = rt_abi::hsh_array_new()
+    rt_abi::hsh_array_push(r, a)
+    rt_abi::hsh_array_push(r, b)
+    rt_abi::hsh_array_push(r, c)
+    return r
 end
 
-pub fn hsh_crypto_bytes_eq(p0: int, p1: int) -> int is
-    if rt_crypto::bytes_eq(rt_marshal::ints_from_raw(p0), rt_marshal::ints_from_raw(p1)) is return 1 end
-    return 0
+fn str_at(arr: int, i: int) -> string is return rt_mem::text_at(rt_abi::hsh_array_get(arr, i)) end
+
+#[test]
+fn abi_array_bytes() is
+    let b: int = rt_abi_arrays::hsh_string_to_bytes("AB")
+    eq_i(rt_abi_arrays::hsh_bytes_len(b), 2)
+    eq_i(rt_abi::hsh_array_get(b, 0), 65)
+    eq_s(rt_abi_arrays::hsh_bytes_to_string(b, 2), "AB")
+    eq_s(rt_abi_arrays::hsh_hex_encode_bytes(b), "4142")
+    eq_s(rt_abi_arrays::hsh_bytes_to_str_lossy(b), "AB")
+    let c: int = rt_abi_arrays::hsh_bytes_concat(b, rt_abi_arrays::hsh_string_to_bytes("C"))
+    eq_i(rt_abi_arrays::hsh_bytes_len(c), 3)
+    eq_s(rt_abi_arrays::hsh_bytes_to_string(c, 3), "ABC")
+    let d: int = rt_abi_arrays::hsh_base64_decode_bytes("TWFu")
+    eq_s(rt_abi_arrays::hsh_bytes_to_string(d, 3), "Man")
+    let i: int = rt_abi_arrays::hsh_bytes_to_ints(b)
+    eq_i(rt_abi::hsh_array_get(i, 1), 66)
+    eq_s(rt_abi_arrays::hsh_bytes_to_string(rt_abi_arrays::hsh_bytes_from_ints(i), 2), "AB")
 end
 
-pub fn hsh_crypto_xor_bytes(p0: int, p1: int) -> int is
-    return rt_marshal::ints_to_raw(rt_crypto::xor_bytes(rt_marshal::ints_from_raw(p0), rt_marshal::ints_from_raw(p1)))
+#[test]
+fn abi_array_crypto() is
+    let abc: int = rt_abi_arrays::hsh_string_to_bytes("abc")
+    eq_s(rt_abi_arrays::hsh_crypto_sha256_bytes(abc), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    eq_i(rt_abi_arrays::hsh_crypto_bytes_eq(abc, rt_abi_arrays::hsh_string_to_bytes("abc")), 1)
+    eq_i(rt_abi_arrays::hsh_crypto_bytes_eq(abc, rt_abi_arrays::hsh_string_to_bytes("abd")), 0)
+    let x: int = rt_abi_arrays::hsh_crypto_xor_bytes(ints3(1, 2, 3), ints3(3, 2, 1))
+    eq_i(rt_abi::hsh_array_get(x, 0), 2)
+    eq_i(rt_abi::hsh_array_get(x, 1), 0)
+    eq_i(rt_abi::hsh_array_get(x, 2), 2)
+    eq_i(rt_abi::hsh_array_len(rt_abi_arrays::hsh_crypto_random_bytes(16)), 16)
+    let dk: int = rt_abi_arrays::hsh_crypto_pbkdf2("password", rt_abi_arrays::hsh_string_to_bytes("salt"), 1, 32)
+    eq_s(rt_abi_arrays::hsh_hex_encode_bytes(dk), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
 end
 
-pub fn hsh_sort_ints(p0: int) -> int is
-    ;; in place, returns the same array (core.c)
-    return rt_marshal::ints_store(p0, rt_sort::sort_ints(rt_marshal::ints_from_raw(p0)))
+#[test]
+fn abi_array_sorting_and_text() is
+    let s: int = rt_abi_arrays::hsh_sort_ints(ints3(3, 1, 2))
+    eq_i(rt_abi::hsh_array_get(s, 0), 1)
+    eq_i(rt_abi::hsh_array_get(s, 2), 3)
+    let parts: int = rt_abi_arrays::hsh_string_split("b,a,c", ",")
+    eq_i(rt_abi::hsh_array_len(parts), 3)
+    eq_s(str_at(parts, 1), "a")
+    let sorted: int = rt_abi_arrays::hsh_sort_strings(parts)
+    eq_s(str_at(sorted, 0), "a")
+    eq_s(str_at(sorted, 2), "c")
+    eq_s(rt_abi_arrays::hsh_array_join(sorted, "-"), "a-b-c")
+    let w: int = rt_abi_arrays::hsh_str_split_whitespace("  x  yy ")
+    eq_i(rt_abi::hsh_array_len(w), 2)
+    eq_s(str_at(w, 1), "yy")
+    let ch: int = rt_abi_arrays::hsh_string_chars("abc")
+    eq_i(rt_abi::hsh_array_len(ch), 3)
+    eq_s(str_at(ch, 2), "c")
 end
 
-pub fn hsh_process_run_args(p0: string, p1: int) -> string is
-    return rt_proc::process_run_args(p0, rt_marshal::strs_from_raw(p1))
+#[test]
+fn abi_array_regex() is
+    let f: int = rt_abi_arrays::hsh_regex_find_all("[0-9]+", "a1b22c333")
+    eq_i(rt_abi::hsh_array_len(f), 3)
+    eq_s(str_at(f, 2), "333")
+    ;; core.c: `\s+` / `\s*` split on whitespace, any other pattern is a literal-substring split (its documented fallback)
+    let sp: int = rt_abi_arrays::hsh_regex_split("a  b c", "\\s+")
+    eq_i(rt_abi::hsh_array_len(sp), 3)
+    eq_s(str_at(sp, 1), "b")
+    let lit: int = rt_abi_arrays::hsh_regex_split("a--b--c", "--")
+    eq_i(rt_abi::hsh_array_len(lit), 3)
+    eq_s(str_at(lit, 2), "c")
+    let cp: int = rt_abi_arrays::hsh_regex_captures("([a-z]+)-([0-9]+)", "ab-12")
+    eq_s(str_at(cp, 1), "ab")
+    eq_s(str_at(cp, 2), "12")
+    let all: int = rt_abi_arrays::hsh_regex_captures_all("([a-z])([0-9])", "a1 b2")
+    eq_i(rt_abi::hsh_array_len(all), 2)
 end
 
-pub fn hsh_fs_read_bytes(p0: string) -> int is
-    return rt_marshal::ints_to_raw(rt_os::fs_read_bytes(p0))
+#[test]
+fn abi_array_files_and_process() is
+    let dir: string = "/tmp/hsh_abi_arrays_dir"
+    rt_abi::hsh_remove_dir_recursive(dir)
+    eq_i(rt_abi::hsh_dir_create(dir), 1)
+    eq_i(rt_abi::hsh_write_file(dir + "/l.txt", "one\ntwo\nthree"), 1)
+    let lines: int = rt_abi_arrays::hsh_fs_read_lines(dir + "/l.txt")
+    eq_i(rt_abi::hsh_array_len(lines), 3)
+    eq_s(str_at(lines, 1), "two")
+    eq_i(rt_abi_arrays::hsh_fs_write_bytes(dir + "/b.bin", rt_abi_arrays::hsh_string_to_bytes("hey")), 1)
+    let rb: int = rt_abi_arrays::hsh_fs_read_bytes(dir + "/b.bin")
+    eq_s(rt_abi_arrays::hsh_bytes_to_string(rb, 3), "hey")
+    eq_i(rt_abi::hsh_array_len(rt_abi_arrays::hsh_fs_list_dir(dir)), 2)
+    eq_i(rt_abi::hsh_array_len(rt_abi_arrays::hsh_fs_walk(dir)), 2)
+    let args: int = rt_abi::hsh_array_new()
+    rt_abi::hsh_array_push_str(args, "%s")
+    rt_abi::hsh_array_push_str(args, "ok")
+    eq_s(rt_abi_arrays::hsh_process_run_args("printf", args), "ok")
+    if rt_abi::hsh_array_len(rt_abi_arrays::hsh_env_args()) < 0 is test::fail("env_args") end
+    rt_abi::hsh_remove_dir_recursive(dir)
 end
 
-pub fn hsh_fs_write_bytes(p0: string, p1: int) -> int is
-    if rt_os::fs_write_bytes(p0, rt_marshal::ints_from_raw(p1)) is return 1 end
-    return 0
+#[test]
+fn marshal_roundtrip() is
+    let raw: int = ints3(7, -2, 40)
+    let a: [int] = rt_marshal::ints_from_raw(raw)
+    eq_i(a.len(), 3)
+    eq_i(a[1], -2)
+    let back: int = rt_marshal::ints_to_raw(a)
+    eq_i(rt_abi::hsh_array_len(back), 3)
+    eq_i(rt_abi::hsh_array_get(back, 2), 40)
+    eq_i(rt_marshal::ints_from_raw(0).len(), 0)
+    let s: [string] = ["alpha", "", "gamma"]
+    let sr: int = rt_marshal::strs_to_raw(s)
+    let s2: [string] = rt_marshal::strs_from_raw(sr)
+    eq_i(s2.len(), 3)
+    eq_s(s2[0], "alpha")
+    eq_s(s2[1], "")
+    eq_s(s2[2], "gamma")
+    eq_s(rt_abi_arrays::hsh_array_join(sr, "-"), "alpha--gamma")
 end
 
-pub fn hsh_fs_read_lines(p0: string) -> int is
-    return rt_marshal::strs_to_raw(rt_os::fs_read_lines(p0))
+;; hsh_regex_captures_all is an array of ROWS (one raw HshArray* of C strings per match: whole match, then each group) —
+;; values checked against core.c.  (rt_marshal used to flatten the rows as if they were strings.)
+fn row_at(all: int, i: int) -> int is return rt_abi::hsh_array_get(all, i) end
+
+#[test]
+fn abi_regex_captures_all_rows() is
+    let all: int = rt_abi_arrays::hsh_regex_captures_all("([a-z])([0-9])", "a1 b2")
+    eq_i(rt_abi::hsh_array_len(all), 2)
+    let r0: int = row_at(all, 0)
+    eq_i(rt_abi::hsh_array_len(r0), 3)
+    eq_s(str_at(r0, 0), "a1")
+    eq_s(str_at(r0, 1), "a")
+    eq_s(str_at(r0, 2), "1")
+    let r1: int = row_at(all, 1)
+    eq_s(str_at(r1, 0), "b2")
+    eq_s(str_at(r1, 1), "b")
+    eq_s(str_at(r1, 2), "2")
+
+    let nums: int = rt_abi_arrays::hsh_regex_captures_all("([0-9]+)-([0-9]+)", "1-2 33-44")
+    eq_i(rt_abi::hsh_array_len(nums), 2)
+    eq_s(str_at(row_at(nums, 1), 0), "33-44")
+    eq_s(str_at(row_at(nums, 1), 2), "44")
+
+    ;; an optional group that did not take part is the empty string
+    let opt: int = rt_abi_arrays::hsh_regex_captures_all("(a)(b)?", "a b  c")
+    eq_i(rt_abi::hsh_array_len(opt), 1)
+    eq_i(rt_abi::hsh_array_len(row_at(opt, 0)), 3)
+    eq_s(str_at(row_at(opt, 0), 0), "a")
+    eq_s(str_at(row_at(opt, 0), 2), "")
+
+    ;; no group: the row is just the whole match
+    let plain: int = rt_abi_arrays::hsh_regex_captures_all("[0-9]+", "a1b22")
+    eq_i(rt_abi::hsh_array_len(plain), 2)
+    eq_i(rt_abi::hsh_array_len(row_at(plain, 0)), 1)
+    eq_s(str_at(row_at(plain, 1), 0), "22")
 end
 
-pub fn hsh_fs_walk(p0: string) -> int is
-    return rt_marshal::strs_to_raw(rt_os::fs_walk(p0))
-end
-
-pub fn hsh_fs_list_dir(p0: string) -> int is
-    return rt_marshal::strs_to_raw(rt_os::fs_list_dir(p0))
-end
-
-pub fn hsh_env_args() -> int is
-    return rt_marshal::strs_to_raw(rt_sys::env_args_h())
-end
-
-pub fn hsh_sort_strings(p0: int) -> int is
-    ;; in place: the `char*` slots of p0 are reordered, no new strings are made (core.c; hpm calls this as a bare statement)
-    if p0 == 0 is return rt_marshal::ints_store(p0, []) end
-    return rt_marshal::ints_store(p0, rt_sort::sort_ptrs_by_text(rt_marshal::ints_from_raw(p0), rt_marshal::strs_from_raw(p0)))
-end
-
-pub fn hsh_str_split_whitespace(p0: string) -> int is
-    return rt_marshal::strs_to_raw(rt_str::split_whitespace(p0))
-end
-
-pub fn hsh_string_split(p0: string, p1: string) -> int is
-    return rt_marshal::strs_to_raw(rt_str::string_split(p0, p1))
-end
-
-pub fn hsh_array_join(p0: int, p1: string) -> string is
-    return rt_str::array_join(rt_marshal::strs_from_raw(p0), p1)
-end
-
-pub fn hsh_regex_find_all(p0: string, p1: string) -> int is
-    return rt_marshal::strs_to_raw(rt_proc::regex_find_all(p0, p1))
-end
-
-pub fn hsh_regex_captures(p0: string, p1: string) -> int is
-    return rt_marshal::strs_to_raw(rt_proc::regex_captures(p0, p1))
-end
-
-pub fn hsh_regex_captures_all(p0: string, p1: string) -> int is
-    return rt_marshal::rows_to_raw(rt_proc::regex_captures_all(p0, p1))
-end
-
-pub fn hsh_regex_split(p0: string, p1: string) -> int is
-    return rt_marshal::strs_to_raw(rt_proc::regex_split(p0, p1))
-end
-
-pub fn hsh_string_chars(p0: string) -> int is
-    return rt_marshal::strs_to_raw(rt_str::string_chars(p0))
-end
-
-pub fn hsh_bytes_to_string(p0: int, p1: int) -> string is
-    return rt_bytes::bytes_to_string_h(rt_marshal::ints_from_raw(p0), p1)
-end
-
-pub fn hsh_string_to_bytes(p0: string) -> int is
-    return rt_marshal::ints_to_raw(rt_bytes::string_to_bytes(p0))
-end
-
-pub fn hsh_hex_encode_bytes(p0: int) -> string is
-    return rt_bytes::hex_encode_bytes(rt_marshal::ints_from_raw(p0))
-end
-
-pub fn hsh_bytes_from_ints(p0: int) -> int is
-    return rt_marshal::ints_to_raw(rt_bytes::bytes_from_ints_h(rt_marshal::ints_from_raw(p0)))
-end
-
-pub fn hsh_bytes_to_ints(p0: int) -> int is
-    return rt_marshal::ints_to_raw(rt_bytes::bytes_to_ints(rt_marshal::ints_from_raw(p0)))
-end
-
-pub fn hsh_bytes_concat(p0: int, p1: int) -> int is
-    return rt_marshal::ints_to_raw(rt_bytes::bytes_concat(rt_marshal::ints_from_raw(p0), rt_marshal::ints_from_raw(p1)))
-end
-
-pub fn hsh_bytes_len(p0: int) -> int is
-    return rt_bytes::bytes_len(rt_marshal::ints_from_raw(p0))
-end
-
-pub fn hsh_bytes_to_str_lossy(p0: int) -> string is
-    return rt_bytes::bytes_to_str_lossy(rt_marshal::ints_from_raw(p0))
-end
-
-pub fn hsh_base64_decode_bytes(p0: string) -> int is
-    return rt_marshal::ints_to_raw(rt_codec::base64_decode_bytes(p0))
+#[test]
+fn marshal_rows_roundtrip() is
+    let rows: [[string]] = [["a", "b"], [], ["c"]]
+    let raw: int = rt_marshal::rows_to_raw(rows)
+    eq_i(rt_abi::hsh_array_len(raw), 3)
+    eq_i(rt_abi::hsh_array_len(row_at(raw, 1)), 0)
+    let back: [[string]] = rt_marshal::rows_from_raw(raw)
+    eq_i(back.len(), 3)
+    eq_s(back[0][1], "b")
+    eq_i(back[1].len(), 0)
+    eq_s(back[2][0], "c")
 end
