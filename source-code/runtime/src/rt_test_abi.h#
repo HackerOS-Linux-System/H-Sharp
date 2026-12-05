@@ -35,6 +35,11 @@ fn abi_strings() is
     eq_s(rt_abi::hsh_substr("abcdef", 1, 4), "bcd")
     eq_i(rt_abi::hsh_strlen("héllo"), 6)
     eq_s(rt_abi::hsh_strcat("ab", "cd"), "abcd")
+    eq_i(rt_abi::hsh_str_eq("ab", "ab"), 1)
+    eq_i(rt_abi::hsh_str_eq("ab", "abc"), 0)
+    eq_i(rt_abi::hsh_str_lt("ab", "abc"), 1)
+    eq_i(rt_abi::hsh_str_lt("b", "abc"), 0)
+    eq_i(rt_abi::hsh_str_lt("", ""), 0)
     eq_s(rt_abi::hsh_int_to_string(-42), "-42")
     eq_i(rt_abi::hsh_atoll("  17xyz"), 17)
 end
