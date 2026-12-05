@@ -18,6 +18,8 @@ mod ffi_linker
 mod ffi_export
 mod hlib_export
 mod emscripten
+mod srclib
+mod rt_embedded
 mod cpp_build
 mod stdlib_shims
 mod traits
