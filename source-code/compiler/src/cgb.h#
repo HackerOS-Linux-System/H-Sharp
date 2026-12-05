@@ -615,10 +615,15 @@ pub fn expr_h(g: cg::Gen, e: ast::Node, hint: ast::Node) -> string is
             a = expr_h(g, e.kids[0], hint)
             b = expr_h(g, e.kids[1], hint)
         end
+        if e.text == "Add" && g.ops.has("op_add") is return "hs::op_add({a}, {b})" end
+        if e.text == "Sub" && g.ops.has("op_sub") is return "hs::op_sub({a}, {b})" end
+        if e.text == "Mul" && g.ops.has("op_mul") is return "hs::op_mul({a}, {b})" end
         return binop_text(e.text, a, b, lc)
     end
     if t == "UnOp" is
         let v: string = expr(g, e.kids[0])
+        if e.text == "Neg" && g.ops.has("op_neg") is return "hs::op_neg({v})" end
+        if e.text == "Not" && g.ops.has("op_not") is return "hs::op_not({v})" end
         if e.text == "Neg" is return "(-(" + v + "))" end
         if e.text == "Not" is return "(!(bool)(" + v + "))" end
         if e.text == "BitNot" is return "(~(" + v + "))" end
@@ -1111,7 +1116,64 @@ fn closure(g: cg::Gen, e: ast::Node) -> string is
     g.depth = saved_depth
     let mut arrow: string = ""
     if has_ret is arrow = " -> " + rt end
+    if g.clo_conv && conv_ok(ps) is
+        return closure_conv(g, uniq, boxed_done, used, local, ps, arrow, b)
+    end
     return "([{capture}]({cg::jc(ps)}) mutable{arrow} {{\n{b}}})"
+end
+
+;; ── closure conversion (edition 2027) ─────────────────────────────────────────
+;; The C++ lambda is replaced by what a closure conversion produces: an explicit ENVIRONMENT STRUCT holding every captured
+;; variable (by value; by reference for assigned variables that are not boxed; the shared box + its keep-alive handle for boxed ones)
+;; and a call operator that is the lifted body.  The struct is a local type of an immediately-invoked lambda, so `decltype(x)` names
+;; the captured variables' exact types without static type info in the generator.  A closure with an untyped (`auto`) parameter
+;; needs a member template, which a local struct cannot have: those keep the lambda form.
+fn conv_ok(ps: [string]) -> bool is
+    for p in ps is
+        if p.len() >= 5 && p[0..5] == "auto " is return false end
+    end
+    return true
+end
+
+fn closure_conv(g: cg::Gen, uniq: [string], boxed_done: map::Set<string>, used: map::Set<string>, local: map::Set<string>, ps: [string], arrow: string, b: string) -> string is
+    let mut names: [string] = []
+    let mut seen: map::Set<string> = map::Set::new()
+    for c in uniq is
+        if !seen.has(c) is
+            names.push(c)
+            seen.add(c)
+        end
+    end
+    for n in cg::sort_strs(used.items()) is
+        if !local.has(n) is
+            let c: string = cg::lookup(g, n)
+            if c != "" && !seen.has(c) is
+                names.push(c)
+                seen.add(c)
+            end
+        end
+    end
+    let mut members: string = ""
+    let mut prologue: string = ""
+    let mut inits: [string] = []
+    let mut cap_any: bool = false
+    for c in names is
+        cap_any = true
+        if g.boxed.has(c) is
+            members = members + "        std::remove_reference_t<decltype({c}__box)> {c}__box;\n"
+            prologue = prologue + "        auto& {c} = *{c}__box;\n"
+            inits.push(c + "__box")
+        elsif cg::in_list(uniq, c) is
+            members = members + "        decltype({c})& {c};\n"
+            inits.push(c)
+        else
+            members = members + "        std::remove_cv_t<std::remove_reference_t<decltype({c})>> {c};\n"
+            inits.push(c)
+        end
+    end
+    let mut cap: string = "[]"
+    if cap_any is cap = "[&]" end
+    return "({cap}() {{\n    struct HsClosureEnv {{\n{members}        auto operator()({cg::jc(ps)}) {arrow} {{\n{prologue}{b}        }}\n    }};\n    return HsClosureEnv{{{cg::jc(inits)}}};\n}}())"
 end
 
 ;; ── calls ─────────────────────────────────────────────────────────────────────
