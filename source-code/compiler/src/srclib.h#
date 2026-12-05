@@ -1,0 +1,84 @@
+use "std -> fs" from "fs"
+use "std -> strings" from "str"
+
+;; index of the next '\n' at or after pos, -1 when there is none
+fn line_end(s: string, pos: int) -> int is
+    let n: int = s.len()
+    let mut i: int = pos
+    while i < n is
+        if byte_at(s, i) == 10 is return i end
+        i += 1
+    end
+    return -1
+end
+
+;; non-negative decimal, -1 when s is empty or not only digits
+fn parse_size(s: string) -> int is
+    if s.len() == 0 is return -1 end
+    let mut v: int = 0
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c < 48 || c > 57 is return -1 end
+        v = v * 10 + (c - 48)
+        i += 1
+    end
+    return v
+end
+
+;; creates dir/<a>/<b> for the relative path "a/b/file"
+fn make_parents(dir: string, rel: string) is
+    fs::mkdir(dir)
+    let mut i: int = 0
+    while i < rel.len() is
+        if byte_at(rel, i) == 47 is fs::mkdir(dir + "/" + rel[0..i]) end
+        i += 1
+    end
+end
+
+;; embedded copies keep `{` and `}` as the bytes 1 and 2 (a brace in a string literal could start an interpolation).
+;; ONE pass over the bytes + one join. (`str::replace_all` is split+join, and std's split looks every piece up from the start of the
+;; string: quadratic — on the 590 KB blob that froze the compiler. Never use it here.)
+pub fn decode(s: string) -> string is
+    let n: int = s.len()
+    let mut parts: [string] = []
+    let mut run: int = 0
+    let mut i: int = 0
+    while i < n is
+        let c: int = byte_at(s, i)
+        if c == 1 || c == 2 is
+            if i > run is parts.push(s[run..i]) end
+            if c == 1 is parts.push("{") else parts.push("}") end
+            run = i + 1
+        end
+        i += 1
+    end
+    if n > run is parts.push(s[run..n]) end
+    return str::join(parts, "")
+end
+
+;; blob -> files below dir; false when the blob is not a well-formed .h#lib v1
+pub fn unpack(blob: string, dir: string) -> bool is
+    let total: int = blob.len()
+    let first: int = line_end(blob, 0)
+    if first < 0 is return false end
+    if blob[0..first] != "H#LIB 1" is return false end
+    let mut pos: int = first + 1
+    while pos < total is
+        let nl: int = line_end(blob, pos)
+        if nl < 0 is return false end
+        let head: string = blob[pos..nl]
+        let sp: int = str::index_of(head, " ")
+        if sp < 1 is return false end
+        let size: int = parse_size(head[0..sp])
+        let rel: string = head[sp + 1..head.len()]
+        if size < 0 || nl + 1 + size > total is return false end
+        if rel.len() == 0 || byte_at(rel, 0) == 47 || str::index_of(rel, "..") >= 0 is return false end
+        make_parents(dir, rel)
+        let path: string = dir + "/" + rel
+        fs::write(path + ".part", blob[nl + 1..nl + 1 + size])
+        fs::rename(path + ".part", path)
+        pos = nl + 1 + size + 1
+    end
+    return true
+end
