@@ -1003,7 +1003,7 @@ fn parse_struct_fields(p: Parser) -> option::Result<ast::Node, error::ParseError
     return ok(nd("Fields", "", fields))
 end
 
-fn parse_struct(p: Parser, pub_: bool) -> option::Result<ast::Node, error::ParseError> is
+fn parse_struct(p: Parser, pub_: bool, attrs: ast::Node) -> option::Result<ast::Node, error::ParseError> is
     let start: ast::Sp = cur_sp(p)
     p_adv(p)
     let name: string = expect_ident(p)?
@@ -1017,7 +1017,12 @@ fn parse_struct(p: Parser, pub_: bool) -> option::Result<ast::Node, error::Parse
         p_expect_kw(p, "end")?
     end
     let span: ast::Sp = mrg(start, cur_sp(p))
-    return ok(spn(nd("Struct", name, [tps, fields, bn(pub_)]), span))
+    let st: ast::Node = spn(nd("Struct", name, [tps, fields, bn(pub_)]), span)
+    ;; `#[repr(C)]`: kept as a 4th child `Repr(C)`; the 2027 lowering (edition.h#) turns it into `ReprC`, which the code generator checks
+    for a in attrs.kids is
+        if a.text == "repr" && a.kids.len() > 0 && a.kids[0].text == "C" is st.kids.push(nd("Repr", "C", [])) end
+    end
+    return ok(st)
 end
 
 fn parse_enum(p: Parser, pub_: bool) -> option::Result<ast::Node, error::ParseError> is
@@ -1111,6 +1116,8 @@ fn parse_impl(p: Parser) -> option::Result<ast::Node, error::ParseError> is
     let start: ast::Sp = cur_sp(p)
     p_adv(p)
     let type_name: string = expect_ident(p)?
+    ;; edition 2027: `impl Name<T, U> [: Trait]` — a generic impl, instantiated once per monomorphized instance of `Name`
+    let impl_tps: ast::Node = parse_generics_decl(p)?
     let mut tr: ast::Node = nn()
     if at_op(p, ":") is
         p_adv(p)
@@ -1152,6 +1159,9 @@ fn parse_impl(p: Parser) -> option::Result<ast::Node, error::ParseError> is
         p_expect_kw(p, "end")?
     end
     let span: ast::Sp = mrg(start, cur_sp(p))
+    if impl_tps.kids.len() > 0 is
+        return ok(spn(nd("Impl", type_name, [tr, nd("Methods", "", methods), impl_tps]), span))
+    end
     return ok(spn(nd("Impl", type_name, [tr, nd("Methods", "", methods)]), span))
 end
 
@@ -1289,7 +1299,7 @@ fn parse_item_with(p: Parser, attrs: ast::Node) -> option::Result<ast::Node, err
     let c: lexer::Token = p_cur(p)
     if c.kind == "kw" is
         if c.text == "fn" is return parse_fn_with_attrs(p, pub_, attrs, false, mem) end
-        if c.text == "struct" is return parse_struct(p, pub_) end
+        if c.text == "struct" is return parse_struct(p, pub_, attrs) end
         if c.text == "enum" is return parse_enum(p, pub_) end
         if c.text == "trait" is return parse_trait(p, pub_) end
         if c.text == "impl" is return parse_impl(p) end
