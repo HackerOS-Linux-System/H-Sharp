@@ -1,3 +1,4 @@
+mod rt_prim
 mod rt_num
 mod rt_conv
 
@@ -13,16 +14,6 @@ extern static [c] is
     fn memset(p: int, c: int, n: int) -> int
     fn memmove(dst: int, src: int, n: int) -> int
     fn memcmp(a: int, b: int, n: int) -> int
-    ;; the native load/store primitives (core.c today, intrinsics.c once core.c is gone): H# 0.9.0 has no way to dereference an address,
-    ;; and emulating it through strndup/memset costs ~100x (every array slot access went through it)
-    fn hsh_ptr_read_i8(p: int, off: int) -> int
-    fn hsh_ptr_read_i16(p: int, off: int) -> int
-    fn hsh_ptr_read_i32(p: int, off: int) -> int
-    fn hsh_ptr_read_i64(p: int, off: int) -> int
-    fn hsh_ptr_write_i8(p: int, off: int, v: int)
-    fn hsh_ptr_write_i16(p: int, off: int, v: int)
-    fn hsh_ptr_write_i32(p: int, off: int, v: int)
-    fn hsh_ptr_write_i64(p: int, off: int, v: int)
 end
 
 ;; helpers for the other modules / tests (not hsh_* symbols)
@@ -30,39 +21,44 @@ pub fn buf_new(n: int) -> int is return calloc(n, 1) end
 pub fn buf_free(p: int) is free(p) end
 
 ;; the byte (0..255) at address p
+#[inline]
 pub fn peek_byte(p: int) -> int is
-    return hsh_ptr_read_i8(p, 0) & 255
+    return rt_prim::hsh_ptr_read_i8(p, 0) & 255
 end
 
 ;; `width` bytes at p, little-endian, as an unsigned number (wraps into the sign bit for width 8); width is 1, 2, 4 or 8
+#[inline]
 fn peek_le(p: int, width: int) -> int is
-    if width == 8 is return hsh_ptr_read_i64(p, 0) end
-    if width == 4 is return hsh_ptr_read_i32(p, 0) & 4294967295 end
-    if width == 2 is return hsh_ptr_read_i16(p, 0) & 65535 end
-    if width == 1 is return hsh_ptr_read_i8(p, 0) & 255 end
+    if width == 8 is return rt_prim::hsh_ptr_read_i64(p, 0) end
+    if width == 4 is return rt_prim::hsh_ptr_read_i32(p, 0) & 4294967295 end
+    if width == 2 is return rt_prim::hsh_ptr_read_i16(p, 0) & 65535 end
+    if width == 1 is return rt_prim::hsh_ptr_read_i8(p, 0) & 255 end
     let mut v: int = 0
     let mut k: int = width - 1
     while k >= 0 is
-        v = (v << 8) | (hsh_ptr_read_i8(p + k, 0) & 255)
+        v = (v << 8) | (rt_prim::hsh_ptr_read_i8(p + k, 0) & 255)
         k -= 1
     end
     return v
 end
 
+#[inline]
 fn poke_le(p: int, width: int, val: int) is
-    if width == 8 is hsh_ptr_write_i64(p, 0, val) return end
-    if width == 4 is hsh_ptr_write_i32(p, 0, val) return end
-    if width == 2 is hsh_ptr_write_i16(p, 0, val) return end
-    if width == 1 is hsh_ptr_write_i8(p, 0, val) return end
+    if width == 8 is rt_prim::hsh_ptr_write_i64(p, 0, val) return end
+    if width == 4 is rt_prim::hsh_ptr_write_i32(p, 0, val) return end
+    if width == 2 is rt_prim::hsh_ptr_write_i16(p, 0, val) return end
+    if width == 1 is rt_prim::hsh_ptr_write_i8(p, 0, val) return end
     let mut k: int = 0
     while k < width is
-        hsh_ptr_write_i8(p + k, 0, (val >> (8 * k)) & 255)
+        rt_prim::hsh_ptr_write_i8(p + k, 0, (val >> (8 * k)) & 255)
         k += 1
     end
 end
 
 ;; core.c hsh_ptr_is_null / hsh_ptr_add (NULL stays NULL)
+#[inline]
 pub fn ptr_is_null(p: int) -> bool is return p == 0 end
+#[inline]
 pub fn ptr_add(p: int, off: int) -> int is
     if p == 0 is return 0 end
     return p + off
@@ -97,50 +93,60 @@ pub fn ptr_compare(a: int, b: int, n: int) -> int is
 end
 
 ;; core.c hsh_ptr_read_i8/i16/i32/i64/ptr: sign-extended, 0 for NULL
+#[inline]
 pub fn ptr_read_i8(p: int, off: int) -> int is
     if p == 0 is return 0 end
     let v: int = peek_le(p + off, 1)
     if v >= 128 is return v - 256 end
     return v
 end
+#[inline]
 pub fn ptr_read_i16(p: int, off: int) -> int is
     if p == 0 is return 0 end
     let v: int = peek_le(p + off, 2)
     if v >= 32768 is return v - 65536 end
     return v
 end
+#[inline]
 pub fn ptr_read_i32(p: int, off: int) -> int is
     if p == 0 is return 0 end
     let v: int = peek_le(p + off, 4)
     if v >= 2147483648 is return v - 4294967296 end
     return v
 end
+#[inline]
 pub fn ptr_read_i64(p: int, off: int) -> int is
     if p == 0 is return 0 end
     return peek_le(p + off, 8)
 end
+#[inline]
 pub fn ptr_read_ptr(p: int, off: int) -> int is
     if p == 0 is return 0 end
     return peek_le(p + off, 8)
 end
 
 ;; core.c hsh_ptr_write_i8/i16/i32/i64/ptr: the low width bytes of val, no-op for NULL
+#[inline]
 pub fn ptr_write_i8(p: int, off: int, val: int) is
     if p == 0 is return end
     poke_le(p + off, 1, val)
 end
+#[inline]
 pub fn ptr_write_i16(p: int, off: int, val: int) is
     if p == 0 is return end
     poke_le(p + off, 2, val)
 end
+#[inline]
 pub fn ptr_write_i32(p: int, off: int, val: int) is
     if p == 0 is return end
     poke_le(p + off, 4, val)
 end
+#[inline]
 pub fn ptr_write_i64(p: int, off: int, val: int) is
     if p == 0 is return end
     poke_le(p + off, 8, val)
 end
+#[inline]
 pub fn ptr_write_ptr(p: int, off: int, val: int) is
     if p == 0 is return end
     poke_le(p + off, 8, val)
@@ -270,18 +276,22 @@ pub fn bits_f32(b: int) -> f64 is
 end
 
 ;; core.c hsh_ptr_read_f64 / write_f64 / read_f32 / write_f32 (f32 values are read and written as doubles; the write rounds to float)
+#[inline]
 pub fn ptr_read_f64(p: int, off: int) -> f64 is
     if p == 0 is return 0.0 end
     return bits_f64(peek_le(p + off, 8))
 end
+#[inline]
 pub fn ptr_write_f64(p: int, off: int, val: f64) is
     if p == 0 is return end
     poke_le(p + off, 8, f64_bits(val))
 end
+#[inline]
 pub fn ptr_read_f32(p: int, off: int) -> f64 is
     if p == 0 is return 0.0 end
     return bits_f32(peek_le(p + off, 4))
 end
+#[inline]
 pub fn ptr_write_f32(p: int, off: int, val: f64) is
     if p == 0 is return end
     poke_le(p + off, 4, f32_bits(val))
