@@ -17,13 +17,27 @@ extern static [c] is
     fn pthread_mutex_unlock(m: int) -> int
 end
 
-fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
-fn wr(p: int, off: int, v: int) is rt_ptr::ptr_write_i64(p, off, v) end
+;; the hottest accessors of the runtime: the compiler builtins directly (rt_prim shows how: they need @pointers), NULL stays 0 / no-op
+;; exactly as rt_ptr::ptr_read_i64 / ptr_write_i64 — without the four nested calls (rt_ptr -> peek_le -> rt_prim -> builtin) per access
+#[inline]
+@pointers
+fn rd(p: int, off: int) -> int is
+    if p == 0 is return 0 end
+    return ptr_read_i64(p, off)
+end
+#[inline]
+@pointers
+fn wr(p: int, off: int, v: int) is
+    if p == 0 is return end
+    ptr_write_i64(p, off, v)
+end
 
 ;; ───────────────────────────── arenas ─────────────────────────────
 ;; arena stack block: top:i32 @0, entries @8 (64 of them)
+#[inline]
 fn astack() -> int is return rt_state::tls_block(520) end
 
+#[inline]
 fn arena_current() -> int is
     let st: int = astack()
     let top: int = rt_ptr::ptr_read_i32(st, 0)
@@ -173,42 +187,48 @@ end
 
 pub fn array_new() -> int is return arr_alloc(4) end
 
-;; core.c hsh_array_push: grows IN PLACE (the header never moves); NULL array -> a new one
+;; core.c hsh_array_push: grows IN PLACE (the header never moves); NULL array -> a new one.
+;; header: len @0, cap @8, data @16, owns-data flag @24. Hot path of every `a.push(x)`: the builtins are used directly (@pointers).
+@pointers
 pub fn array_push(a0: int, val: int) -> int is
     let mut a: int = a0
     if a == 0 is a = array_new() end
-    let len: int = rd(a, 0)
-    let cap: int = rd(a, 8)
+    let len: int = ptr_read_i64(a, 0)
+    let cap: int = ptr_read_i64(a, 8)
     if len >= cap is
         let new_cap: int = cap * 2
         let nd: int = malloc(8 * new_cap)
         if nd == 0 is return a end
-        memmove(nd, rd(a, 16), len * 8)
-        if rd(a, 24) != 0 is free(rd(a, 16)) end
-        wr(a, 16, nd)
-        wr(a, 24, 1)
-        wr(a, 8, new_cap)
+        let old: int = ptr_read_i64(a, 16)
+        memmove(nd, old, len * 8)
+        if ptr_read_i64(a, 24) != 0 is free(old) end
+        ptr_write_i64(a, 16, nd)
+        ptr_write_i64(a, 24, 1)
+        ptr_write_i64(a, 8, new_cap)
     end
-    wr(rd(a, 16), len * 8, val)
-    wr(a, 0, len + 1)
+    ptr_write_i64(ptr_read_i64(a, 16), len * 8, val)
+    ptr_write_i64(a, 0, len + 1)
     return a
 end
 
 pub fn array_push_str(a: int, s: int) -> int is return array_push(a, s) end
 
+@pointers
 pub fn array_len(a: int) -> int is
     if a == 0 is return 0 end
-    return rd(a, 0)
+    return ptr_read_i64(a, 0)
 end
 
+@pointers
 pub fn array_get(a: int, idx: int) -> int is
-    if a == 0 || idx < 0 || idx >= rd(a, 0) is return 0 end
-    return rd(rd(a, 16), idx * 8)
+    if a == 0 || idx < 0 || idx >= ptr_read_i64(a, 0) is return 0 end
+    return ptr_read_i64(ptr_read_i64(a, 16), idx * 8)
 end
 
+@pointers
 pub fn array_set(a: int, idx: int, val: int) -> int is
-    if a == 0 || idx < 0 || idx >= rd(a, 0) is return a end
-    wr(rd(a, 16), idx * 8, val)
+    if a == 0 || idx < 0 || idx >= ptr_read_i64(a, 0) is return a end
+    ptr_write_i64(ptr_read_i64(a, 16), idx * 8, val)
     return a
 end
 
@@ -493,7 +513,7 @@ pub fn map_values(m: int) -> int is return map_collect(m, 8) end
 
 ;; ───────────────────── reference counts (guarded by one mutex) ─────────────────────
 fn rc_lock() -> int is
-    let mu: int = rt_state::global_slot("_HSH_RT_RCMUTEX", 64)
+    let mu: int = rt_state::hot_slot(1)
     pthread_mutex_lock(mu)
     return mu
 end
