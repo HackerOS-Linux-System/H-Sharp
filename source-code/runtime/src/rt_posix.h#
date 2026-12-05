@@ -1,0 +1,513 @@
+mod rt_prim
+mod rt_ptr
+mod rt_state
+mod rt_mem
+
+;; rt_posix — the posix_* and tcp_* builtins, rewritten from the C++ layer (cpp/hsharp_rt.hpp) in H# on top of libc through the FFI.
+;; Same contract as the removed C++: every posix call returns >= 0 on success and -errno on failure; posix_errno() / tcp_status() are the
+;; "last error" cells of the old runtime (process-global, here two int32 in one rt_state slot).
+;; Linux constants (asm-generic values): AF_INET 2, AF_INET6 10, SOCK_STREAM 1, SOL_SOCKET 1, SO_REUSEADDR 2, SO_RCVTIMEO 20,
+;; SO_SNDTIMEO 21, IPPROTO_TCP 6, TCP_NODELAY 1, IPPROTO_IPV6 41, IPV6_V6ONLY 26, AI_PASSIVE 1, POLLIN 1, EINTR 4, EINVAL 22, EBADF 9.
+;; struct layouts (LP64): addrinfo {flags@0 family@4 socktype@8 protocol@12 addrlen@16 addr@24 canonname@32 next@40} (48 bytes),
+;; sockaddr_in {family@0 port@2 (big endian) addr@4}, sockaddr_in6 {family@0 port@2 addr@8}, pollfd {fd@0 events@4 revents@6},
+;; timeval {sec@0 usec@8}, struct stat: st_size @48.
+
+extern static [c] is
+    fn __errno_location() -> int
+    fn socket(domain: int, kind: int, proto: int) -> int
+    fn connect(fd: int, addr: int, len: int) -> int
+    fn close(fd: int) -> int
+    fn send(fd: int, buf: int, n: int, flags: int) -> int
+    fn recv(fd: int, buf: int, n: int, flags: int) -> int
+    fn setsockopt(fd: int, level: int, name: int, val: int, len: int) -> int
+    fn getaddrinfo(host: string, service: int, hints: int, res: int) -> int
+    fn freeaddrinfo(res: int) -> int
+    fn bind(fd: int, addr: int, len: int) -> int
+    fn listen(fd: int, backlog: int) -> int
+    fn getsockname(fd: int, addr: int, len: int) -> int
+    fn getpeername(fd: int, addr: int, len: int) -> int
+    fn inet_ntop(af: int, src: int, dst: int, size: int) -> int
+    fn poll(fds: int, nfds: int, timeout: int) -> int
+    fn accept(fd: int, addr: int, len: int) -> int
+    fn read(fd: int, buf: int, n: int) -> int
+    fn writev(fd: int, iov: int, cnt: int) -> int
+    fn openat(dirfd: int, path: string, flags: int, mode: int) -> int
+    fn unlink(path: string) -> int
+    fn rename(src_path: string, dst_path: string) -> int
+    fn mkdir(path: string, mode: int) -> int
+    fn fsync(fd: int) -> int
+    fn flock(fd: int, op: int) -> int
+    fn stat(path: string, buf: int) -> int
+    fn kill(pid: int, sig: int) -> int
+    fn getpid() -> int
+    fn getppid() -> int
+    fn strerror(errnum: int) -> string
+    fn memcpy(dst: int, src: string, n: int) -> int
+end
+
+;; a C `int` result arrives as the low 32 bits of a 64-bit register: sign-extend it
+fn cint(x: int) -> int is
+    let v: int = x & 4294967295
+    if v >= 2147483648 is return v - 4294967296 end
+    return v
+end
+
+fn errno_now() -> int is
+    return rt_prim::hsh_ptr_read_i32(__errno_location(), 0)
+end
+
+;; the two "last status" cells: posix error @0, tcp status @8
+fn cells() -> int is
+    return rt_state::hot_slot(3)
+end
+
+fn set_err(e: int) is
+    rt_prim::hsh_ptr_write_i32(cells(), 0, e)
+end
+
+fn set_status(v: int) is
+    rt_prim::hsh_ptr_write_i32(cells(), 8, v)
+end
+
+fn swap16(x: int) -> int is
+    return ((x & 255) << 8) | ((x >> 8) & 255)
+end
+
+;; decimal text of v (like "%lld") into buf, NUL terminated
+fn put_decimal(buf: int, v0: int) is
+    let mut v: int = v0
+    let mut pos: int = 0
+    if v < 0 is
+        rt_ptr::ptr_write_i8(buf, 0, 45)
+        pos = 1
+        v = 0 - v
+    end
+    let mut digits: int = 1
+    let mut t: int = v
+    while t >= 10 is
+        t = t / 10
+        digits += 1
+    end
+    let mut i: int = digits - 1
+    while i >= 0 is
+        rt_ptr::ptr_write_i8(buf, pos + i, 48 + v % 10)
+        v = v / 10
+        i -= 1
+    end
+    rt_ptr::ptr_write_i8(buf, pos + digits, 0)
+end
+
+;; ── posix ────────────────────────────────────────────────────────────────────
+
+pub fn posix_errno() -> int is
+    return rt_prim::hsh_ptr_read_i32(cells(), 0)
+end
+
+pub fn tcp_status() -> int is
+    return rt_prim::hsh_ptr_read_i32(cells(), 8)
+end
+
+pub fn posix_strerror(e: int) -> string is
+    return strerror(e)
+end
+
+pub fn posix_getpid() -> int is
+    return cint(getpid())
+end
+
+pub fn posix_getppid() -> int is
+    return cint(getppid())
+end
+
+pub fn posix_kill(pid: int, sig: int) -> int is
+    if cint(kill(pid, sig)) == 0 is return 0 end
+    return 0 - errno_now()
+end
+
+pub fn posix_open(path: string, flags: int, mode: int) -> int is
+    let fd: int = cint(openat(0 - 100, path, flags, mode))
+    if fd < 0 is return 0 - errno_now() end
+    return fd
+end
+
+pub fn posix_close(fd: int) -> int is
+    if cint(close(fd)) == 0 is return 0 end
+    return 0 - errno_now()
+end
+
+;; total bytes written; -errno on failure (EINTR is retried).  `write` is a keyword of H#, so the FFI call is writev with one iovec {base@0 len@8}
+pub fn posix_write(fd: int, data: string) -> int is
+    let n: int = data.len()
+    if n == 0 is return 0 end
+    let b: int = rt_ptr::buf_new(n + 1)
+    memcpy(b, data, n)
+    let iov: int = rt_ptr::buf_new(16)
+    let mut off: int = 0
+    let mut result: int = 0
+    let mut failed: bool = false
+    while off < n && !failed is
+        rt_prim::hsh_ptr_write_i64(iov, 0, b + off)
+        rt_prim::hsh_ptr_write_i64(iov, 8, n - off)
+        let w: int = writev(fd, iov, 1)
+        if w < 0 is
+            let e: int = errno_now()
+            if e != 4 is
+                result = 0 - e
+                failed = true
+            end
+        else
+            off += w
+        end
+    end
+    rt_ptr::buf_free(iov)
+    rt_ptr::buf_free(b)
+    if failed is return result end
+    return off
+end
+
+;; "" on EOF (posix_errno() == 0) and on error (posix_errno() == errno)
+pub fn posix_read(fd: int, size: int) -> string is
+    set_err(0)
+    if size <= 0 is return "" end
+    let b: int = rt_ptr::buf_new(size + 1)
+    let mut n: int = 0
+    let mut again: bool = true
+    while again is
+        n = read(fd, b, size)
+        again = false
+        if n < 0 && errno_now() == 4 is again = true end
+    end
+    if n < 0 is
+        set_err(errno_now())
+        rt_ptr::buf_free(b)
+        return ""
+    end
+    rt_ptr::ptr_write_i8(b, n, 0)
+    let s: string = rt_mem::text_at(b)
+    rt_ptr::buf_free(b)
+    return s
+end
+
+pub fn posix_unlink(path: string) -> int is
+    if cint(unlink(path)) == 0 is return 0 end
+    return 0 - errno_now()
+end
+
+pub fn posix_rename(a: string, b: string) -> int is
+    if cint(rename(a, b)) == 0 is return 0 end
+    return 0 - errno_now()
+end
+
+pub fn posix_mkdir(path: string, mode: int) -> int is
+    if cint(mkdir(path, mode)) == 0 is return 0 end
+    return 0 - errno_now()
+end
+
+pub fn posix_fsync(fd: int) -> int is
+    if cint(fsync(fd)) == 0 is return 0 end
+    return 0 - errno_now()
+end
+
+pub fn posix_flock(fd: int, op: int) -> int is
+    if cint(flock(fd, op)) == 0 is return 0 end
+    return 0 - errno_now()
+end
+
+pub fn posix_stat_size(path: string) -> int is
+    let buf: int = rt_ptr::buf_new(256)
+    if cint(stat(path, buf)) != 0 is
+        let e: int = errno_now()
+        rt_ptr::buf_free(buf)
+        return 0 - e
+    end
+    let size: int = rt_prim::hsh_ptr_read_i64(buf, 48)
+    rt_ptr::buf_free(buf)
+    return size
+end
+
+;; ── tcp client ───────────────────────────────────────────────────────────────
+
+;; fd, or -1
+pub fn tcp_connect(host: string, port: int) -> int is
+    let hints: int = rt_ptr::buf_new(48)
+    rt_prim::hsh_ptr_write_i32(hints, 8, 1)
+    let ps: int = rt_ptr::buf_new(24)
+    put_decimal(ps, port)
+    let resp: int = rt_ptr::buf_new(8)
+    if cint(getaddrinfo(host, ps, hints, resp)) != 0 is
+        rt_ptr::buf_free(hints)
+        rt_ptr::buf_free(ps)
+        rt_ptr::buf_free(resp)
+        return -1
+    end
+    let res: int = rt_prim::hsh_ptr_read_i64(resp, 0)
+    let mut fd: int = -1
+    let mut r: int = res
+    let mut done: bool = false
+    while r != 0 && !done is
+        fd = cint(socket(rt_prim::hsh_ptr_read_i32(r, 4), rt_prim::hsh_ptr_read_i32(r, 8), rt_prim::hsh_ptr_read_i32(r, 12)))
+        if fd >= 0 is
+            if cint(connect(fd, rt_prim::hsh_ptr_read_i64(r, 24), rt_prim::hsh_ptr_read_i32(r, 16))) == 0 is
+                done = true
+            else
+                close(fd)
+                fd = -1
+            end
+        end
+        if !done is r = rt_prim::hsh_ptr_read_i64(r, 40) end
+    end
+    freeaddrinfo(res)
+    rt_ptr::buf_free(hints)
+    rt_ptr::buf_free(ps)
+    rt_ptr::buf_free(resp)
+    return fd
+end
+
+;; 1 when everything was sent, else 0
+pub fn tcp_send(fd: int, data: string) -> int is
+    if fd < 0 is return 0 end
+    let n: int = data.len()
+    if n == 0 is return 1 end
+    let b: int = rt_ptr::buf_new(n + 1)
+    memcpy(b, data, n)
+    let mut off: int = 0
+    let mut ok: int = 1
+    while off < n && ok == 1 is
+        let w: int = send(fd, b + off, n - off, 0)
+        if w <= 0 is
+            ok = 0
+        else
+            off += w
+        end
+    end
+    rt_ptr::buf_free(b)
+    return ok
+end
+
+pub fn tcp_recv(fd: int, size: int) -> string is
+    if fd < 0 || size <= 0 is return "" end
+    let b: int = rt_ptr::buf_new(size + 1)
+    let n: int = recv(fd, b, size, 0)
+    if n <= 0 is
+        rt_ptr::buf_free(b)
+        return ""
+    end
+    rt_ptr::ptr_write_i8(b, n, 0)
+    let s: string = rt_mem::text_at(b)
+    rt_ptr::buf_free(b)
+    return s
+end
+
+pub fn tcp_close(fd: int) is
+    if fd >= 0 is close(fd) end
+end
+
+;; ── tcp server ───────────────────────────────────────────────────────────────
+
+;; socket + SO_REUSEADDR (+ dual stack for IPv6) + bind + listen on the address `addr`; the fd, or -errno
+fn listen_one(family: int, socktype: int, proto: int, addr: int, alen: int, backlog: int) -> int is
+    let fd: int = cint(socket(family, socktype, proto))
+    if fd < 0 is return 0 - errno_now() end
+    let one: int = rt_ptr::buf_new(8)
+    rt_prim::hsh_ptr_write_i32(one, 0, 1)
+    setsockopt(fd, 1, 2, one, 4)
+    if family == 10 is
+        let off: int = rt_ptr::buf_new(8)
+        setsockopt(fd, 41, 26, off, 4)
+        rt_ptr::buf_free(off)
+    end
+    rt_ptr::buf_free(one)
+    let mut bl: int = 128
+    if backlog > 0 is bl = backlog end
+    if cint(bind(fd, addr, alen)) == 0 && cint(listen(fd, bl)) == 0 is return fd end
+    let e: int = errno_now()
+    close(fd)
+    return 0 - e
+end
+
+;; listen(host, port, backlog) -> fd, or -1 (errno via posix_errno()).  host "" / "0.0.0.0" / "::" = every interface
+pub fn tcp_listen(host: string, port: int, backlog: int) -> int is
+    let mut saved: int = 0
+    if host.len() == 0 is
+        ;; getaddrinfo(NULL, AI_PASSIVE): the wildcard addresses, IPv6 (dual stack) first, then IPv4
+        let a6: int = rt_ptr::buf_new(32)
+        rt_prim::hsh_ptr_write_i16(a6, 0, 10)
+        rt_prim::hsh_ptr_write_i16(a6, 2, swap16(port))
+        let fd6: int = listen_one(10, 1, 6, a6, 28, backlog)
+        rt_ptr::buf_free(a6)
+        if fd6 >= 0 is return fd6 end
+        saved = 0 - fd6
+        let a4: int = rt_ptr::buf_new(16)
+        rt_prim::hsh_ptr_write_i16(a4, 0, 2)
+        rt_prim::hsh_ptr_write_i16(a4, 2, swap16(port))
+        let fd4: int = listen_one(2, 1, 6, a4, 16, backlog)
+        rt_ptr::buf_free(a4)
+        if fd4 >= 0 is return fd4 end
+        set_err(0 - fd4)
+        return -1
+    end
+    let hints: int = rt_ptr::buf_new(48)
+    rt_prim::hsh_ptr_write_i32(hints, 0, 1)
+    rt_prim::hsh_ptr_write_i32(hints, 8, 1)
+    let ps: int = rt_ptr::buf_new(24)
+    put_decimal(ps, port)
+    let resp: int = rt_ptr::buf_new(8)
+    let rc: int = cint(getaddrinfo(host, ps, hints, resp))
+    rt_ptr::buf_free(hints)
+    rt_ptr::buf_free(ps)
+    if rc != 0 is
+        rt_ptr::buf_free(resp)
+        set_err(22)
+        return -1
+    end
+    let res: int = rt_prim::hsh_ptr_read_i64(resp, 0)
+    rt_ptr::buf_free(resp)
+    let mut fd: int = -1
+    let mut r: int = res
+    while r != 0 && fd < 0 is
+        let t: int = listen_one(rt_prim::hsh_ptr_read_i32(r, 4), rt_prim::hsh_ptr_read_i32(r, 8), rt_prim::hsh_ptr_read_i32(r, 12), rt_prim::hsh_ptr_read_i64(r, 24), rt_prim::hsh_ptr_read_i32(r, 16), backlog)
+        if t >= 0 is
+            fd = t
+        else
+            saved = 0 - t
+            r = rt_prim::hsh_ptr_read_i64(r, 40)
+        end
+    end
+    freeaddrinfo(res)
+    if fd < 0 is
+        set_err(saved)
+        return -1
+    end
+    return fd
+end
+
+;; the port a listening socket is really bound to (listen(.., 0) picks a free one); -1 on error
+pub fn tcp_local_port(fd: int) -> int is
+    let ss: int = rt_ptr::buf_new(136)
+    let sl: int = rt_ptr::buf_new(8)
+    rt_prim::hsh_ptr_write_i32(sl, 0, 128)
+    if cint(getsockname(fd, ss, sl)) != 0 is
+        rt_ptr::buf_free(ss)
+        rt_ptr::buf_free(sl)
+        return -1
+    end
+    let fam: int = rt_prim::hsh_ptr_read_i16(ss, 0) & 65535
+    let port: int = swap16(rt_prim::hsh_ptr_read_i16(ss, 2) & 65535)
+    rt_ptr::buf_free(ss)
+    rt_ptr::buf_free(sl)
+    if fam == 2 || fam == 10 is return port end
+    return -1
+end
+
+;; "ip:port" of the peer; "" when it cannot be determined
+pub fn tcp_peer(fd: int) -> string is
+    let ss: int = rt_ptr::buf_new(136)
+    let sl: int = rt_ptr::buf_new(8)
+    rt_prim::hsh_ptr_write_i32(sl, 0, 128)
+    if cint(getpeername(fd, ss, sl)) != 0 is
+        rt_ptr::buf_free(ss)
+        rt_ptr::buf_free(sl)
+        return ""
+    end
+    let ip: int = rt_ptr::buf_new(64)
+    let fam: int = rt_prim::hsh_ptr_read_i16(ss, 0) & 65535
+    let mut port: int = 0
+    if fam == 2 is
+        inet_ntop(2, ss + 4, ip, 64)
+        port = swap16(rt_prim::hsh_ptr_read_i16(ss, 2) & 65535)
+    end
+    if fam == 10 is
+        inet_ntop(10, ss + 8, ip, 64)
+        port = swap16(rt_prim::hsh_ptr_read_i16(ss, 2) & 65535)
+    end
+    let host: string = rt_mem::text_at(ip)
+    rt_ptr::buf_free(ip)
+    rt_ptr::buf_free(ss)
+    rt_ptr::buf_free(sl)
+    let pb: int = rt_ptr::buf_new(24)
+    put_decimal(pb, port)
+    let ptxt: string = rt_mem::text_at(pb)
+    rt_ptr::buf_free(pb)
+    return host + ":" + ptxt
+end
+
+;; accept(fd, timeout_ms) -> client fd, -1 on error, -2 on timeout (timeout_ms < 0 blocks)
+pub fn tcp_accept(fd: int, timeout_ms: int) -> int is
+    if timeout_ms >= 0 is
+        let pfd: int = rt_ptr::buf_new(8)
+        rt_prim::hsh_ptr_write_i32(pfd, 0, fd)
+        rt_prim::hsh_ptr_write_i16(pfd, 4, 1)
+        let mut pr: int = 0
+        let mut again: bool = true
+        while again is
+            pr = cint(poll(pfd, 1, timeout_ms))
+            again = false
+            if pr < 0 && errno_now() == 4 is again = true end
+        end
+        rt_ptr::buf_free(pfd)
+        if pr == 0 is return -2 end
+        if pr < 0 is
+            set_err(errno_now())
+            return -1
+        end
+    end
+    let mut c: int = 0
+    let mut again2: bool = true
+    while again2 is
+        c = cint(accept(fd, 0, 0))
+        again2 = false
+        if c < 0 && errno_now() == 4 is again2 = true end
+    end
+    if c < 0 is
+        set_err(errno_now())
+        return -1
+    end
+    let one: int = rt_ptr::buf_new(8)
+    rt_prim::hsh_ptr_write_i32(one, 0, 1)
+    setsockopt(c, 6, 1, one, 4)
+    rt_ptr::buf_free(one)
+    return c
+end
+
+pub fn tcp_set_timeout(fd: int, ms: int) -> int is
+    let tv: int = rt_ptr::buf_new(16)
+    rt_prim::hsh_ptr_write_i64(tv, 0, ms / 1000)
+    rt_prim::hsh_ptr_write_i64(tv, 8, (ms % 1000) * 1000)
+    let a: int = cint(setsockopt(fd, 1, 20, tv, 16))
+    let b: int = cint(setsockopt(fd, 1, 21, tv, 16))
+    rt_ptr::buf_free(tv)
+    if a == 0 && b == 0 is return 0 end
+    return 0 - errno_now()
+end
+
+;; recv with a status: tcp_status() is 1 = data, 0 = clean EOF, -errno = error (ETIMEDOUT/EAGAIN when SO_RCVTIMEO fired)
+pub fn tcp_recv_ex(fd: int, size: int) -> string is
+    set_status(0)
+    if fd < 0 || size <= 0 is
+        set_status(0 - 9)
+        return ""
+    end
+    let b: int = rt_ptr::buf_new(size + 1)
+    let mut n: int = 0
+    let mut again: bool = true
+    while again is
+        n = recv(fd, b, size, 0)
+        again = false
+        if n < 0 && errno_now() == 4 is again = true end
+    end
+    if n < 0 is
+        set_status(0 - errno_now())
+        rt_ptr::buf_free(b)
+        return ""
+    end
+    if n == 0 is
+        set_status(0)
+        rt_ptr::buf_free(b)
+        return ""
+    end
+    set_status(1)
+    rt_ptr::ptr_write_i8(b, n, 0)
+    let s: string = rt_mem::text_at(b)
+    rt_ptr::buf_free(b)
+    return s
+end
