@@ -115,7 +115,7 @@ end
 ;; The task descriptor is the 136-byte block task_wait / task_wait_timeout / task_join_all above read field by field
 ;; (magic @0, pthread_t @8, fn @16, args @24, result @32, done @40, mutex @48, cond @88).  The bounded-concurrency semaphore
 ;; (HSH_MAX_TASKS, else 64 per core clamped to 64..4096) lives in a process-global slot (sem_t @0, pthread_once_t @40), initialised once.
-fn sem_slot() -> int is return rt_state::global_slot("_HSH_RT_TASKSEM", 48) end
+fn sem_slot() -> int is return rt_state::hot_slot(4) end
 
 fn sem_init_once() is
     let mut cap: int = 0
