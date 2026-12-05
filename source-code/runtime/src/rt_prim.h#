@@ -1,0 +1,48 @@
+#[inline]
+@pointers
+pub fn hsh_ptr_read_i8(p: int, off: int) -> int is
+    if p == 0 is return 0 end
+    return ptr_read_i8(p, off)
+end
+#[inline]
+@pointers
+pub fn hsh_ptr_read_i16(p: int, off: int) -> int is
+    if p == 0 is return 0 end
+    return ptr_read_i16(p, off)
+end
+#[inline]
+@pointers
+pub fn hsh_ptr_read_i32(p: int, off: int) -> int is
+    if p == 0 is return 0 end
+    return ptr_read_i32(p, off)
+end
+#[inline]
+@pointers
+pub fn hsh_ptr_read_i64(p: int, off: int) -> int is
+    if p == 0 is return 0 end
+    return ptr_read_i64(p, off)
+end
+#[inline]
+@pointers
+pub fn hsh_ptr_write_i8(p: int, off: int, v: int) is
+    if p == 0 is return end
+    ptr_write_i8(p, off, v)
+end
+#[inline]
+@pointers
+pub fn hsh_ptr_write_i16(p: int, off: int, v: int) is
+    if p == 0 is return end
+    ptr_write_i16(p, off, v)
+end
+#[inline]
+@pointers
+pub fn hsh_ptr_write_i32(p: int, off: int, v: int) is
+    if p == 0 is return end
+    ptr_write_i32(p, off, v)
+end
+#[inline]
+@pointers
+pub fn hsh_ptr_write_i64(p: int, off: int, v: int) is
+    if p == 0 is return end
+    ptr_write_i64(p, off, v)
+end
