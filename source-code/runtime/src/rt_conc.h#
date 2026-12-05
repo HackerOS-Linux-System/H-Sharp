@@ -1,0 +1,668 @@
+using "2027"
+
+mod rt_ptr
+mod rt_state
+
+;; rt_conc — structured concurrency written in H# on pthread (edition 2027 runtime module).
+;;
+;; This replaces the C++ `hs_b___builtin_conc_*` bodies of the kernel (std::mutex / std::condition_variable / std::thread, 2 ms
+;; polling) by H# code that calls pthread through `extern static [c]`: task groups with a cancellation scope, channels (buffered and
+;; rendezvous), cancel-aware sleeping, select over channels, and raw mutex / condition-variable handles.  See CONCURRENCY.md.
+;;
+;; Design in one paragraph: all group and channel state lives behind ONE process-global monitor — a pthread mutex and a
+;; pthread condition variable kept in a process-global slot (rt_state::global_slot, so the state survives being linked into
+;; the runtime object and the program).  Every operation takes the mutex, re-checks its predicate in a loop, and waits on the
+;; condition variable (pthread_cond_timedwait against an absolute CLOCK_REALTIME deadline when a timeout was asked for).  Every
+;; state change (send, receive, close, cancel, task end) broadcasts.  Because cancellation is a state change too, a cancelled
+;; group wakes the tasks that wait on it at once: there is no polling and no lost wake-up, and with one lock there is no lock-order
+;; problem between a channel and a group.  The price is that unrelated waiters wake and re-check (fine for the task counts H# runs).
+;;
+;; Handles: groups and channels are small integers (1, 2, ...), index + 1 into a table that only grows; 0 and out-of-range ids are
+;; "no such object" and behave like the old runtime (send/recv: closed, group calls: no-ops).  Objects are never freed (same as before).
+;;
+;; Memory layout (all int64 fields, byte offsets):
+;;   state   mutex @0 (64 B)  cond @64 (64 B)  pthread_once @128  ngroups @136  groups* @144  gcap @152  nchans @160  chans* @168  ccap @176
+;;   group   running @0  cancelled @8  parent @16  error (malloc'd C string, 0 = none) @24
+;;   chan    cap @0  closed @8  sent @16  taken @24  head @32  count @40  ring* @48  ring capacity @56
+;;   spawn record  group id @0  fn @8  arg @16
+
+extern static [c] is
+    fn pthread_mutex_lock(m: int) -> int
+    fn pthread_mutex_trylock(m: int) -> int
+    fn pthread_mutex_unlock(m: int) -> int
+    fn pthread_mutex_init(m: int, attr: int) -> int
+    fn pthread_mutex_destroy(m: int) -> int
+    fn pthread_cond_wait(c: int, m: int) -> int
+    fn pthread_cond_timedwait(c: int, m: int, ts: int) -> int
+    fn pthread_cond_init(c: int, attr: int) -> int
+    fn pthread_cond_signal(c: int) -> int
+    fn pthread_cond_broadcast(c: int) -> int
+    fn pthread_cond_destroy(c: int) -> int
+    fn pthread_create(t: int, attr: int, start: int, arg: int) -> int
+    fn pthread_detach(t: int) -> int
+    fn pthread_once(ctl: int, init: int) -> int
+    fn clock_gettime(clk: int, ts: int) -> int
+    fn strlen(p: int) -> int
+    fn strdup(p: int) -> string
+    fn memcpy(dst: int, src: string, n: int) -> int
+end
+
+;; ── small helpers ─────────────────────────────────────────────────────────────
+;; a C int returned in a 64-bit register: low 32 bits, sign-extended
+fn cint(x: int) -> int is
+    let v: int = x & 4294967295
+    if v >= 2147483648 is return v - 4294967296 end
+    return v
+end
+
+fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
+fn wr(p: int, off: int, v: int) is rt_ptr::ptr_write_i64(p, off, v) end
+
+;; a malloc'd copy of the C string at `p` (0 when `p` is 0 or the copy fails)
+fn dup_cstr(p: int) -> int is
+    if p == 0 is return 0 end
+    let n: int = strlen(p)
+    let b: int = rt_ptr::buf_new(n + 1)
+    if b == 0 is return 0 end
+    rt_ptr::ptr_copy(b, p, n + 1)
+    return b
+end
+
+;; ── the global monitor ────────────────────────────────────────────────────────
+fn slot() -> int is return rt_state::hot_slot(2) end
+
+fn state_init_once() is
+    let s: int = slot()
+    pthread_mutex_init(s, 0)
+    pthread_cond_init(s + 64, 0)
+end
+
+;; the state block, initialised exactly once.  The first call must not race with another first call: it happens on the thread that
+;; creates the first group or channel, before any task thread exists.
+fn st() -> int is
+    let s: int = slot()
+    pthread_once(s + 128, fn_addr(state_init_once))
+    return s
+end
+
+;; absolute CLOCK_REALTIME deadline `ms` from now in a fresh 16-byte timespec (the caller frees it); 0 when allocation fails
+fn dl_new(ms0: int) -> int is
+    let mut ms: int = ms0
+    if ms < 0 is ms = 0 end
+    let ts: int = rt_ptr::buf_new(16)
+    if ts == 0 is return 0 end
+    clock_gettime(0, ts)
+    let mut sec: int = rd(ts, 0) + ms / 1000
+    let mut nsec: int = rd(ts, 8) + (ms % 1000) * 1000000
+    if nsec >= 1000000000 is
+        sec += 1
+        nsec -= 1000000000
+    end
+    wr(ts, 0, sec)
+    wr(ts, 8, nsec)
+    return ts
+end
+
+fn dl_free(dl: int) is
+    if dl != 0 is rt_ptr::buf_free(dl) end
+end
+
+;; wait on the monitor condition (mutex held).  false = the deadline `dl` passed (dl == 0: no deadline, never false)
+fn wait_on(s: int, dl: int) -> bool is
+    if dl == 0 is
+        pthread_cond_wait(s + 64, s)
+        return true
+    end
+    return cint(pthread_cond_timedwait(s + 64, s, dl)) == 0
+end
+
+fn bcast(s: int) is pthread_cond_broadcast(s + 64) end
+
+;; ── tables (mutex held) ───────────────────────────────────────────────────────
+;; add `obj` to the table at state offsets (cnt, tab, cap); the id (1-based), 0 when memory is out
+fn tab_add(s: int, cnt_off: int, tab_off: int, cap_off: int, obj: int) -> int is
+    let n: int = rd(s, cnt_off)
+    let cap: int = rd(s, cap_off)
+    if n >= cap is
+        let mut ncap: int = cap * 2
+        if ncap < 16 is ncap = 16 end
+        let nt: int = rt_ptr::buf_new(ncap * 8)
+        if nt == 0 is return 0 end
+        let old: int = rd(s, tab_off)
+        if n > 0 is rt_ptr::ptr_copy(nt, old, n * 8) end
+        wr(s, tab_off, nt)
+        wr(s, cap_off, ncap)
+        if old != 0 is rt_ptr::buf_free(old) end
+    end
+    wr(rd(s, tab_off), n * 8, obj)
+    wr(s, cnt_off, n + 1)
+    return n + 1
+end
+
+;; the object with this id, 0 when there is none
+fn tab_get(s: int, cnt_off: int, tab_off: int, id: int) -> int is
+    if id < 1 || id > rd(s, cnt_off) is return 0 end
+    return rd(rd(s, tab_off), (id - 1) * 8)
+end
+
+fn group_of(s: int, id: int) -> int is return tab_get(s, 136, 144, id) end
+fn chan_of(s: int, id: int) -> int is return tab_get(s, 160, 168, id) end
+
+;; the group or one of its ancestors is cancelled (mutex held); chains deeper than 64 are treated as not cancelled
+fn cancelled_locked(s: int, gid0: int) -> bool is
+    let mut gid: int = gid0
+    let mut guard: int = 0
+    while gid > 0 && guard < 64 is
+        let g: int = group_of(s, gid)
+        if g == 0 is return false end
+        if rd(g, 8) != 0 is return true end
+        gid = rd(g, 16)
+        guard += 1
+    end
+    return false
+end
+
+;; ── groups ────────────────────────────────────────────────────────────────────
+pub fn group_new(parent: int) -> int is
+    let s: int = st()
+    let g: int = rt_ptr::buf_new(32)
+    if g == 0 is return 0 end
+    wr(g, 16, parent)
+    pthread_mutex_lock(s)
+    let id: int = tab_add(s, 136, 144, 152, g)
+    pthread_mutex_unlock(s)
+    if id == 0 is rt_ptr::buf_free(g) end
+    return id
+end
+
+pub fn group_cancel(gid: int) is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    let g: int = group_of(s, gid)
+    if g != 0 is
+        wr(g, 8, 1)
+        bcast(s)
+    end
+    pthread_mutex_unlock(s)
+end
+
+;; 1 when the group or an ancestor is cancelled
+pub fn group_cancelled(gid: int) -> int is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    let c: bool = cancelled_locked(s, gid)
+    pthread_mutex_unlock(s)
+    if c is return 1 end
+    return 0
+end
+
+;; the first task error ("" when none)
+pub fn group_error(gid: int) -> string is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    let g: int = group_of(s, gid)
+    let mut e: int = 0
+    if g != 0 is e = rd(g, 24) end
+    pthread_mutex_unlock(s)
+    if e == 0 is return "" end
+    return strdup(e)
+end
+
+;; a task ended with `e` (a C string, 0 or "" = no error): the first non-empty error is kept and cancels the group
+fn group_finish(gid: int, e: int) is
+    let s: int = st()
+    let mut copy: int = 0
+    if e != 0 && rt_ptr::ptr_read_i8(e, 0) != 0 is copy = dup_cstr(e) end
+    pthread_mutex_lock(s)
+    let g: int = group_of(s, gid)
+    if g != 0 is
+        if copy != 0 && rd(g, 24) == 0 is
+            wr(g, 24, copy)
+            wr(g, 8, 1)
+            copy = 0
+        end
+        wr(g, 0, rd(g, 0) - 1)
+    end
+    bcast(s)
+    pthread_mutex_unlock(s)
+    if copy != 0 is rt_ptr::buf_free(copy) end
+end
+
+;; the pthread start routine: `fn(arg)` returns the address of the task's error text (0 or "" = ok)
+fn group_trampoline(rec: int) -> int is
+    let gid: int = rd(rec, 0)
+    let f: int = rd(rec, 8)
+    let arg: int = rd(rec, 16)
+    rt_ptr::buf_free(rec)
+    let e: int = call_ptr1(f, arg)
+    group_finish(gid, e)
+    return 0
+end
+
+;; run `f(arg)` (an `int fn(int)` returning the address of an error C string or 0) on its own detached thread inside the group.
+;; 1 = started; 0 = no such group or the thread could not be created (the group then carries the error "cannot start task")
+pub fn group_spawn(gid: int, f: int, arg: int) -> int is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    let g: int = group_of(s, gid)
+    if g == 0 is
+        pthread_mutex_unlock(s)
+        return 0
+    end
+    wr(g, 0, rd(g, 0) + 1)
+    pthread_mutex_unlock(s)
+    let rec: int = rt_ptr::buf_new(32)
+    let tid: int = rt_ptr::buf_new(8)
+    let mut rc: int = 1
+    if rec != 0 && tid != 0 is
+        wr(rec, 0, gid)
+        wr(rec, 8, f)
+        wr(rec, 16, arg)
+        rc = cint(pthread_create(tid, 0, fn_addr(group_trampoline), rec))
+    end
+    if rc != 0 is
+        if rec != 0 is rt_ptr::buf_free(rec) end
+        if tid != 0 is rt_ptr::buf_free(tid) end
+        let msg: int = rt_ptr::buf_new(32)
+        if msg != 0 is memcpy(msg, "cannot start task", 17) end
+        group_finish(gid, msg)
+        if msg != 0 is rt_ptr::buf_free(msg) end
+        return 0
+    end
+    pthread_detach(rd(tid, 0))
+    rt_ptr::buf_free(tid)
+    return 1
+end
+
+;; wait for every task of the group.  timeout_ms < 0 waits forever.
+;; 1 = all finished, 0 = timed out (the group was cancelled and every task stopped within the grace period),
+;; -3 = timed out and a task ignored the cancellation (grace = max(timeout, 200) ms)
+pub fn group_join(gid: int, timeout_ms: int) -> int is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    let g: int = group_of(s, gid)
+    if g == 0 is
+        pthread_mutex_unlock(s)
+        return 1
+    end
+    let mut dl: int = 0
+    if timeout_ms >= 0 is dl = dl_new(timeout_ms) end
+    let mut timed_out: bool = false
+    while rd(g, 0) > 0 && !timed_out is
+        if !wait_on(s, dl) is timed_out = true end
+    end
+    dl_free(dl)
+    if rd(g, 0) <= 0 is
+        pthread_mutex_unlock(s)
+        return 1
+    end
+    wr(g, 8, 1)
+    bcast(s)
+    let mut grace: int = timeout_ms
+    if grace < 200 is grace = 200 end
+    let dl2: int = dl_new(grace)
+    timed_out = false
+    while rd(g, 0) > 0 && !timed_out is
+        if !wait_on(s, dl2) is timed_out = true end
+    end
+    dl_free(dl2)
+    let left: int = rd(g, 0)
+    pthread_mutex_unlock(s)
+    if left > 0 is return -3 end
+    return 0
+end
+
+;; sleep `ms`; 0 when the group (or an ancestor) was cancelled before the time was up, else 1.  gid 0 = not cancellable.
+pub fn conc_sleep(gid: int, ms: int) -> int is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    if ms <= 0 is
+        let mut ok0: int = 1
+        if gid > 0 && cancelled_locked(s, gid) is ok0 = 0 end
+        pthread_mutex_unlock(s)
+        return ok0
+    end
+    let dl: int = dl_new(ms)
+    if dl == 0 is
+        pthread_mutex_unlock(s)
+        return 1
+    end
+    let mut timed_out: bool = false
+    while true is
+        if gid > 0 && cancelled_locked(s, gid) is break end
+        if timed_out is break end
+        if !wait_on(s, dl) is timed_out = true end
+    end
+    dl_free(dl)
+    let mut ok: int = 1
+    if gid > 0 && cancelled_locked(s, gid) is ok = 0 end
+    pthread_mutex_unlock(s)
+    return ok
+end
+
+;; ── channels ──────────────────────────────────────────────────────────────────
+;; cap < 0 is read as 0; cap 0 is a rendezvous.  Values are 64-bit slots.
+pub fn chan_new(cap: int) -> int is
+    let s: int = st()
+    let c: int = rt_ptr::buf_new(64)
+    if c == 0 is return 0 end
+    if cap > 0 is wr(c, 0, cap) end
+    pthread_mutex_lock(s)
+    let id: int = tab_add(s, 160, 168, 176, c)
+    pthread_mutex_unlock(s)
+    if id == 0 is rt_ptr::buf_free(c) end
+    return id
+end
+
+;; append to the ring (mutex held); false when memory is out
+fn ring_push(c: int, v: int) -> bool is
+    let n: int = rd(c, 40)
+    let bcap: int = rd(c, 56)
+    if n >= bcap is
+        let mut nc: int = bcap * 2
+        if nc < 8 is nc = 8 end
+        let nb: int = rt_ptr::buf_new(nc * 8)
+        if nb == 0 is return false end
+        let old: int = rd(c, 48)
+        let head: int = rd(c, 32)
+        let mut i: int = 0
+        while i < n is
+            wr(nb, i * 8, rd(old, ((head + i) % bcap) * 8))
+            i += 1
+        end
+        if old != 0 is rt_ptr::buf_free(old) end
+        wr(c, 48, nb)
+        wr(c, 56, nc)
+        wr(c, 32, 0)
+    end
+    let cap2: int = rd(c, 56)
+    let head2: int = rd(c, 32)
+    wr(rd(c, 48), ((head2 + n) % cap2) * 8, v)
+    wr(c, 40, n + 1)
+    return true
+end
+
+;; remove and return the oldest value (mutex held, count > 0)
+fn ring_pop(c: int) -> int is
+    let head: int = rd(c, 32)
+    let bcap: int = rd(c, 56)
+    let v: int = rd(rd(c, 48), head * 8)
+    wr(c, 32, (head + 1) % bcap)
+    wr(c, 40, rd(c, 40) - 1)
+    return v
+end
+
+;; 1 = sent, 0 = timeout, -1 = closed (or no such channel), -2 = cancelled.  cap 0: returns once a receiver took the value.
+;; timeout_ms < 0 waits forever; gid 0 = not cancellable.
+pub fn chan_send(cid: int, v: int, gid: int, timeout_ms: int) -> int is
+    let s: int = st()
+    let mut dl: int = 0
+    if timeout_ms >= 0 is dl = dl_new(timeout_ms) end
+    pthread_mutex_lock(s)
+    let c: int = chan_of(s, cid)
+    if c == 0 is
+        pthread_mutex_unlock(s)
+        dl_free(dl)
+        return -1
+    end
+    let cap: int = rd(c, 0)
+    let mut room: int = cap
+    if room < 1 is room = 1 end
+    let mut timed_out: bool = false
+    while true is
+        if rd(c, 8) != 0 || rd(c, 40) < room is break end
+        if cancelled_locked(s, gid) is
+            pthread_mutex_unlock(s)
+            dl_free(dl)
+            return -2
+        end
+        if timed_out is
+            pthread_mutex_unlock(s)
+            dl_free(dl)
+            return 0
+        end
+        if !wait_on(s, dl) is timed_out = true end
+    end
+    if rd(c, 8) != 0 || !ring_push(c, v) is
+        pthread_mutex_unlock(s)
+        dl_free(dl)
+        return -1
+    end
+    let seq: int = rd(c, 16) + 1
+    wr(c, 16, seq)
+    bcast(s)
+    if cap > 0 is
+        pthread_mutex_unlock(s)
+        dl_free(dl)
+        return 1
+    end
+    ;; rendezvous: wait until a receiver took our value
+    let mut w: int = 1
+    timed_out = false
+    while true is
+        if rd(c, 24) >= seq || rd(c, 8) != 0 is break end
+        if cancelled_locked(s, gid) is
+            w = -2
+            break
+        end
+        if timed_out is
+            w = 0
+            break
+        end
+        if !wait_on(s, dl) is timed_out = true end
+    end
+    let mut r: int = w
+    if rd(c, 24) >= seq is
+        r = 1
+    else
+        ;; not taken (timeout, cancel, or the channel closed): withdraw the value so that a send which reports failure
+        ;; never delivers it later.  With cap 0 the ring holds at most our one untaken value.
+        if w == 1 is r = -1 end
+        if rd(c, 40) > 0 is wr(c, 40, rd(c, 40) - 1) end
+        bcast(s)
+    end
+    pthread_mutex_unlock(s)
+    dl_free(dl)
+    return r
+end
+
+;; 1 = a value was received (stored through `out`, an int64 slot, when out != 0), 0 = timeout, -1 = closed and drained
+;; (or no such channel), -2 = cancelled.  `out` is cleared first.
+pub fn chan_recv(cid: int, gid: int, timeout_ms: int, out: int) -> int is
+    let s: int = st()
+    if out != 0 is wr(out, 0, 0) end
+    let mut dl: int = 0
+    if timeout_ms >= 0 is dl = dl_new(timeout_ms) end
+    pthread_mutex_lock(s)
+    let c: int = chan_of(s, cid)
+    if c == 0 is
+        pthread_mutex_unlock(s)
+        dl_free(dl)
+        return -1
+    end
+    let mut timed_out: bool = false
+    while true is
+        if rd(c, 40) > 0 || rd(c, 8) != 0 is break end
+        if cancelled_locked(s, gid) is
+            pthread_mutex_unlock(s)
+            dl_free(dl)
+            return -2
+        end
+        if timed_out is
+            pthread_mutex_unlock(s)
+            dl_free(dl)
+            return 0
+        end
+        if !wait_on(s, dl) is timed_out = true end
+    end
+    if rd(c, 40) == 0 is
+        pthread_mutex_unlock(s)
+        dl_free(dl)
+        return -1
+    end
+    let v: int = ring_pop(c)
+    wr(c, 24, rd(c, 24) + 1)
+    bcast(s)
+    pthread_mutex_unlock(s)
+    dl_free(dl)
+    if out != 0 is wr(out, 0, v) end
+    return 1
+end
+
+pub fn chan_close(cid: int) is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    let c: int = chan_of(s, cid)
+    if c != 0 is
+        wr(c, 8, 1)
+        bcast(s)
+    end
+    pthread_mutex_unlock(s)
+end
+
+;; values waiting in the buffer
+pub fn chan_len(cid: int) -> int is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    let c: int = chan_of(s, cid)
+    let mut n: int = 0
+    if c != 0 is n = rd(c, 40) end
+    pthread_mutex_unlock(s)
+    return n
+end
+
+;; 0 = nothing yet, 1 = a value is waiting, 2 = closed and empty (or no such channel)
+pub fn chan_ready(cid: int) -> int is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    let c: int = chan_of(s, cid)
+    let mut r: int = 2
+    if c != 0 is
+        if rd(c, 40) > 0 is
+            r = 1
+        elsif rd(c, 8) == 0 is
+            r = 0
+        end
+    end
+    pthread_mutex_unlock(s)
+    return r
+end
+
+;; Wait on `n` channels whose ids are the int64 values at `ids`.  Returns the index (>= 0) of the first channel, in list order,
+;; that had a value (stored through `out` when out != 0), -1 when every channel is closed and empty, -2 when cancelled,
+;; -3 on timeout.  timeout_ms < 0 waits forever.  Unlike a poll loop this blocks on the monitor and wakes on any send/close/cancel.
+pub fn chan_select(ids: int, n: int, gid: int, timeout_ms: int, out: int) -> int is
+    let s: int = st()
+    if out != 0 is wr(out, 0, 0) end
+    let mut dl: int = 0
+    if timeout_ms >= 0 is dl = dl_new(timeout_ms) end
+    pthread_mutex_lock(s)
+    let mut timed_out: bool = false
+    let mut result: int = -1
+    while true is
+        let mut open: int = 0
+        let mut i: int = 0
+        let mut found: bool = false
+        while i < n && !found is
+            let c: int = chan_of(s, rd(ids, i * 8))
+            if c != 0 is
+                if rd(c, 40) > 0 is
+                    let v: int = ring_pop(c)
+                    wr(c, 24, rd(c, 24) + 1)
+                    bcast(s)
+                    if out != 0 is wr(out, 0, v) end
+                    result = i
+                    found = true
+                elsif rd(c, 8) == 0 is
+                    open += 1
+                end
+            end
+            i += 1
+        end
+        if found is break end
+        if open == 0 is
+            result = -1
+            break
+        end
+        if cancelled_locked(s, gid) is
+            result = -2
+            break
+        end
+        if timed_out is
+            result = -3
+            break
+        end
+        if !wait_on(s, dl) is timed_out = true end
+    end
+    pthread_mutex_unlock(s)
+    dl_free(dl)
+    return result
+end
+
+;; ── raw mutex / condition variable handles ────────────────────────────────────
+;; Heap blocks holding a pthread_mutex_t / pthread_cond_t (64 bytes each, over-sized on purpose).  Not recursive: locking twice
+;; from one thread deadlocks, exactly like pthread.  0 = allocation failed.
+pub fn mutex_new() -> int is
+    let m: int = rt_ptr::buf_new(64)
+    if m == 0 is return 0 end
+    pthread_mutex_init(m, 0)
+    return m
+end
+
+pub fn mutex_lock(m: int) is
+    if m != 0 is pthread_mutex_lock(m) end
+end
+
+;; 1 = locked, 0 = busy
+pub fn mutex_trylock(m: int) -> int is
+    if m == 0 is return 0 end
+    if cint(pthread_mutex_trylock(m)) == 0 is return 1 end
+    return 0
+end
+
+pub fn mutex_unlock(m: int) is
+    if m != 0 is pthread_mutex_unlock(m) end
+end
+
+pub fn mutex_free(m: int) is
+    if m == 0 is return end
+    pthread_mutex_destroy(m)
+    rt_ptr::buf_free(m)
+end
+
+pub fn cond_new() -> int is
+    let c: int = rt_ptr::buf_new(64)
+    if c == 0 is return 0 end
+    pthread_cond_init(c, 0)
+    return c
+end
+
+;; `m` must be locked by the caller
+pub fn cond_wait(c: int, m: int) is
+    if c != 0 && m != 0 is pthread_cond_wait(c, m) end
+end
+
+;; 1 = signalled (or woken spuriously), 0 = `ms` elapsed; `m` must be locked by the caller
+pub fn cond_timedwait(c: int, m: int, ms: int) -> int is
+    if c == 0 || m == 0 is return 0 end
+    let dl: int = dl_new(ms)
+    if dl == 0 is return 0 end
+    let rc: int = cint(pthread_cond_timedwait(c, m, dl))
+    dl_free(dl)
+    if rc == 0 is return 1 end
+    return 0
+end
+
+pub fn cond_signal(c: int) is
+    if c != 0 is pthread_cond_signal(c) end
+end
+
+pub fn cond_broadcast(c: int) is
+    if c != 0 is pthread_cond_broadcast(c) end
+end
+
+pub fn cond_free(c: int) is
+    if c == 0 is return end
+    pthread_cond_destroy(c)
+    rt_ptr::buf_free(c)
+end
