@@ -1,0 +1,82 @@
+use "std -> test" from "test"
+
+mod rt_abi
+mod rt_fmt
+
+;; rt_test_abi_sys — C-parity tests for the system-facing ABI functions that had no coverage:
+;; hsh_sys_*, hsh_os_*, hsh_env_get, hsh_run_cmd_*, hsh_term_is_tty, hsh_flush, hsh_crypto_argon2_*.
+;; Expected values were taken from compiler/runtime/core.c (differential run, tools/diff_vs_c.py).
+;; Environment-dependent values (cpu count, disk size, home dir) are checked by property, like the C harness.
+
+fn eq_s(actual: string, expected: string) is
+    if actual != expected is test::fail("expected `" + expected + "`, got `" + actual + "`") end
+end
+
+fn eq_i(actual: int, expected: int) is
+    if actual != expected is test::fail("expected " + to_string(expected) + ", got " + to_string(actual)) end
+end
+
+#[test]
+fn sys_properties_match_c() is
+    if rt_abi::hsh_sys_cpu_count() <= 0 is test::fail("cpu_count must be > 0") end
+    let total: int = rt_abi::hsh_sys_disk_total("/")
+    if total <= 0 is test::fail("disk_total(/) must be > 0") end
+    if rt_abi::hsh_sys_disk_free("/") > total is test::fail("disk_free > disk_total") end
+    eq_i(rt_abi::hsh_sys_disk_total("/no/such/dir"), 0)
+    eq_i(rt_abi::hsh_sys_page_size(), 4096)
+    if rt_abi::hsh_sys_machine() == "" is test::fail("machine must not be empty") end
+    if rt_abi::hsh_sys_kernel_version() == "" is test::fail("kernel_version must not be empty") end
+end
+
+#[test]
+fn os_and_env_match_c() is
+    eq_s(rt_abi::hsh_os_temp_dir(), "/tmp")
+    if rt_abi::hsh_os_home_dir() == "" is test::fail("home_dir must not be empty") end
+    eq_s(rt_abi::hsh_env_get("NOPE_X_42"), "")
+    eq_s(rt_abi::hsh_env_get(""), "")
+    eq_i(rt_abi::hsh_term_is_tty(), 0)
+    rt_abi::hsh_flush()
+end
+
+#[test]
+fn run_cmd_matches_c() is
+    eq_i(rt_abi::hsh_run_cmd_exec("echo hi; echo err 1>&2; exit 3", 5), 3)
+    eq_s(rt_abi::hsh_run_cmd_last_stdout(), "hi\n")
+    eq_s(rt_abi::hsh_run_cmd_last_stderr(), "err\n")
+    ;; timeout: C returns -2 and clears both captured streams
+    eq_i(rt_abi::hsh_run_cmd_exec("sleep 5", 1), 0 - 2)
+    eq_s(rt_abi::hsh_run_cmd_last_stdout(), "")
+    eq_s(rt_abi::hsh_run_cmd_last_stderr(), "")
+    eq_i(rt_abi::hsh_run_cmd_exec("printf abc", 5), 0)
+    eq_s(rt_abi::hsh_run_cmd_last_stdout(), "abc")
+end
+
+#[test]
+fn argon2_hash_verify_matches_c() is
+    let h: string = rt_abi::hsh_crypto_argon2_hash("pw")
+    if h.len() <= 40 is test::fail("argon2 hash too short") end
+    eq_s(h[0..10], "$argon2id$")
+    eq_i(rt_abi::hsh_crypto_argon2_verify("pw", h), 1)
+    eq_i(rt_abi::hsh_crypto_argon2_verify("px", h), 0)
+end
+
+;; C's hsh_str_replace / hsh_string_replace loop forever on an empty pattern; the H# runtime must return the input unchanged.
+#[test]
+fn replace_empty_pattern_is_safe() is
+    eq_s(rt_abi::hsh_str_replace("Hello, World!", "", "x"), "Hello, World!")
+    eq_s(rt_abi::hsh_string_replace("Hello, World!", "", "x"), "Hello, World!")
+end
+
+;; printf-style spelling of non-finite doubles in fmt_f / fmt_g
+#[test]
+fn fmt_nonfinite_like_printf() is
+    let zero: f64 = 0.0
+    let inf: f64 = 1.0 / zero
+    let nan: f64 = zero / zero
+    eq_s(rt_fmt::fmt_g(inf, 6), "inf")
+    eq_s(rt_fmt::fmt_g(0.0 - inf, 6), "-inf")
+    eq_s(rt_fmt::fmt_f(inf, 2), "inf")
+    eq_s(rt_fmt::fmt_f(0.0 - inf, 2), "-inf")
+    if rt_fmt::fmt_g(nan, 6) != "nan" && rt_fmt::fmt_g(nan, 6) != "-nan" is test::fail("fmt_g(nan)") end
+    eq_s(rt_fmt::fmt_g(3.14159, 6), "3.14159")
+end
