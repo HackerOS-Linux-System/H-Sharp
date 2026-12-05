@@ -9,7 +9,7 @@
 -> edition => 2026
 
 [workspace]
--> members => [source-code/parser, source-code/typecheck, source-code/hlib, source-code/compiler, source-code/cli, source-code/lsp, source-code/runtime]
+-> members => [source-code/parser, source-code/typecheck, source-code/hlib, source-code/runtime, source-code/lsp, source-code/compiler, source-code/cli]
 
 [dependencies]
 -> lsp    => newest
