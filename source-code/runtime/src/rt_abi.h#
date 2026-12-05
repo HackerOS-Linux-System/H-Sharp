@@ -1,6 +1,8 @@
 mod rt_argon2
 mod rt_bytes
 mod rt_codec
+mod rt_ext
+mod rt_posix
 mod rt_conv
 mod rt_crypto
 mod rt_date
@@ -51,6 +53,14 @@ end
 
 pub fn hsh_strcat(p0: string, p1: string) -> string is
     return rt_str::strcat(p0, p1)
+end
+
+pub fn hsh_str_eq(p0: string, p1: string) -> int is
+    return rt_str::str_eq(p0, p1)
+end
+
+pub fn hsh_str_lt(p0: string, p1: string) -> int is
+    return rt_str::str_lt(p0, p1)
 end
 
 pub fn hsh_assert(p0: int, p1: string) is
@@ -1246,3 +1256,38 @@ end
 pub fn hsh_cyan_text(p0: string) -> string is
     return rt_text::cyan_text(p0)
 end
+
+;; ── builtins that used to exist only in the C++ layer (rt_ext) ──────────────
+pub fn hsh_base64url_encode(p0: string) -> string is return rt_ext::base64url_encode(p0) end
+pub fn hsh_base64url_decode(p0: string) -> string is return rt_ext::base64url_decode(p0) end
+pub fn hsh_crypto_hmac_sha256_b64url(p0: string, p1: string) -> string is return rt_ext::hmac_sha256_b64url(p0, p1) end
+pub fn hsh_uuid_v5(p0: string, p1: string) -> string is return rt_ext::uuid_v5(p0, p1) end
+pub fn hsh_dns_system_server() -> string is return rt_ext::dns_system_server() end
+
+;; ── posix_* / tcp_* builtins, rewritten from the C++ layer (rt_posix) ───────────────────
+pub fn hsh_tcp_connect(p0: string, p1: int) -> int is return rt_posix::tcp_connect(p0, p1) end
+pub fn hsh_tcp_send(p0: int, p1: string) -> int is return rt_posix::tcp_send(p0, p1) end
+pub fn hsh_tcp_recv(p0: int, p1: int) -> string is return rt_posix::tcp_recv(p0, p1) end
+pub fn hsh_tcp_close(p0: int) is rt_posix::tcp_close(p0) end
+pub fn hsh_posix_errno() -> int is return rt_posix::posix_errno() end
+pub fn hsh_posix_strerror(p0: int) -> string is return rt_posix::posix_strerror(p0) end
+pub fn hsh_posix_getpid() -> int is return rt_posix::posix_getpid() end
+pub fn hsh_posix_getppid() -> int is return rt_posix::posix_getppid() end
+pub fn hsh_posix_kill(p0: int, p1: int) -> int is return rt_posix::posix_kill(p0, p1) end
+pub fn hsh_posix_open(p0: string, p1: int, p2: int) -> int is return rt_posix::posix_open(p0, p1, p2) end
+pub fn hsh_posix_close(p0: int) -> int is return rt_posix::posix_close(p0) end
+pub fn hsh_posix_write(p0: int, p1: string) -> int is return rt_posix::posix_write(p0, p1) end
+pub fn hsh_posix_read(p0: int, p1: int) -> string is return rt_posix::posix_read(p0, p1) end
+pub fn hsh_posix_unlink(p0: string) -> int is return rt_posix::posix_unlink(p0) end
+pub fn hsh_posix_rename(p0: string, p1: string) -> int is return rt_posix::posix_rename(p0, p1) end
+pub fn hsh_posix_mkdir(p0: string, p1: int) -> int is return rt_posix::posix_mkdir(p0, p1) end
+pub fn hsh_posix_fsync(p0: int) -> int is return rt_posix::posix_fsync(p0) end
+pub fn hsh_posix_flock(p0: int, p1: int) -> int is return rt_posix::posix_flock(p0, p1) end
+pub fn hsh_posix_stat_size(p0: string) -> int is return rt_posix::posix_stat_size(p0) end
+pub fn hsh_tcp_listen(p0: string, p1: int, p2: int) -> int is return rt_posix::tcp_listen(p0, p1, p2) end
+pub fn hsh_tcp_local_port(p0: int) -> int is return rt_posix::tcp_local_port(p0) end
+pub fn hsh_tcp_accept(p0: int, p1: int) -> int is return rt_posix::tcp_accept(p0, p1) end
+pub fn hsh_tcp_peer(p0: int) -> string is return rt_posix::tcp_peer(p0) end
+pub fn hsh_tcp_set_timeout(p0: int, p1: int) -> int is return rt_posix::tcp_set_timeout(p0, p1) end
+pub fn hsh_tcp_recv_ex(p0: int, p1: int) -> string is return rt_posix::tcp_recv_ex(p0, p1) end
+pub fn hsh_tcp_status() -> int is return rt_posix::tcp_status() end
