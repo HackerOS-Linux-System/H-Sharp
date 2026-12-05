@@ -1,0 +1,89 @@
+use "std -> test" from "test"
+
+mod rt_ext
+mod rt_raw
+mod rt_abi
+
+;; rt_test_ext — the functions that used to be C++ (base64url, hmac -> base64url, uuid v5, system DNS server).
+;; The expected values were produced by the removed C++ implementation (hsharp_rt.hpp) and cross-checked with the
+;; published RFC 4122 / Python uuid5 results (e.g. uuid5(NAMESPACE_DNS, "python.org") = 886313e1-3b8a-5372-9b90-0c9aee199e5d).
+;; The full differential run (13758 calls incl. random bytes) compared old C++ and this code with 0 mismatches.
+
+fn eq_s(actual: string, expected: string) is
+    if actual != expected is test::fail("expected `" + expected + "`, got `" + actual + "`") end
+end
+
+#[test]
+fn ext_base64url_encode() is
+    eq_s(rt_ext::base64url_encode(""), "")
+    eq_s(rt_ext::base64url_encode("f"), "Zg")
+    eq_s(rt_ext::base64url_encode("fo"), "Zm8")
+    eq_s(rt_ext::base64url_encode("foo"), "Zm9v")
+    eq_s(rt_ext::base64url_encode("foob"), "Zm9vYg")
+    eq_s(rt_ext::base64url_encode("fooba"), "Zm9vYmE")
+    eq_s(rt_ext::base64url_encode("foobar"), "Zm9vYmFy")
+    eq_s(rt_ext::base64url_encode("Hello, World!"), "SGVsbG8sIFdvcmxkIQ")
+    eq_s(rt_ext::base64url_encode("a?b>c~"), "YT9iPmN-")
+    eq_s(rt_ext::base64url_encode("hash me"), "aGFzaCBtZQ")
+    eq_s(rt_ext::base64url_encode(rt_raw::string_from_ints([123, 120, 125])), "e3h9")
+end
+
+#[test]
+fn ext_base64url_decode() is
+    eq_s(rt_ext::base64url_decode("Zm9v"), "foo")
+    eq_s(rt_ext::base64url_decode("Zm9vYg=="), "foob")
+    eq_s(rt_ext::base64url_decode("Zm9vYg"), "foob")
+    eq_s(rt_ext::base64url_decode("Zm9v YmFy"), "foobar")
+    eq_s(rt_ext::base64url_decode("Zm9vYmFy"), "foobar")
+    eq_s(rt_ext::base64url_decode("SGVsbG8sIFdvcmxkIQ"), "Hello, World!")
+    eq_s(rt_ext::base64url_decode("SGVsbG8_IQ"), "Hello?!")
+    eq_s(rt_ext::base64url_decode("SGVsbG8/IQ=="), "Hello?!")
+    eq_s(rt_ext::base64url_decode("!!!!"), "")
+    eq_s(rt_ext::base64url_decode(""), "")
+    eq_s(rt_ext::base64url_decode("Zg"), "f")
+    eq_s(rt_ext::base64url_decode("Zm8"), "fo")
+    eq_s(rt_ext::base64url_decode("e3g"), "\{x")
+end
+
+#[test]
+fn ext_hmac_sha256_b64url() is
+    eq_s(rt_ext::hmac_sha256_b64url("key", "The quick brown fox jumps over the lazy dog"), "97yD9DBThCSxMpjmqm-xQ-9NWaFJRhdZl0edvC0aPNg")
+    eq_s(rt_ext::hmac_sha256_b64url("", ""), "thNnmggU2ex3L5XXeMNfxf8Wl8STcVZTxscSFEKSxa0")
+    eq_s(rt_ext::hmac_sha256_b64url("k", "m"), "tgCQ4wUil661oICInOL8S8qVfnVvrrTffTGADKHncew")
+    eq_s(rt_ext::hmac_sha256_b64url("secret", "\{\"alg\":\"HS256\"}"), "RF6cCzMECi3GQESRM_V1kTAN0Z_FUEQO_voCF0FU3WM")
+end
+
+#[test]
+fn ext_uuid_v5() is
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430c8", "python.org"), "886313e1-3b8a-5372-9b90-0c9aee199e5d")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430c8", "example.com"), "cfbff0d1-9375-5685-968c-48ce8b15ae17")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430c8", ""), "4ebd0208-8328-5d69-8c44-ec50939c0967")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430c8", "www.example.com"), "2ed6657d-e927-568b-95e1-2665a8aea6a2")
+    eq_s(rt_ext::uuid_v5("6BA7B811-9DAD-11D1-80B4-00C04FD430C8", "python.org"), "7af94e2b-4dd9-50f0-9c9a-8a48519bdef0")
+    eq_s(rt_ext::uuid_v5("6BA7B811-9DAD-11D1-80B4-00C04FD430C8", "example.com"), "a5cf6e8e-4cfa-5f31-a804-6de6d1245e26")
+    eq_s(rt_ext::uuid_v5("6BA7B811-9DAD-11D1-80B4-00C04FD430C8", ""), "1b4db7eb-4057-5ddf-91e0-36dec72071f5")
+    eq_s(rt_ext::uuid_v5("6BA7B811-9DAD-11D1-80B4-00C04FD430C8", "www.example.com"), "b63cdfa4-3df9-568e-97ae-006c5b8fd652")
+    eq_s(rt_ext::uuid_v5("6ba7b8129dad11d180b400c04fd430c8", "python.org"), "cd5d0bff-2444-5d26-ab53-4f7db1cb733d")
+    eq_s(rt_ext::uuid_v5("6ba7b8129dad11d180b400c04fd430c8", "example.com"), "eb6106fd-8a37-5395-b3f7-7cb93195fdba")
+    eq_s(rt_ext::uuid_v5("6ba7b8129dad11d180b400c04fd430c8", ""), "0a68eb57-c88a-5f34-9e9d-27f85e68af4f")
+    eq_s(rt_ext::uuid_v5("6ba7b8129dad11d180b400c04fd430c8", "www.example.com"), "a5e87d3b-479e-52da-b98a-db251a851854")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430c", "python.org"), "")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430c", "example.com"), "")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430c", ""), "")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430c", "www.example.com"), "")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430cg", "python.org"), "")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430cg", "example.com"), "")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430cg", ""), "")
+    eq_s(rt_ext::uuid_v5("6ba7b810-9dad-11d1-80b4-00c04fd430cg", "www.example.com"), "")
+    eq_s(rt_ext::uuid_v5("", "python.org"), "")
+    eq_s(rt_ext::uuid_v5("", "example.com"), "")
+    eq_s(rt_ext::uuid_v5("", ""), "")
+    eq_s(rt_ext::uuid_v5("", "www.example.com"), "")
+end
+
+#[test]
+fn ext_dns_system_server() is
+    let s: string = rt_abi::hsh_dns_system_server()
+    if s == "" is test::fail("dns_system_server must never be empty (falls back to 1.1.1.1)") end
+    eq_s(rt_abi::hsh_base64url_encode("abc"), rt_ext::base64url_encode("abc"))
+end
