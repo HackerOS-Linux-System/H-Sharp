@@ -67,6 +67,30 @@ pub struct Gen is
     pub box_names: map::Set<string>   ;; source names assigned inside some closure of the current fn
     pub boxed: map::Set<string>       ;; C names of the variables actually emitted as boxes
     pub has_errdefer: bool            ;; the fn being generated contains `errdefer`: its returns record whether they carry an error
+    pub clo_conv: bool                ;; edition 2027: closures are converted to explicit environment structs (see cgb::closure_conv)
+    pub repr_c: map::Set<string>      ;; edition 2027: structs declared `#[repr(C)]` (layout asserted by the generated C++)
+    pub ops: map::Set<string>         ;; edition 2027: operator hooks some `impl` defines (`op_add`, ...): only then are `+ - *` routed through hs::op_*
+end
+
+;; the `op_*` methods that carry the `#[operator]` attribute (added by the parser's 2027 lowering, edition.h#)
+fn collect_repr_c(module: ast::Node, out: map::Set<string>) is
+    for it in module.kids[3].kids is
+        if it.tag == "Struct" && it.kids.len() > 3 && it.kids[3].tag == "ReprC" is out.add(it.text) end
+    end
+end
+
+fn collect_ops(module: ast::Node, ops: map::Set<string>) is
+    for it in module.kids[3].kids is
+        if it.tag == "Impl" && it.kids.len() > 1 is
+            for me in it.kids[1].kids is
+                if me.tag == "Fn" && me.kids.len() > 0 is
+                    for a in me.kids[0].kids is
+                        if a.text == "operator" is ops.add(me.text) end
+                    end
+                end
+            end
+        end
+    end
 end
 
 pub fn new_gen(module: ast::Node, test_mode: bool) -> Gen is
@@ -78,6 +102,10 @@ pub fn new_gen(module: ast::Node, test_mode: bool) -> Gen is
         let parts: [string] = split_on(e, 124)
         if parts.len() == 3 is tcr.put(parts[0], parts[2]) end
     end
+    let ops: map::Set<string> = map::Set::new()
+    collect_ops(module, ops)
+    let repr_c: map::Set<string> = map::Set::new()
+    collect_repr_c(module, repr_c)
     return Gen { module: module, test_mode: test_mode, structs: map::Map::new(), enums: map::Map::new(), aliases: map::Map::new(),
         variant_owner: map::Map::new(), fns: map::Map::new(), externs: map::Map::new(), extern_py: map::Map::new(), extern_min: map::Map::new(),
         used_builtins: map::Set::new(), tparams: [], scopes: [], declared: map::Set::new(), var_tys: [], uniq: 0,
@@ -85,7 +113,7 @@ pub fn new_gen(module: ast::Node, test_mode: bool) -> Gen is
         mf_m: [], mf_b: [], err: "", depth: 0, hand: hand, tc_ret: tcr,
         bknown: map::Map::new(), bres: map::Map::new(),
         esig: FnSig { params: [], ret: ast::nn(), generics: [], is_async: false, is_method: false, method_name: "", self_ty: "", owner: "" },
-        um: map::Set::new(), um_ready: false, box_names: map::Set::new(), boxed: map::Set::new(), has_errdefer: false }
+        um: map::Set::new(), um_ready: false, box_names: map::Set::new(), boxed: map::Set::new(), has_errdefer: false, clo_conv: edition::stamped_year(module) >= 2027, repr_c: repr_c, ops: ops }
 end
 
 ;; ── small string helpers ──────────────────────────────────────────────────────
