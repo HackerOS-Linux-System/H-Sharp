@@ -1,3 +1,4 @@
+mod rt_prim
 mod rt_ptr
 
 ;; rt_indirect — the part of the H# runtime that needs a raw *function address*: closure_call1/2, sort_by_raw, sort_by_key.
@@ -76,8 +77,18 @@ pub fn sort_by_raw(a: [int], cmp: int) -> [int] is
     return a
 end
 
-extern static [c] is
-    fn strcmp(a: int, b: int) -> int
+;; byte-wise comparison of two NUL-terminated strings given by address (like C strcmp). Written with the raw load primitive instead of an
+;; FFI `strcmp`: rt_str binds `strcmp` with string parameters and one C symbol cannot be declared twice with different types.
+fn cstr_cmp(a: int, b: int) -> int is
+    let mut i: int = 0
+    while true is
+        let x: int = rt_prim::hsh_ptr_read_i8(a, i) & 255
+        let y: int = rt_prim::hsh_ptr_read_i8(b, i) & 255
+        if x != y is return x - y end
+        if x == 0 is return 0 end
+        i += 1
+    end
+    return 0
 end
 
 fn looks_ptr(v: int) -> bool is return v > 65536 && v < 140737488355326 end
@@ -103,7 +114,7 @@ pub fn sort_by_key(a: [int], key: int) -> [int] is
             let k1: int = keys[idx[j - 1]]
             let k2: int = keys[cur]
             let mut gt: bool = k1 > k2
-            if looks_ptr(k1) && looks_ptr(k2) is gt = cint(strcmp(k1, k2)) > 0 end
+            if looks_ptr(k1) && looks_ptr(k2) is gt = cstr_cmp(k1, k2) > 0 end
             if !gt is break end
             idx[j] = idx[j - 1]
             j -= 1
