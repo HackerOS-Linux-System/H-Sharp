@@ -110,7 +110,9 @@ pub fn check_phase(module: ast::Node, source: string, file: string, opts: option
     if opts.strict_memory && findings > 0 is return front_fail(false, options::strict_memory_error(findings)) end
     if has_error(diags) is return front_fail(true, "") end
 
-    let viol: [monomorphize::Violation] = monomorphize::bound_violations(m0, tc)
+    ;; generic bounds are an edition-2027 feature: a 2026 entry file compiles exactly as before (and does not pay for this pass)
+    let mut viol: [monomorphize::Violation] = []
+    if edition::stamped_year(m0) >= 2027 is viol = monomorphize::bound_violations(m0, tc) end
     if viol.len() > 0 is
         let mut bd: [diagnostics::Diag] = []
         for v in viol is
@@ -126,7 +128,20 @@ end
 ;; phase 2: optimise + generate C++ (the module has already passed phase 1)
 pub fn gen_phase(module: ast::Node, opts: options::CompileOptions) -> FrontOut is
     let m0: ast::Node = prepare(module, opts)
-    let m: ast::Node = optimize_pass(m0, opts)
+    let mut m1: ast::Node = m0
+    ;; edition 2027 (entry file): one concrete copy per instantiation instead of C++ templates + hs::Any boxing
+    if edition::stamped_year(m0) >= 2027 is
+        let tc: checker::TypeChecker = checker::new_checker("")
+        let ds0: [diagnostics::Diag] = checker::check_module(tc, m0)
+        m1 = monomorphize::expand_module(m0, tc)
+        let gie: [string] = monomorphize::generic_impl_errors(m1)
+        if gie.len() > 0 is
+            let mut gmsg: string = ""
+            for x in gie is gmsg = gmsg + x + "\n" end
+            return front_fail(false, gmsg)
+        end
+    end
+    let m: ast::Node = optimize_pass(m1, opts)
     let o: cppgen::GenOut = cppgen::generate(m, opts.test_mode)
     if !o.ok is return front_fail(false, options::codegen_error(o.err)) end
     for w in o.warnings is memory_safety::eprint("warning: " + w + "\n") end
