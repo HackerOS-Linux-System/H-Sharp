@@ -99,6 +99,14 @@ fn bind_type_param(p: ast::Node, a: htype::HType, out: map::Map<string, htype::H
     end
     if tag == "Generic" is
         if p.kids.len() > 0 && is_wrapper(a.k) is bind_type_param(p.kids[0], a.kids[0], out) end
+        ;; a user generic type: `Box<T>` against `Box<int>` binds T pairwise (HType::from_type keeps the arguments)
+        if a.k == "Named" && a.name == p.text is
+            let mut j: int = 0
+            while j < p.kids.len() && j < a.kids.len() is
+                bind_type_param(p.kids[j], a.kids[j], out)
+                j += 1
+            end
+        end
     end
 end
 
@@ -173,9 +181,13 @@ fn collect_in_expr(m: Mono, e: ast::Node, locals: map::Map<string, htype::HType>
             push_use(m, callee.text, m.generic_fns.get(callee.text).unwrap_or(ast::nn()), e, locals, expected, has_expected)
         end
     end
-    let owned: map::Map<string, htype::HType> = clone_locals(locals)
+    ;; only a `let` inside a nested block adds to the map, so only an expression that has blocks needs its own copy of the scope
+    ;; (copying it for every expression node made the pass quadratic in time and memory on big programs)
+    let blocks: [[ast::Node]] = sub_blocks(e)
+    let mut owned: map::Map<string, htype::HType> = locals
+    if blocks.len() > 0 is owned = clone_locals(locals) end
     for x in sub_exprs(e) is collect_in_expr(m, x, owned, any_t(), false) end
-    for b in sub_blocks(e) is collect_in_block(m, b, owned) end
+    for b in blocks is collect_in_block(m, b, owned) end
 end
 
 fn collect_in_block(m: Mono, stmts: [ast::Node], locals: map::Map<string, htype::HType>) is
@@ -291,7 +303,14 @@ fn htype_to_node(h: htype::HType) -> ast::Node is
         end
         return ast::nd("Fn", "", [ast::nd("Params", "", ps), htype_to_node(h.kids[h.kids.len() - 1])])
     end
-    if k == "Named" is return ast::lf("Named", h.name) end
+    if k == "Named" is
+        if h.kids.len() > 0 is
+            let mut gk: [ast::Node] = []
+            for x in h.kids is gk.push(htype_to_node(x)) end
+            return ast::nd("Generic", h.name, gk)
+        end
+        return ast::lf("Named", h.name)
+    end
     if k == "void" is return ast::lf("Void", "") end
     return ast::lf("Named", k)
 end
@@ -368,8 +387,18 @@ end
 
 fn mangle_suffix(targs: [htype::HType]) -> string is
     let mut ps: [string] = []
-    for t in targs is ps.push(sanitize(htype::display(t))) end
+    for t in targs is ps.push(sanitize(full_display(t))) end
     return cg::join_with(ps, "_")
+end
+
+;; like htype::display, but a user generic keeps its arguments (`Box<int>` -> `Box_int`) so two instantiations never share a name
+fn full_display(t: htype::HType) -> string is
+    if t.k == "Named" && t.kids.len() > 0 is
+        let mut ks: [string] = []
+        for x in t.kids is ks.push(full_display(x)) end
+        return t.name + "_" + cg::join_with(ks, "_")
+    end
+    return htype::display(t)
 end
 
 ;; ── entry point ───────────────────────────────────────────────────────────────
@@ -407,4 +436,714 @@ pub fn bound_violations(module: ast::Node, tc: checker::TypeChecker) -> [Violati
         end
     end
     return m.out
+end
+
+;; ═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+;; edition 2027: real monomorphization
+;; ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+;; Until now a generic `fn f<T>` / `struct S<T>` was emitted as a C++ template whose uses fell back to `hs::Any` boxing
+;; (`pack` / `unpack` / `cv` / `call_fin` in the runtime header). When the entry file is edition 2027 (`edition::stamped_year`),
+;; `expand_module` instead creates one concrete copy per distinct type-argument list and rewrites the call / type sites:
+;;
+;;   fn first<T>(a: [T]) -> T            first([1, 2])        ->  first_mono_int(…)       (a plain `fn(…int…) -> int`)
+;;   struct Box<T> { v: T }              let b: Box<int> = …  ->  `let b: Box_mono_int = …`, `struct Box_mono_int { v: int }`
+;;
+;; Rules (everything not covered keeps the template path, so the pass can only ever make a program more concrete, never reject it):
+;;   * a call is rewritten only when every type argument is inferred AND concrete (no `any`, no function type, no generic user type);
+;;   * the generic original is kept (calls we could not resolve still use it); instances are appended to the module;
+;;   * a generic STRUCT is monomorphized only when ALL of its uses are resolvable: no `impl` for it, no mention inside a generic item,
+;;     no bare `S` without arguments, and every `S { … }` literal sits directly in a `let x: S<…> = S { … }` or in a `return` of a
+;;     function declared `-> S<…>` (the literal's type is then known without type inference). Otherwise the struct stays a template.
+;;   * generic ENUMS and the built-in `Arr<T>` / `Opt<T>` are untouched (they are the runtime kernel's templates).
+;; Instance names are `<name>_mono_<type key>` (single `_`, so they never look like `Owner__method` to the method splitter).
+pub struct Expander is
+    pub m: Mono
+    pub made: map::Set<string>
+    pub pending: [ast::Node]          ;; fn instances whose bodies still have to be rewritten
+    pub fn_inst: [ast::Node]
+    pub struct_inst: [ast::Node]
+    pub gen_types: map::Set<string>   ;; every generic struct / enum name
+    pub struct_defs: map::Map<string, ast::Node>
+    pub mono_structs: map::Set<string>
+    pub n_fns: int
+    pub n_structs: int
+    pub enum_defs: map::Map<string, ast::Node>
+    pub mono_enums: map::Set<string>
+    pub impl_defs: map::Map<string, [ast::Node]>   ;; generic impls by type name
+    pub enum_inst: [ast::Node]
+    pub impl_inst: [ast::Node]
+    pub passes: map::Map<string, TPass>
+    pub n_enums: int
+    pub n_impls: int
+end
+
+;; state of the "associated use" pass for one generic type (struct or enum): constructors / static calls / patterns
+pub struct TPass is
+    pub name: string
+    pub def: ast::Node
+    pub is_enum: bool
+    pub rewrite: bool
+    pub total: int      ;; uses that need an instance
+    pub ok: int         ;; uses whose instance is known from context
+    pub bad: int        ;; other reasons to keep the template
+end
+
+pub struct ExpandStats is
+    pub fns: int
+    pub structs: int
+end
+
+fn htype_concrete(ex: Expander, t: htype::HType) -> bool is
+    let k: string = t.k
+    if k == "any" || k == "Fn" || k == "void" || k == "" is return false end
+    if k == "Named" is
+        if t.name == "any" || t.name == "" is return false end
+        if ex.gen_types.has(t.name) is return false end
+        return true
+    end
+    for x in t.kids is
+        if !htype_concrete(ex, x) is return false end
+    end
+    return true
+end
+
+fn ex_call(ex: Expander, e: ast::Node, locals: map::Map<string, htype::HType>, expected: htype::HType, has_expected: bool) is
+    let callee: ast::Node = e.kids[0]
+    let mut name: string = ""
+    if callee.tag == "Path" is
+        name = qualified_key(ex.m, callee)
+    elsif callee.tag == "Ident" && ex.m.generic_fns.has(callee.text) is
+        name = callee.text
+    end
+    if name == "" is return end
+    let f: ast::Node = ex.m.generic_fns.get(name).unwrap_or(ast::nn())
+    if cg::is_none(f) is return end
+    let inf: Inferred = infer_type_args(ex.m, f, e.kids[1].kids, locals, expected, has_expected)
+    if !inf.ok || inf.args.len() == 0 is return end
+    for a in inf.args is
+        if !htype_concrete(ex, a) is return end
+    end
+    let inst_name: string = name + "_mono_" + mangle_suffix(inf.args)
+    if !ex.made.has(inst_name) is
+        ex.made.add(inst_name)
+        let inst: ast::Node = instantiate(f, inf.args)
+        inst.text = inst_name
+        ex.pending.push(inst)
+        ex.n_fns += 1
+    end
+    let nc: ast::Node = ast::lf("Ident", inst_name)
+    if callee.sp is ast::with_sp(nc, ast::sp_of(callee)) end
+    nc.fl = callee.fl
+    e.kids[0] = nc
+end
+
+fn ex_expr(ex: Expander, e: ast::Node, locals: map::Map<string, htype::HType>, expected: htype::HType, has_expected: bool) is
+    if e.tag == "Call" is ex_call(ex, e, locals, expected, has_expected) end
+    let blocks: [[ast::Node]] = sub_blocks(e)
+    let mut owned: map::Map<string, htype::HType> = locals
+    if blocks.len() > 0 is owned = clone_locals(locals) end
+    for x in sub_exprs(e) is ex_expr(ex, x, owned, any_t(), false) end
+    for b in blocks is ex_block(ex, b, owned) end
+end
+
+fn ex_block(ex: Expander, stmts: [ast::Node], locals: map::Map<string, htype::HType>) is
+    for s in stmts is
+        if s.tag == "Let" is
+            let ty: ast::Node = s.kids[1]
+            let value: ast::Node = s.kids[2]
+            if !cg::is_none(ty) is
+                locals.put(s.text, htype::from_type(ty))
+            elsif !cg::is_none(value) is
+                locals.put(s.text, checker::infer_expr(ex.m.tc, value))
+            end
+            let mut expected: htype::HType = any_t()
+            let mut has_expected: bool = false
+            if !cg::is_none(ty) is
+                expected = htype::from_type(ty)
+                has_expected = true
+            end
+            if !cg::is_none(value) is ex_expr(ex, value, locals, expected, has_expected) end
+        elsif s.tag == "Return" is
+            if !cg::is_none(s.kids[0]) is ex_expr(ex, s.kids[0], locals, any_t(), false) end
+        elsif s.tag == "ExprStmt" is
+            ex_expr(ex, s.kids[0], locals, any_t(), false)
+        end
+    end
+end
+
+fn ex_item(ex: Expander, it: ast::Node) is
+    if it.tag == "Fn" is
+        ex_block(ex, it.kids[4].kids, locals_for(it.kids[2].kids))
+    elsif it.tag == "Impl" is
+        for me in it.kids[1].kids is
+            let l: map::Map<string, htype::HType> = locals_for(me.kids[2].kids)
+            l.put("self", htype::named(it.text))
+            for p in me.kids[2].kids is l.put(p.text, htype::from_type(p.kids[1])) end
+            ex_block(ex, me.kids[4].kids, l)
+        end
+    end
+    if it.tag == "ModDecl" && it.kids[1].tag == "Inline" is
+        for x in it.kids[1].kids is ex_item(ex, x) end
+    end
+end
+
+;; ── generic structs ───────────────────────────────────────────────────────────
+fn is_generic_item(it: ast::Node) -> bool is
+    if it.tag == "Fn" is return it.kids[1].kids.len() > 0 end
+    if it.tag == "Struct" || it.tag == "Enum" is return it.kids[0].kids.len() > 0 end
+    return false
+end
+
+;; acc[0] = `S { … }` literals, acc[1] = literals whose type is known from context, acc[2] = reasons to keep the template
+fn scan_struct_uses(n: ast::Node, sname: string, acc: [int], in_gen: bool, ret_s: bool) is
+    let t: string = n.tag
+    if t == "Struct" || t == "Enum" is
+        if n.text == sname is return end
+        let g2: bool = in_gen || n.kids[0].kids.len() > 0
+        for k in n.kids is scan_struct_uses(k, sname, acc, g2, false) end
+        return
+    end
+    if t == "Fn" is
+        let g3: bool = in_gen || n.kids[1].kids.len() > 0
+        let r: bool = n.kids[3].tag == "Generic" && n.kids[3].text == sname
+        let fbody: [ast::Node] = n.kids[4].kids
+        ;; `fn f() -> S<..> is S { .. } end`: the tail literal's type is the declared result type
+        if r && fbody.len() > 0 && fbody[fbody.len() - 1].tag == "ExprStmt" && fbody[fbody.len() - 1].kids[0].tag == "StructLit" && fbody[fbody.len() - 1].kids[0].text == sname is acc[1] = acc[1] + 1 end
+        for k in n.kids is scan_struct_uses(k, sname, acc, g3, r) end
+        return
+    end
+    if t == "Closure" is
+        for k in n.kids is scan_struct_uses(k, sname, acc, in_gen, false) end
+        return
+    end
+    if t == "Impl" is
+        let gen_impl: bool = n.kids.len() > 2 && n.kids[2].kids.len() > 0
+        if n.text == sname is
+            if !gen_impl is
+                acc[2] = acc[2] + 1
+                return
+            end
+            ;; a generic impl of S itself is instantiated together with S: its methods are scanned like any other code
+            for me in n.kids[1].kids is scan_struct_uses(me, sname, acc, false, false) end
+            return
+        end
+        for k in n.kids is scan_struct_uses(k, sname, acc, in_gen || gen_impl, false) end
+        return
+    end
+    if t == "StructLit" && n.text == sname is acc[0] = acc[0] + 1 end
+    if t == "Let" && n.kids[1].tag == "Generic" && n.kids[1].text == sname && n.kids[2].tag == "StructLit" && n.kids[2].text == sname is acc[1] = acc[1] + 1 end
+    if t == "Return" && ret_s && !cg::is_none(n.kids[0]) && n.kids[0].tag == "StructLit" && n.kids[0].text == sname is acc[1] = acc[1] + 1 end
+    if t == "Generic" && n.text == sname && in_gen is acc[2] = acc[2] + 1 end
+    if t == "Named" && n.text == sname is acc[2] = acc[2] + 1 end
+    for k in n.kids is scan_struct_uses(k, sname, acc, in_gen, ret_s) end
+end
+
+fn type_key(t: ast::Node) -> string is
+    let tag: string = t.tag
+    if tag == "Named" is return sanitize(t.text) end
+    let mut ks: [string] = []
+    for k in t.kids is ks.push(type_key(k)) end
+    ;; `Maybe<int>` and the already rewritten `Named(Maybe_mono_int)` must give the same key, or one type would get two instances
+    if tag == "Generic" is return sanitize(t.text) + "_mono_" + cg::join_with(ks, "_") end
+    if tag == "Array" is return "arr_" + cg::join_with(ks, "_") end
+    if tag == "Optional" is return "opt_" + cg::join_with(ks, "_") end
+    if tag == "Tuple" is return "tup_" + cg::join_with(ks, "_") end
+    if tag == "Ref" || tag == "RefMut" is return cg::join_with(ks, "_") end
+    return "t"
+end
+
+;; the node `n` (tag Generic, text = a monomorphized struct) becomes `Named(<instance>)`; its arguments were already rewritten
+fn make_struct_inst(ex: Expander, n: ast::Node) is
+    let def: ast::Node = ex.struct_defs.get(n.text).unwrap_or(ast::nn())
+    let mut ks: [string] = []
+    for k in n.kids is ks.push(type_key(k)) end
+    let nm: string = n.text + "_mono_" + cg::join_with(ks, "_")
+    if !ex.made.has(nm) is
+        ex.made.add(nm)
+        ex.n_structs += 1
+        let sub: map::Map<string, ast::Node> = map::Map::new()
+        let tps: [ast::Node] = def.kids[0].kids
+        let mut i: int = 0
+        while i < tps.len() && i < n.kids.len() is
+            sub.put(tps[i].text, n.kids[i])
+            i += 1
+        end
+        let d: ast::Node = cg::deep_clone(def)
+        d.text = nm
+        d.kids[0] = ast::nd("TypeParams", "", [])
+        for f in d.kids[1].kids is
+            f.kids[1] = subst_type(f.kids[1], sub)
+            struct_walk(ex, f.kids[1], ast::nn())
+        end
+        ex.struct_inst.push(d)
+        instantiate_impls(ex, def.text, nm, n.kids)
+    end
+    n.tag = "Named"
+    n.text = nm
+    let none_kids: [ast::Node] = []
+    n.kids = none_kids
+end
+
+;; if `lit` is `S { … }` of a monomorphized struct and `hint` is the (already rewritten) `Named(S_mono_…)`, the literal builds that instance
+fn fix_literal(ex: Expander, lit: ast::Node, hint: ast::Node) is
+    if lit.tag != "StructLit" || hint.tag != "Named" is return end
+    if !ex.mono_structs.has(lit.text) is return end
+    if cg::has_prefix(hint.text, lit.text + "_mono_") is lit.text = hint.text end
+end
+
+;; post-order walk: argument types first, then the node itself; `ret` = the (rewritten) result type of the enclosing fn
+fn struct_walk(ex: Expander, n: ast::Node, ret: ast::Node) is
+    let t: string = n.tag
+    if t == "Struct" || t == "Enum" is
+        if n.kids[0].kids.len() > 0 is return end
+    end
+    if t == "Fn" is
+        if n.kids[1].kids.len() > 0 is return end
+        struct_walk(ex, n.kids[2], ret)
+        struct_walk(ex, n.kids[3], ret)
+        struct_walk(ex, n.kids[4], n.kids[3])
+        let tail: [ast::Node] = n.kids[4].kids
+        if tail.len() > 0 && tail[tail.len() - 1].tag == "ExprStmt" is fix_literal(ex, tail[tail.len() - 1].kids[0], n.kids[3]) end
+        return
+    end
+    if t == "Closure" is
+        for k in n.kids is struct_walk(ex, k, ast::nn()) end
+        return
+    end
+    if t == "Impl" && n.kids.len() > 2 && n.kids[2].kids.len() > 0 is return end
+    for k in n.kids is struct_walk(ex, k, ret) end
+    if t == "Generic" && ex.mono_structs.has(n.text) is make_struct_inst(ex, n) end
+    if t == "Let" is fix_literal(ex, n.kids[2], n.kids[1]) end
+    if t == "Return" && !cg::is_none(n.kids[0]) is fix_literal(ex, n.kids[0], ret) end
+end
+
+;; ── generic impl instances ───────────────────────────────────────────────────────────────────────────────────
+;; `impl Name<T, ..> [: Trait] is .. end` is cloned once per instance of `Name`, with its type parameters replaced by the instance's arguments
+fn instantiate_impls(ex: Expander, tname: string, nm: string, args: [ast::Node]) is
+    let none_impls: [ast::Node] = []
+    let impls: [ast::Node] = ex.impl_defs.get(tname).unwrap_or(none_impls)
+    for im in impls is
+        let sub: map::Map<string, ast::Node> = map::Map::new()
+        let tps: [ast::Node] = im.kids[2].kids
+        let mut i: int = 0
+        while i < tps.len() && i < args.len() is
+            sub.put(tps[i].text, args[i])
+            i += 1
+        end
+        let d: ast::Node = cg::deep_clone(im)
+        for me in d.kids[1].kids is
+            for p in me.kids[2].kids is p.kids[1] = subst_type(p.kids[1], sub) end
+            if !cg::is_none(me.kids[3]) is me.kids[3] = subst_type(me.kids[3], sub) end
+            subst_block(me.kids[4].kids, sub)
+        end
+        let inst: ast::Node = cg::clone_with(d, [d.kids[0], d.kids[1]])
+        inst.text = nm
+        ex.impl_inst.push(inst)
+        ex.n_impls += 1
+    end
+end
+
+;; ── associated uses of a generic struct / enum: constructors, static calls, patterns ─────────────────────────
+;; A use needs its instance to be known from the context: `let x: E<int> = E::A(1)`, `return E::A(1)` in a fn returning `E<int>`,
+;; the tail expression of such a fn, the arguments of a recursive constructor, `match x` where `x` was declared `E<int>`
+;; (parameters, annotated lets, `self` inside the type's own impl).  Anything else keeps the type a template (`bad` / total != ok).
+fn is_inst_type(t: ast::Node, base: string) -> bool is
+    if t.tag == "Generic" && t.text == base is return true end
+    if t.tag == "Named" && cg::has_prefix(t.text, base + "_mono_") is return true end
+    return false
+end
+
+;; the `Path` node of `Base::name` / `Base::name(..)` (none otherwise)
+fn assoc_path(e: ast::Node, base: string) -> ast::Node is
+    let mut p: ast::Node = e
+    if e.tag == "Call" is p = e.kids[0] end
+    if p.tag != "Path" is return ast::nn() end
+    let segs: [string] = cg::split_on_str(p.text, "::")
+    if segs.len() >= 2 && segs[segs.len() - 2] == base is return p end
+    return ast::nn()
+end
+
+fn rename_assoc(p: ast::Node, inst: string) is
+    let mut segs: [string] = cg::split_on_str(p.text, "::")
+    segs[segs.len() - 2] = inst
+    p.text = cg::join_with(segs, "::")
+end
+
+fn variant_fields(def: ast::Node, vname: string) -> [ast::Node] is
+    let none_f: [ast::Node] = []
+    for v in def.kids[1].kids is
+        if v.text == vname && v.kids[0].tag == "Tuple" is return v.kids[0].kids end
+    end
+    return none_f
+end
+
+fn is_variant(def: ast::Node, vname: string) -> bool is
+    for v in def.kids[1].kids is
+        if v.text == vname is return true end
+    end
+    return false
+end
+
+;; `E<T, U>` written with exactly the enum's own parameters (the field type of a recursive variant)
+fn same_params(def: ast::Node, ft: ast::Node) -> bool is
+    let tps: [ast::Node] = def.kids[0].kids
+    if tps.len() != ft.kids.len() is return false end
+    let mut i: int = 0
+    while i < tps.len() is
+        if ft.kids[i].tag != "Named" || ft.kids[i].text != tps[i].text is return false end
+        i += 1
+    end
+    return true
+end
+
+fn clone_tlocals(m: map::Map<string, ast::Node>) -> map::Map<string, ast::Node> is
+    let o: map::Map<string, ast::Node> = map::Map::new()
+    for k in m.key_list() is o.put(k, m.get(k).unwrap_or(ast::nn())) end
+    return o
+end
+
+fn pat_binds(pat: ast::Node, locals: map::Map<string, ast::Node>) is
+    if pat.tag == "PIdent" is locals.put(pat.text, ast::lf("Named", "?")) end
+    for k in pat.kids is pat_binds(k, locals) end
+end
+
+;; the (already rewritten) `Generic E<..>` node `n` becomes `Named(E_mono_..)`; the instance is created on first use
+fn make_enum_inst(ex: Expander, n: ast::Node) is
+    let def: ast::Node = ex.enum_defs.get(n.text).unwrap_or(ast::nn())
+    let mut ks: [string] = []
+    for k in n.kids is ks.push(type_key(k)) end
+    let nm: string = n.text + "_mono_" + cg::join_with(ks, "_")
+    if !ex.made.has(nm) is
+        ex.made.add(nm)
+        ex.n_enums += 1
+        let sub: map::Map<string, ast::Node> = map::Map::new()
+        let tps: [ast::Node] = def.kids[0].kids
+        let mut i: int = 0
+        while i < tps.len() && i < n.kids.len() is
+            sub.put(tps[i].text, n.kids[i])
+            i += 1
+        end
+        let d: ast::Node = cg::deep_clone(def)
+        d.text = nm
+        d.kids[0] = ast::nd("TypeParams", "", [])
+        for v in d.kids[1].kids is
+            if v.kids[0].tag == "Tuple" is
+                let mut j: int = 0
+                while j < v.kids[0].kids.len() is
+                    v.kids[0].kids[j] = subst_type(v.kids[0].kids[j], sub)
+                    j += 1
+                end
+            end
+        end
+        ex.enum_inst.push(d)
+        instantiate_impls(ex, def.text, nm, n.kids)
+    end
+    n.tag = "Named"
+    n.text = nm
+    let none_kids: [ast::Node] = []
+    n.kids = none_kids
+end
+
+fn tp_pat(ps: TPass, pat: ast::Node, ty: ast::Node, known: bool) is
+    let t: string = pat.tag
+    if t == "POr" is
+        for a in pat.kids is tp_pat(ps, a, ty, known) end
+        return
+    end
+    if t == "PEnum" is
+        let q: string = pat.kids[0].text
+        if q == ps.name is
+            ps.total += 1
+            if known is
+                ps.ok += 1
+                if ps.rewrite && ty.tag == "Named" is pat.kids[0].text = ty.text end
+            end
+        end
+        ;; `Variant(..)` without a qualifier cannot be attributed to an instance
+        if q == "" && ps.is_enum && is_variant(ps.def, pat.text) is ps.bad += 1 end
+        let mut i: int = 1
+        while i < pat.kids.len() is
+            tp_pat(ps, pat.kids[i], ast::nn(), false)
+            i += 1
+        end
+        return
+    end
+    for k in pat.kids is tp_pat(ps, k, ast::nn(), false) end
+end
+
+fn tp_expr(ex: Expander, ps: TPass, e: ast::Node, hint: ast::Node, has_hint: bool, in_gen: bool, locals: map::Map<string, ast::Node>, ret: ast::Node) is
+    let p: ast::Node = assoc_path(e, ps.name)
+    if cg::is_none(p) is
+        tp_walk(ex, ps, e, in_gen, locals, ret)
+        return
+    end
+    ps.total += 1
+    let known: bool = has_hint && !in_gen && is_inst_type(hint, ps.name)
+    if known is
+        ps.ok += 1
+        if ps.rewrite && hint.tag == "Named" is rename_assoc(p, hint.text) end
+    end
+    if e.tag == "Call" is
+        let segs: [string] = cg::split_on_str(p.text, "::")
+        let mut fts: [ast::Node] = []
+        if ps.is_enum is fts = variant_fields(ps.def, segs[segs.len() - 1]) end
+        let mut i: int = 0
+        for a in e.kids[1].kids is
+            let mut same: bool = false
+            if known && i < fts.len() && fts[i].tag == "Generic" && fts[i].text == ps.name && same_params(ps.def, fts[i]) is same = true end
+            if same is
+                tp_expr(ex, ps, a, hint, true, in_gen, locals, ret)
+            else
+                tp_expr(ex, ps, a, ast::nn(), false, in_gen, locals, ret)
+            end
+            i += 1
+        end
+    end
+end
+
+fn tp_fn(ex: Expander, ps: TPass, f: ast::Node, in_gen: bool, selfty: ast::Node, has_self: bool) is
+    let gen_fn: bool = f.kids[1].kids.len() > 0
+    if gen_fn && ps.rewrite is return end
+    let g2: bool = in_gen || gen_fn
+    let locals: map::Map<string, ast::Node> = map::Map::new()
+    for p in f.kids[2].kids is
+        tp_walk(ex, ps, p.kids[1], g2, locals, ast::nn())
+        locals.put(p.text, p.kids[1])
+    end
+    if has_self is locals.put("self", selfty) end
+    tp_walk(ex, ps, f.kids[3], g2, locals, ast::nn())
+    let ret: ast::Node = f.kids[3]
+    let body: [ast::Node] = f.kids[4].kids
+    let mut i: int = 0
+    while i < body.len() is
+        let st: ast::Node = body[i]
+        if i + 1 == body.len() && st.tag == "ExprStmt" is
+            tp_expr(ex, ps, st.kids[0], ret, !cg::is_none(ret), g2, locals, ret)
+        else
+            tp_walk(ex, ps, st, g2, locals, ret)
+        end
+        i += 1
+    end
+end
+
+fn tp_walk(ex: Expander, ps: TPass, n: ast::Node, in_gen: bool, locals: map::Map<string, ast::Node>, ret: ast::Node) is
+    let t: string = n.tag
+    if t == "Struct" || t == "Enum" is
+        if n.text == ps.name is return end
+        if n.kids[0].kids.len() > 0 is
+            if ps.rewrite is return end
+            for k in n.kids is tp_walk(ex, ps, k, true, locals, ret) end
+            return
+        end
+        for k in n.kids is tp_walk(ex, ps, k, in_gen, locals, ret) end
+        return
+    end
+    if t == "Impl" is
+        let gen_impl: bool = n.kids.len() > 2 && n.kids[2].kids.len() > 0
+        if gen_impl && ps.rewrite is return end
+        if !gen_impl && n.text == ps.name is ps.bad += 1 end
+        let mut selfty: ast::Node = ast::lf("Named", n.text)
+        if gen_impl is selfty = ast::nd("Generic", n.text, []) end
+        let g2: bool = in_gen || (gen_impl && n.text != ps.name)
+        for me in n.kids[1].kids is tp_fn(ex, ps, me, g2, selfty, true) end
+        return
+    end
+    if t == "Fn" is
+        tp_fn(ex, ps, n, in_gen, ast::nn(), false)
+        return
+    end
+    if t == "Block" is
+        let inner: map::Map<string, ast::Node> = clone_tlocals(locals)
+        for k in n.kids is tp_walk(ex, ps, k, in_gen, inner, ret) end
+        return
+    end
+    if t == "Closure" is
+        let inner: map::Map<string, ast::Node> = clone_tlocals(locals)
+        for p in n.kids[0].kids is inner.put(p.text, p.kids[1]) end
+        for k in n.kids is tp_walk(ex, ps, k, in_gen, inner, ast::nn()) end
+        return
+    end
+    if t == "For" is
+        let inner: map::Map<string, ast::Node> = clone_tlocals(locals)
+        pat_binds(n.kids[0], inner)
+        if n.kids[0].tag == "Ident" is inner.put(n.kids[0].text, ast::lf("Named", "?")) end
+        for k in n.kids is tp_walk(ex, ps, k, in_gen, inner, ret) end
+        return
+    end
+    if t == "Let" is
+        let ty: ast::Node = n.kids[1]
+        tp_walk(ex, ps, ty, in_gen, locals, ret)
+        if !cg::is_none(n.kids[2]) is tp_expr(ex, ps, n.kids[2], ty, !cg::is_none(ty), in_gen, locals, ret) end
+        if !cg::is_none(ty) is
+            locals.put(n.text, ty)
+        else
+            locals.put(n.text, ast::lf("Named", "?"))
+        end
+        return
+    end
+    if t == "Return" is
+        if !cg::is_none(n.kids[0]) is tp_expr(ex, ps, n.kids[0], ret, !cg::is_none(ret), in_gen, locals, ret) end
+        return
+    end
+    if t == "Match" is
+        let sc: ast::Node = n.kids[0]
+        tp_walk(ex, ps, sc, in_gen, locals, ret)
+        let mut sty: ast::Node = ast::nn()
+        let mut known: bool = false
+        if sc.tag == "Ident" && locals.has(sc.text) is
+            sty = locals.get(sc.text).unwrap_or(ast::nn())
+            known = !in_gen && is_inst_type(sty, ps.name)
+        end
+        for arm in n.kids[1].kids is
+            tp_pat(ps, arm.kids[0], sty, known)
+            let inner: map::Map<string, ast::Node> = clone_tlocals(locals)
+            pat_binds(arm.kids[0], inner)
+            if !cg::is_none(arm.kids[1]) is tp_walk(ex, ps, arm.kids[1], in_gen, inner, ret) end
+            tp_walk(ex, ps, arm.kids[2], in_gen, inner, ret)
+        end
+        return
+    end
+    if t == "PEnum" is
+        ;; a pattern outside `match` (if-let, destructuring, ...): its scrutinee type is not tracked
+        if n.kids.len() > 0 && n.kids[0].text == ps.name is ps.total += 1 end
+        return
+    end
+    if (t == "Call" || t == "Path") && !cg::is_none(assoc_path(n, ps.name)) is
+        tp_expr(ex, ps, n, ast::nn(), false, in_gen, locals, ret)
+        return
+    end
+    if t == "StructLit" && ps.is_enum && cg::has_prefix(n.text, ps.name + "_") is ps.bad += 1 end
+    if t == "Named" && n.text == ps.name is ps.bad += 1 end
+    for k in n.kids is tp_walk(ex, ps, k, in_gen, locals, ret) end
+    if t == "Generic" && n.text == ps.name is
+        if in_gen is
+            ps.bad += 1
+        elsif ps.rewrite && ps.is_enum is
+            make_enum_inst(ex, n)
+        end
+    end
+end
+
+fn all_variants_simple(def: ast::Node) -> bool is
+    for v in def.kids[1].kids is
+        if v.kids[0].tag == "StructV" is return false end
+    end
+    return true
+end
+
+fn new_pass(name: string, def: ast::Node, is_enum: bool) -> TPass is
+    return TPass { name: name, def: def, is_enum: is_enum, rewrite: false, total: 0, ok: 0, bad: 0 }
+end
+
+fn walk_lists(ex: Expander, items0: [ast::Node]) is
+    let mut lists: [[ast::Node]] = [items0, ex.fn_inst, ex.struct_inst, ex.enum_inst, ex.impl_inst]
+    for l in lists is
+        let n0: int = l.len()
+        let mut i: int = 0
+        while i < n0 is
+            let it: ast::Node = l[i]
+            if ex.mono_structs.len() > 0 is struct_walk(ex, it, ast::nn()) end
+            for nm in ex.passes.key_list() is
+                let ps: TPass = ex.passes.get(nm).unwrap_or(new_pass("", ast::nn(), false))
+                if ps.rewrite is tp_walk(ex, ps, it, false, map::Map::new(), ast::nn()) end
+            end
+            i += 1
+        end
+    end
+end
+
+fn generic_impl_errors_in(items: [ast::Node], out: [string]) is
+    for it in items is
+        if it.tag == "Impl" && it.kids.len() > 2 && it.kids[2].kids.len() > 0 is
+            out.push("generic `impl {it.text}<..>` could not be monomorphized: every use of `{it.text}` must have a known type (annotate the `let`, the parameter or the return type, e.g. `let x: {it.text}<int> = ...`), the type must not be named without arguments, and a generic type needs a generic impl only")
+        end
+        if it.tag == "ModDecl" && it.kids[1].tag == "Inline" is generic_impl_errors_in(it.kids[1].kids, out) end
+    end
+end
+
+;; generic impls that survived `expand_module` (their type stayed a template): a compile error, not silently wrong C++
+pub fn generic_impl_errors(module: ast::Node) -> [string] is
+    let mut out: [string] = []
+    generic_impl_errors_in(module.kids[3].kids, out)
+    return out
+end
+
+;; ── entry point (called by pipeline::gen_phase for edition-2027 programs) ──────────────────────────────────────────────
+;; `tc` must already have run `check_module` on `module`. Returns a NEW module; the old one is not meant to be used afterwards.
+pub fn expand_module(module: ast::Node, tc: checker::TypeChecker) -> ast::Node is
+    let m: Mono = Mono { generic_fns: map::Map::new(), impls: map::Map::new(), tc: tc, wl_name: [], wl_args: [], out: [] }
+    let ex: Expander = Expander { m: m, made: map::Set::new(), pending: [], fn_inst: [], struct_inst: [],
+        gen_types: map::Set::new(), struct_defs: map::Map::new(), mono_structs: map::Set::new(), n_fns: 0, n_structs: 0,
+        enum_defs: map::Map::new(), mono_enums: map::Set::new(), impl_defs: map::Map::new(), enum_inst: [], impl_inst: [],
+        passes: map::Map::new(), n_enums: 0, n_impls: 0 }
+    let items0: [ast::Node] = module.kids[3].kids
+    for it in items0 is
+        if it.tag == "Fn" && it.kids[1].kids.len() > 0 is m.generic_fns.put(it.text, it) end
+        if (it.tag == "Struct" || it.tag == "Enum") && it.kids[0].kids.len() > 0 is ex.gen_types.add(it.text) end
+        if it.tag == "Struct" && it.kids[0].kids.len() > 0 is ex.struct_defs.put(it.text, it) end
+        if it.tag == "Enum" && it.kids[0].kids.len() > 0 is ex.enum_defs.put(it.text, it) end
+        if it.tag == "Impl" && it.kids.len() > 2 && it.kids[2].kids.len() > 0 is
+            let none_impls: [ast::Node] = []
+            let mut l: [ast::Node] = ex.impl_defs.get(it.text).unwrap_or(none_impls)
+            l.push(it)
+            ex.impl_defs.put(it.text, l)
+        end
+    end
+    ;; 1. generic functions: rewrite the calls in every concrete item, then (transitively) in the instances
+    for it in items0 is
+        if !is_generic_item(it) is ex_item(ex, it) end
+    end
+    let mut head: int = 0
+    while head < ex.pending.len() is
+        let inst: ast::Node = ex.pending[head]
+        head += 1
+        ex_item(ex, inst)
+        ex.fn_inst.push(inst)
+    end
+    ;; 2. generic structs / enums that qualify (every use resolvable; see scan_struct_uses and tp_walk)
+    for sname in ex.struct_defs.key_list() is
+        let acc: [int] = [0, 0, 0]
+        for it in items0 is scan_struct_uses(it, sname, acc, false, false) end
+        for it in ex.fn_inst is scan_struct_uses(it, sname, acc, false, false) end
+        let ps: TPass = new_pass(sname, ex.struct_defs.get(sname).unwrap_or(ast::nn()), false)
+        for it in items0 is tp_walk(ex, ps, it, false, map::Map::new(), ast::nn()) end
+        for it in ex.fn_inst is tp_walk(ex, ps, it, false, map::Map::new(), ast::nn()) end
+        if acc[2] == 0 && acc[0] == acc[1] && ps.bad == 0 && ps.total == ps.ok is
+            ex.mono_structs.add(sname)
+            ps.rewrite = true
+            ex.passes.put(sname, ps)
+        end
+    end
+    for ename in ex.enum_defs.key_list() is
+        let def: ast::Node = ex.enum_defs.get(ename).unwrap_or(ast::nn())
+        let ps: TPass = new_pass(ename, def, true)
+        for it in items0 is tp_walk(ex, ps, it, false, map::Map::new(), ast::nn()) end
+        for it in ex.fn_inst is tp_walk(ex, ps, it, false, map::Map::new(), ast::nn()) end
+        if all_variants_simple(def) && ps.bad == 0 && ps.total == ps.ok is
+            ex.mono_enums.add(ename)
+            ps.rewrite = true
+            ex.passes.put(ename, ps)
+        end
+    end
+    ;; 3. rewrite: new instances are created on the way, so walk everything again until no instance is added
+    if ex.passes.len() > 0 is
+        let mut round: int = 0
+        while round < 6 is
+            let before: int = ex.n_structs + ex.n_enums + ex.n_impls
+            walk_lists(ex, items0)
+            if round > 0 && before == ex.n_structs + ex.n_enums + ex.n_impls is break end
+            round += 1
+        end
+    end
+    let mut items: [ast::Node] = []
+    for it in items0 is
+        ;; the generic impl of an instantiated type is replaced by its instances
+        let gen_impl: bool = it.tag == "Impl" && it.kids.len() > 2 && it.kids[2].kids.len() > 0
+        if !(gen_impl && (ex.mono_structs.has(it.text) || ex.mono_enums.has(it.text))) is items.push(it) end
+    end
+    for it in ex.struct_inst is items.push(it) end
+    for it in ex.enum_inst is items.push(it) end
+    for it in ex.impl_inst is items.push(it) end
+    for it in ex.fn_inst is items.push(it) end
+    return ast::nd("Module", module.text, [module.kids[0], module.kids[1], module.kids[2], ast::nd("Items", "", items)])
 end
