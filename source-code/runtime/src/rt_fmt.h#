@@ -156,8 +156,20 @@ end
 
 fn is_neg(x: f64) -> bool is return (rt_ptr::f64_bits(x) >> 63) & 1 == 1 end
 
-;; printf("%.<d>f", x) for finite x
+;; non-finite value -> printf spelling ("nan", "-nan", "inf", "-inf"); "" when x is finite
+fn nonfinite(x: f64) -> string is
+    let bits: int = rt_ptr::f64_bits(x)
+    if ((bits >> 52) & 2047) != 2047 is return "" end
+    let mut sign: string = ""
+    if is_neg(x) is sign = "-" end
+    if (bits & 4503599627370495) != 0 is return sign + "nan" end
+    return sign + "inf"
+end
+
+;; printf("%.<d>f", x); non-finite x prints like printf (nan / -nan / inf / -inf)
 pub fn fmt_f(x: f64, d: int) -> string is
+    let nf: string = nonfinite(x)
+    if nf != "" is return nf end
     let ex: [string] = expand(x)
     let mut digs: string = ex[0]
     let k: int = to_int(ex[1])
@@ -183,8 +195,10 @@ pub fn fmt_f(x: f64, d: int) -> string is
     return out
 end
 
-;; printf("%.<p>g", x) for finite x (p >= 1)
+;; printf("%.<p>g", x) (p >= 1); non-finite x prints like printf (nan / -nan / inf / -inf)
 pub fn fmt_g(x: f64, p0: int) -> string is
+    let nf: string = nonfinite(x)
+    if nf != "" is return nf end
     let mut p: int = p0
     if p < 1 is p = 1 end
     let neg: bool = is_neg(x)
