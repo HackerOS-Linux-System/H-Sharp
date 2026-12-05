@@ -1,0 +1,75 @@
+using "2027"
+use "std -> test" from "test"
+
+mod rt_tpl_types
+mod rt_tpl_builtins
+
+;; rt_test_tpl — the H# template layer (rt_tpl_*.h#) is real H#: its functions run and must agree with what the lowered
+;; C++ builtins do (they call the same rt_abi functions).
+
+fn eq_s(actual: string, expected: string) is
+    if actual != expected is test::fail("expected `" + expected + "`, got `" + actual + "`") end
+end
+
+fn eq_i(actual: int, expected: int) is
+    if actual != expected is test::fail("expected " + to_string(expected) + ", got " + to_string(actual)) end
+end
+
+fn eq_f(actual: f64, expected: f64) is
+    if actual != expected is test::fail("expected " + to_string(expected) + ", got " + to_string(actual)) end
+end
+
+#[test]
+fn tpl_range_layout() is
+    let r: rt_tpl_types::Range = rt_tpl_types::Range { a: 2, b: 7, incl: true }
+    eq_i(r.a, 2)
+    eq_i(r.b, 7)
+    if !r.incl is test::fail("incl lost") end
+end
+
+#[test]
+fn tpl_string_builtins() is
+    eq_s(rt_tpl_builtins::tpl_string_upper("h# rt"), "H# RT")
+    eq_s(rt_tpl_builtins::tpl_string_lower("H# RT"), "h# rt")
+    eq_s(rt_tpl_builtins::tpl_string_replace("a-b-c", "-", "+"), "a+b+c")
+    eq_s(rt_tpl_builtins::tpl_string_replace_all("a-b-c", "-", ""), "abc")
+    eq_s(rt_tpl_builtins::tpl_builtin_str_replace_all("aaa", "a", "b"), "bbb")
+    ;; an empty pattern changes nothing (the old C runtime looped forever here)
+    eq_s(rt_tpl_builtins::tpl_string_replace("abc", "", "x"), "abc")
+end
+
+#[test]
+fn tpl_conversions() is
+    eq_i(rt_tpl_builtins::tpl_to_int("42"), 42)
+    eq_i(rt_tpl_builtins::tpl_to_int("-7"), 0 - 7)
+    eq_i(rt_tpl_builtins::tpl_to_int("x"), 0)
+    eq_f(rt_tpl_builtins::tpl_to_float("2.5"), 2.5)
+end
+
+#[test]
+fn tpl_exec_overloads() is
+    eq_s(rt_tpl_builtins::tpl_exec_1("echo"), "\n")
+    eq_s(rt_tpl_builtins::tpl_exec_2("echo", "two"), "two\n")
+    eq_s(rt_tpl_builtins::tpl_exec_3("echo", "a", "b"), "a b\n")
+    eq_s(rt_tpl_builtins::tpl_exec_4("echo", "a", "b", "c"), "a b c\n")
+end
+
+#[test]
+fn tpl_arena_and_env() is
+    let m: int = rt_tpl_builtins::tpl_arena_checkpoint()
+    let used: int = rt_tpl_builtins::tpl_arena_used()
+    if rt_tpl_builtins::tpl_arena_capacity() < used is test::fail("arena capacity < used") end
+    rt_tpl_builtins::tpl_arena_rewind(m)
+    if rt_tpl_builtins::tpl_env_home() == "" is test::fail("home must not be empty") end
+end
+
+#[test]
+fn tpl_math_aliases_equal_the_builtins() is
+    eq_f(rt_tpl_builtins::tpl_math_sqrt(9.0), sqrt(9.0))
+    eq_f(rt_tpl_builtins::tpl_math_floor(2.7), floor(2.7))
+    eq_f(rt_tpl_builtins::tpl_math_ceil(2.1), ceil(2.1))
+    eq_f(rt_tpl_builtins::tpl_math_pow(2.0, 10.0), 1024.0)
+    eq_f(rt_tpl_builtins::tpl_math_min(3.0, 4.0), 3.0)
+    eq_f(rt_tpl_builtins::tpl_math_max(3.0, 4.0), 4.0)
+    eq_f(rt_tpl_builtins::tpl_math_abs(0.0 - 1.5), 1.5)
+end
