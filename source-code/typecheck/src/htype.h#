@@ -35,7 +35,12 @@ pub fn from_type(t: ast::Node) -> HType is
         return named(t.text)
     end
     if tag == "Void" is return simple("void") end
-    if tag == "Generic" is return named(t.text) end
+    if tag == "Generic" is
+        ;; the type arguments ride along in `kids`; `eq` / `compatible_with` / `display` look at the name only, so type checking is unchanged
+        let mut gk: [HType] = []
+        for x in t.kids is gk.push(from_type(x)) end
+        return HType { k: "Named", name: t.text, kids: gk }
+    end
     if tag == "Optional" is return wrap("Optional", from_type(t.kids[0])) end
     if tag == "Array" is return wrap("Array", from_type(t.kids[0])) end
     if tag == "Ref" is return wrap("Ref", from_type(t.kids[0])) end
