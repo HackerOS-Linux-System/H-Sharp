@@ -1,0 +1,132 @@
+use "std -> test" from "test"
+
+mod rt_posix
+mod rt_abi
+
+;; rt_test_posix — the posix_* / tcp_* builtins that used to be C++ (now rt_posix).  The expected values are what the removed C++
+;; implementation returned for the same scenario (a 71-check differential run, old C++ vs this code, had 0 differences):
+;; files and their -errno codes, the EOF/errno protocol of posix_read, tcp on the loopback (accept timeout, peer, send/recv,
+;; recv_ex status 1 / 0 / -errno, dual-stack listen, refused connect, unknown host, address in use).
+
+fn eq_s(actual: string, expected: string) is
+    if actual != expected is test::fail("expected `" + expected + "`, got `" + actual + "`") end
+end
+
+fn eq_i(actual: int, expected: int) is
+    if actual != expected is test::fail("expected " + to_string(expected) + ", got " + to_string(actual)) end
+end
+
+fn ok(v: int) -> int is
+    if v >= 0 is return 1 end
+    return 0
+end
+
+#[test]
+fn posix_files_and_error_codes() is
+    let dir: string = "/tmp/rt_test_posix_" + to_string(rt_posix::posix_getpid())
+    eq_i(rt_posix::posix_mkdir(dir, 493), 0)
+    eq_i(rt_posix::posix_mkdir(dir, 493), 0 - 17)
+    let f1: string = dir + "/a.txt"
+    let f2: string = dir + "/b.txt"
+    let mut fd: int = rt_posix::posix_open(f1, 577, 420)
+    eq_i(ok(fd), 1)
+    eq_i(rt_posix::posix_write(fd, "hello\nworld"), 11)
+    eq_i(rt_posix::posix_write(fd, ""), 0)
+    eq_i(rt_posix::posix_fsync(fd), 0)
+    eq_i(rt_posix::posix_flock(fd, 2), 0)
+    eq_i(rt_posix::posix_flock(fd, 8), 0)
+    eq_i(rt_posix::posix_close(fd), 0)
+    eq_i(rt_posix::posix_close(fd), 0 - 9)
+    eq_i(rt_posix::posix_write(0 - 1, "x"), 0 - 9)
+    eq_i(rt_posix::posix_stat_size(f1), 11)
+    eq_i(rt_posix::posix_stat_size(dir + "/nope"), 0 - 2)
+    fd = rt_posix::posix_open(f1, 0, 0)
+    eq_s(rt_posix::posix_read(fd, 4), "hell")
+    eq_i(rt_posix::posix_errno(), 0)
+    eq_s(rt_posix::posix_read(fd, 100), "o\nworld")
+    eq_s(rt_posix::posix_read(fd, 100), "")
+    eq_i(rt_posix::posix_errno(), 0)
+    eq_s(rt_posix::posix_read(0 - 1, 10), "")
+    eq_i(rt_posix::posix_errno(), 9)
+    eq_s(rt_posix::posix_read(fd, 0), "")
+    eq_i(rt_posix::posix_close(fd), 0)
+    eq_i(rt_posix::posix_rename(f1, f2), 0)
+    eq_i(rt_posix::posix_rename(f1, f2), 0 - 2)
+    eq_i(rt_posix::posix_unlink(f2), 0)
+    eq_i(rt_posix::posix_unlink(f2), 0 - 2)
+    eq_i(rt_posix::posix_open(dir + "/zz", 0, 0), 0 - 2)
+    eq_i(rt_posix::posix_open(dir, 1, 0), 0 - 21)
+    rt_abi::hsh_run_cmd_exec("rm -rf " + dir, 5)
+end
+
+#[test]
+fn posix_process_calls() is
+    if rt_posix::posix_getpid() <= 0 is test::fail("getpid") end
+    if rt_posix::posix_getppid() <= 0 is test::fail("getppid") end
+    eq_i(rt_posix::posix_kill(rt_posix::posix_getpid(), 0), 0)
+    eq_i(rt_posix::posix_kill(999999, 0), 0 - 3)
+    eq_s(rt_posix::posix_strerror(2), "No such file or directory")
+    eq_s(rt_posix::posix_strerror(13), "Permission denied")
+end
+
+#[test]
+fn tcp_loopback_roundtrip_and_statuses() is
+    let ls: int = rt_posix::tcp_listen("127.0.0.1", 0, 5)
+    eq_i(ok(ls), 1)
+    let port: int = rt_posix::tcp_local_port(ls)
+    if port <= 0 is test::fail("local_port") end
+    eq_i(rt_posix::tcp_local_port(0 - 1), 0 - 1)
+    eq_i(rt_posix::tcp_accept(ls, 50), 0 - 2)
+    eq_i(rt_posix::tcp_set_timeout(ls, 100), 0)
+    eq_i(rt_posix::tcp_set_timeout(0 - 1, 100), 0 - 9)
+    let c: int = rt_posix::tcp_connect("127.0.0.1", port)
+    eq_i(ok(c), 1)
+    let s: int = rt_posix::tcp_accept(ls, 1000)
+    eq_i(ok(s), 1)
+    let peer: string = rt_posix::tcp_peer(s)
+    if peer.len() < 11 || peer[0..10] != "127.0.0.1:" is test::fail("peer `" + peer + "`") end
+    eq_s(rt_posix::tcp_peer(0 - 1), "")
+    eq_i(rt_posix::tcp_send(c, "ping"), 1)
+    eq_s(rt_posix::tcp_recv_ex(s, 100), "ping")
+    eq_i(rt_posix::tcp_status(), 1)
+    eq_i(rt_posix::tcp_send(s, "pong!"), 1)
+    eq_s(rt_posix::tcp_recv(c, 3), "pon")
+    eq_s(rt_posix::tcp_recv(c, 10), "g!")
+    eq_s(rt_posix::tcp_recv(c, 0), "")
+    eq_s(rt_posix::tcp_recv(0 - 1, 5), "")
+    eq_s(rt_posix::tcp_recv_ex(c, 0), "")
+    eq_i(rt_posix::tcp_status(), 0 - 9)
+    eq_i(rt_posix::tcp_send(0 - 1, "x"), 0)
+    eq_i(rt_posix::tcp_send(c, ""), 1)
+    eq_i(rt_posix::tcp_set_timeout(c, 60), 0)
+    eq_s(rt_posix::tcp_recv_ex(c, 10), "")
+    eq_i(rt_posix::tcp_status(), 0 - 11)
+    rt_posix::tcp_close(s)
+    eq_s(rt_posix::tcp_recv_ex(c, 10), "")
+    eq_i(rt_posix::tcp_status(), 0)
+    rt_posix::tcp_close(c)
+    rt_posix::tcp_close(ls)
+    eq_i(rt_posix::tcp_connect("127.0.0.1", port), 0 - 1)
+end
+
+#[test]
+fn tcp_listen_variants_and_errors() is
+    ;; "" = every interface (dual stack): reachable through 127.0.0.1
+    let l6: int = rt_posix::tcp_listen("", 0, 0)
+    eq_i(ok(l6), 1)
+    let p6: int = rt_posix::tcp_local_port(l6)
+    if p6 <= 0 is test::fail("any-interface port") end
+    let c6: int = rt_posix::tcp_connect("127.0.0.1", p6)
+    eq_i(ok(c6), 1)
+    rt_posix::tcp_close(c6)
+    rt_posix::tcp_close(l6)
+    eq_i(rt_posix::tcp_listen("no.such.host.invalid", 0, 5), 0 - 1)
+    eq_i(rt_posix::posix_errno(), 22)
+    let la: int = rt_posix::tcp_listen("127.0.0.1", 0, 5)
+    let pa: int = rt_posix::tcp_local_port(la)
+    eq_i(rt_posix::tcp_listen("127.0.0.1", pa, 5), 0 - 1)
+    eq_i(rt_posix::posix_errno(), 98)
+    rt_posix::tcp_close(la)
+    eq_i(rt_posix::tcp_connect("no.such.host.invalid", 80), 0 - 1)
+    rt_posix::tcp_close(0 - 1)
+end
