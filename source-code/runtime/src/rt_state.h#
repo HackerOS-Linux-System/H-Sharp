@@ -2,6 +2,9 @@ mod rt_ptr
 
 extern static [c] is
     fn getenv(name: string) -> int
+    fn secure_getenv(name: int) -> int
+    fn getpid() -> int
+    fn hsrt_cell(i: int) -> int
     fn putenv(s: int) -> int
     fn memcpy(dst: int, src: string, n: int) -> int
     fn pthread_key_create(key: int, destructor: int) -> int
@@ -13,18 +16,53 @@ extern static [c] is
     fn strdup(p: int) -> string
 end
 
-pub fn global_slot(name: string, size: int) -> int is
-    let p: int = getenv(name)
-    if p != 0 is return p end
-    let buf: int = rt_ptr::buf_new(name.len() + 1 + size + 1)
-    memcpy(buf, name, name.len())
-    rt_ptr::ptr_write_i8(buf, name.len(), 61)
-    putenv(buf)
-    return buf + name.len() + 1
+;; Process-global state of the runtime lives in "slots": zeroed malloc'd blocks published as the environment variable <name>_<pid>
+;; (H# has no global variables).  The pid is part of the NAME on purpose: a plain `_HSH_RT_X=<raw bytes>` variable is inherited by every
+;; child process, which would then find a slot "already initialised" by its parent and follow the parent's pointers (this crashed the
+;; compiler's own phase processes in setenv).  A child (or a fork) has another pid, so it never sees its parent's slots.
+fn write_slot_key(buf: int, name: string) -> int is
+    let n: int = name.len()
+    memcpy(buf, name, n)
+    rt_ptr::ptr_write_i8(buf, n, 95)
+    let mut pid: int = getpid()
+    let mut digits: int = 1
+    let mut t: int = pid
+    while t >= 10 is
+        t = t / 10
+        digits += 1
+    end
+    let mut i: int = digits - 1
+    while i >= 0 is
+        rt_ptr::ptr_write_i8(buf, n + 1 + i, 48 + pid % 10)
+        pid = pid / 10
+        i -= 1
+    end
+    return n + 1 + digits
 end
 
+pub fn global_slot(name: string, size: int) -> int is
+    let kb: int = rt_ptr::buf_new(name.len() + 1 + 24)
+    let klen: int = write_slot_key(kb, name)
+    rt_ptr::ptr_write_i8(kb, klen, 0)
+    let p: int = secure_getenv(kb)
+    rt_ptr::buf_free(kb)
+    if p != 0 is return p end
+    ;; the value part (after `=`) must be 16-byte aligned: slots hold pthread mutexes / condition variables and 64-bit fields.
+    ;; calloc returns 16-aligned memory, so the environment string starts `pad` bytes into the block.
+    let pad: int = (16 - (klen + 1) % 16) % 16
+    let buf: int = rt_ptr::buf_new(pad + klen + 1 + size + 1)
+    let sp: int = buf + pad
+    write_slot_key(sp, name)
+    rt_ptr::ptr_write_i8(sp, klen, 61)
+    putenv(sp)
+    return sp + klen + 1
+end
+
+;; hot slots: id 0 tls key (16), 1 Rc mutex (64), 2 concurrency monitor (256), 3 posix status (16), 4 task semaphore (48); all zeroed
+pub fn hot_slot(id: int) -> int is return hsrt_cell(id) end
+
 pub fn tls_block(size: int) -> int is
-    let g: int = global_slot("_HSH_RT_TLSKEY", 16)
+    let g: int = hsrt_cell(0)       ;; hot path: a static cell (see hsharp_rt.hpp), not an environment lookup
     if rt_ptr::ptr_read_i32(g, 8) == 0 is
         pthread_key_create(g, 0)
         rt_ptr::ptr_write_i32(g, 8, 1)
