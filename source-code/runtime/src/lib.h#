@@ -10,6 +10,11 @@ mod rt_bytes
 mod rt_text
 mod rt_sort
 mod rt_crypto
+mod rt_prim
+mod rt_ext
+mod rt_posix
+mod rt_tpl_types
+mod rt_tpl_builtins
 mod rt_ptr
 mod rt_os
 mod rt_io
