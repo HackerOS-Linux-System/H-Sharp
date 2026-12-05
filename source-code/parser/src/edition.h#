@@ -207,7 +207,7 @@ end
 
 pub fn edition_summary(year: int) -> string is
     if year >= 2027 is
-        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), native `use \"std -> posix\"` syscalls"
+        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), native `use \"std -> posix\"` syscalls, monomorphized generics, `op_*` operator methods, closure-free `defer` lowering"
     end
     return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `@: mode`, hlib/bit/workspace imports"
 end
@@ -431,6 +431,69 @@ pub fn lower_module(module: ast::Node, from: int) is
         collect_user_names(module, user)
         if !user.has("err") is lower_err(module) end
         lower_write(module, user)
+        lower_operators(module, user)
+        lower_repr(module)
+        stamp_edition(module, from)
     end
     return
+end
+
+;; ── edition 2027: whole-program codegen switches ──────────────────────────────────────────────────────────────────────────
+;; The parser lowers a file under its own edition, but monomorphization (compiler/src/monomorphize.h#) runs later, on the merged
+;; program. The entry file's effective edition is therefore stamped on its `Edition` node as a child `Effective(<year>)`
+;; (children of that node are read by nothing else), and the compiler asks `stamped_year`.
+fn stamp_edition(module: ast::Node, year: int) is
+    let ed: ast::Node = module.kids[0]
+    for k in ed.kids is
+        if k.tag == "Effective" is return end
+    end
+    ed.kids.push(ast::lf("Effective", "{year}"))
+end
+
+pub fn stamped_year(module: ast::Node) -> int is
+    if module.kids.len() == 0 is return 0 end
+    for k in module.kids[0].kids is
+        if k.tag == "Effective" is return __builtin_conv_str_to_int(k.text) end
+    end
+    return 0
+end
+
+;; ── edition 2027: operator and conversion methods in `impl` blocks ────────────────────────────────────────────────────────
+;; `fn op_add(self, o: V) -> V` in an `impl` of a 2027 file defines `a + b` for that type (see OPERATORS in README). The method
+;; gets the attribute `#[operator]`, which is what the code generator looks for: a 2026 file that happens to have a method
+;; called `op_add` is untouched, because only this lowering adds the attribute.
+pub fn operator_methods() -> [string] is
+    return ["op_add", "op_sub", "op_mul", "op_div", "op_mod", "op_eq", "op_lt", "op_neg", "op_not", "op_index", "op_str", "op_int", "op_float", "op_bool"]
+end
+
+fn is_operator_name(n: string) -> bool is
+    for o in operator_methods() is
+        if o == n is return true end
+    end
+    return false
+end
+
+fn lower_operators(n: ast::Node, user: map::Set<string>) is
+    if n.tag == "Impl" && n.kids.len() > 1 is
+        for me in n.kids[1].kids is
+            if me.tag == "Fn" && is_operator_name(me.text) && me.kids.len() > 0 is
+                let mut has: bool = false
+                for a in me.kids[0].kids is
+                    if a.text == "operator" is has = true end
+                end
+                if !has is me.kids[0].kids.push(ast::nd("Attr", "operator", [])) end
+            end
+        end
+    end
+    for k in n.kids is lower_operators(k, user) end
+end
+
+;; `#[repr(C)]` on a struct is only checked in edition 2027 (the parser records it as `Repr(C)`; 2026 files keep ignoring it)
+fn lower_repr(n: ast::Node) is
+    if n.tag == "Struct" is
+        for k in n.kids is
+            if k.tag == "Repr" is k.tag = "ReprC" end
+        end
+    end
+    for k in n.kids is lower_repr(k) end
 end
