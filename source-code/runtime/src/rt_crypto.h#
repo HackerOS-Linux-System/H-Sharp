@@ -202,7 +202,7 @@ fn sha512_raw(msg: [int]) -> [int] is
     return out
 end
 
-fn sha1_raw(msg: [int]) -> [int] is
+pub fn sha1_raw(msg: [int]) -> [int] is
     let mut h: [int] = [1732584193, 4023233417, 2562383102, 271733878, 3285377520]
     let p: [int] = pad(msg, 64, 8, true)
     let mut off: int = 0
