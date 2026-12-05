@@ -1,0 +1,389 @@
+using "2027"
+
+mod rt_abi
+mod rt_abi_arrays
+
+;; rt_tpl_builtins — C++ template/type layer of the runtime, part 2: builtins that only delegate to the C ABI, and builtin aliases.
+;;
+;; Each `#[lower(cpp, ...)]` function below is lowered by tools/gen_rt_hpp.py into one `hs_b_<name>` function of cpp/hsharp_rt.hpp.
+;; The body must be a single call `rt_abi::hsh_<fn>(<the parameters, in order>)`; because this file is type-checked against rt_abi,
+;; a wrong ABI function, argument count or type is a compile error here instead of a C++ error in every generated program.
+;;
+;; attributes:  name = "<builtin>"        the builtin's name as generated code calls it (hs_b_<name>); default: the H# name
+;;              names = "a,b"             C++ parameter names (default: the H# names)
+;;              alias = "<builtin>"       this builtin is an alias: HS_ALIAS(<name>, <alias>)   (body: `return <alias>(<params>)`)
+;; lowering of types:  string -> Str (passed as `.p`, result wrapped in Str(...))   int -> int64_t   f64 -> double   bool -> bool
+
+;; ── console ────────────────────────────────────────────────────────────────
+#[lower(cpp, name = "write", names = "s")]
+pub fn tpl_write(s: string) is
+    rt_abi::hsh_println(s)
+end
+
+#[lower(cpp, name = "writeln", names = "s")]
+pub fn tpl_writeln(s: string) is
+    rt_abi::hsh_println(s)
+end
+
+#[lower(cpp, name = "println", names = "s")]
+pub fn tpl_println(s: string) is
+    rt_abi::hsh_println(s)
+end
+
+#[lower(cpp, name = "print", names = "s")]
+pub fn tpl_print(s: string) is
+    rt_abi::hsh_print(s)
+end
+
+;; ── conversions ────────────────────────────────────────────────────────────
+#[lower(cpp, name = "to_int", names = "s")]
+pub fn tpl_to_int(s: string) -> int is
+    return rt_abi::hsh_atoll(s)
+end
+
+#[lower(cpp, name = "to_float", names = "s")]
+pub fn tpl_to_float(s: string) -> f64 is
+    return rt_abi::hsh_atof(s)
+end
+
+;; ── arena ──────────────────────────────────────────────────────────────────
+#[lower(cpp, name = "arena_checkpoint")]
+pub fn tpl_arena_checkpoint() -> int is
+    return rt_abi::hsh_arena_checkpoint()
+end
+
+#[lower(cpp, name = "arena_rewind", names = "m")]
+pub fn tpl_arena_rewind(m: int) is
+    rt_abi::hsh_arena_rewind(m)
+end
+
+#[lower(cpp, name = "arena_used")]
+pub fn tpl_arena_used() -> int is
+    return rt_abi::hsh_arena_used()
+end
+
+#[lower(cpp, name = "arena_capacity")]
+pub fn tpl_arena_capacity() -> int is
+    return rt_abi::hsh_arena_capacity()
+end
+
+;; ── environment / processes ────────────────────────────────────────────────
+#[lower(cpp, name = "env_home")]
+pub fn tpl_env_home() -> string is
+    return rt_abi::hsh_env_home()
+end
+
+#[lower(cpp, name = "exec", names = "c")]
+pub fn tpl_exec_1(c: string) -> string is
+    return rt_abi::hsh_exec1(c)
+end
+
+#[lower(cpp, name = "exec", names = "c,a")]
+pub fn tpl_exec_2(c: string, a: string) -> string is
+    return rt_abi::hsh_exec2(c, a)
+end
+
+#[lower(cpp, name = "exec", names = "c,a,b")]
+pub fn tpl_exec_3(c: string, a: string, b: string) -> string is
+    return rt_abi::hsh_exec3(c, a, b)
+end
+
+#[lower(cpp, name = "exec", names = "c,a,b,d")]
+pub fn tpl_exec_4(c: string, a: string, b: string, d: string) -> string is
+    return rt_abi::hsh_exec4(c, a, b, d)
+end
+
+;; ── strings ────────────────────────────────────────────────────────────────
+#[lower(cpp, name = "string_replace", names = "s,from,to")]
+pub fn tpl_string_replace(s: string, f: string, t: string) -> string is
+    return rt_abi::hsh_str_replace(s, f, t)
+end
+
+#[lower(cpp, name = "string_replace_all", names = "s,from,to")]
+pub fn tpl_string_replace_all(s: string, f: string, t: string) -> string is
+    return rt_abi::hsh_str_replace(s, f, t)
+end
+
+#[lower(cpp, name = "__builtin_str_replace_all", names = "s,from,to")]
+pub fn tpl_builtin_str_replace_all(s: string, f: string, t: string) -> string is
+    return rt_abi::hsh_str_replace(s, f, t)
+end
+
+#[lower(cpp, name = "string_upper", names = "s")]
+pub fn tpl_string_upper(s: string) -> string is
+    return rt_abi::hsh_to_upper(s)
+end
+
+#[lower(cpp, name = "string_lower", names = "s")]
+pub fn tpl_string_lower(s: string) -> string is
+    return rt_abi::hsh_to_lower(s)
+end
+
+;; ── sqlite ─────────────────────────────────────────────────────────────────
+#[lower(cpp, name = "db_query_bind", names = "db,sql,b1")]
+pub fn tpl_db_query_bind_1(db: string, sql: string, b1: string) -> string is
+    return rt_abi::hsh_sqlite_query_bind1(db, sql, b1)
+end
+
+#[lower(cpp, name = "db_query_bind", names = "db,sql,b1,b2")]
+pub fn tpl_db_query_bind_2(db: string, sql: string, b1: string, b2: string) -> string is
+    return rt_abi::hsh_sqlite_query_bind2(db, sql, b1, b2)
+end
+
+#[lower(cpp, name = "db_query_bind", names = "db,sql,b1,b2,b3")]
+pub fn tpl_db_query_bind_3(db: string, sql: string, b1: string, b2: string, b3: string) -> string is
+    return rt_abi::hsh_sqlite_query_bind3(db, sql, b1, b2, b3)
+end
+
+;; ── aliases: `math_<x>` is the builtin `<x>` ───────────────────────────────
+#[lower(cpp, name = "math_sqrt", alias = "sqrt")]
+pub fn tpl_math_sqrt(x: f64) -> f64 is
+    return sqrt(x)
+end
+
+#[lower(cpp, name = "math_floor", alias = "floor")]
+pub fn tpl_math_floor(x: f64) -> f64 is
+    return floor(x)
+end
+
+#[lower(cpp, name = "math_ceil", alias = "ceil")]
+pub fn tpl_math_ceil(x: f64) -> f64 is
+    return ceil(x)
+end
+
+#[lower(cpp, name = "math_sin", alias = "sin")]
+pub fn tpl_math_sin(x: f64) -> f64 is
+    return sin(x)
+end
+
+#[lower(cpp, name = "math_cos", alias = "cos")]
+pub fn tpl_math_cos(x: f64) -> f64 is
+    return cos(x)
+end
+
+#[lower(cpp, name = "math_tan", alias = "tan")]
+pub fn tpl_math_tan(x: f64) -> f64 is
+    return tan(x)
+end
+
+#[lower(cpp, name = "math_pow", alias = "pow")]
+pub fn tpl_math_pow(x: f64, y: f64) -> f64 is
+    return pow(x, y)
+end
+
+#[lower(cpp, name = "math_abs", alias = "abs")]
+pub fn tpl_math_abs(x: f64) -> f64 is
+    return abs(x)
+end
+
+#[lower(cpp, name = "math_min", alias = "min")]
+pub fn tpl_math_min(x: f64, y: f64) -> f64 is
+    return min(x, y)
+end
+
+#[lower(cpp, name = "math_max", alias = "max")]
+pub fn tpl_math_max(x: f64, y: f64) -> f64 is
+    return max(x, y)
+end
+
+;; ── web/crypto helpers (implemented in rt_ext) ─────────────────────────────
+#[lower(cpp, name = "__builtin_base64url_encode", names = "s")]
+pub fn tpl_base64url_encode(s: string) -> string is
+    return rt_abi::hsh_base64url_encode(s)
+end
+
+#[lower(cpp, name = "__builtin_base64url_decode", names = "s")]
+pub fn tpl_base64url_decode(s: string) -> string is
+    return rt_abi::hsh_base64url_decode(s)
+end
+
+#[lower(cpp, name = "__builtin_hmac_sha256_b64url", names = "key,msg")]
+pub fn tpl_hmac_sha256_b64url(key: string, msg: string) -> string is
+    return rt_abi::hsh_crypto_hmac_sha256_b64url(key, msg)
+end
+
+#[lower(cpp, name = "__builtin_uuid_v5", names = "ns,name")]
+pub fn tpl_uuid_v5(ns: string, name: string) -> string is
+    return rt_abi::hsh_uuid_v5(ns, name)
+end
+
+#[lower(cpp, name = "__builtin_dns_system_server")]
+pub fn tpl_dns_system_server() -> string is
+    return rt_abi::hsh_dns_system_server()
+end
+
+;; ── raw pointers / arc (pointer kind: H# `any`, passed to the ABI as a raw pointer) ─────────────────────────
+;; `any` is accepted wherever the ABI wants an `int`, so the C++ side can be `Any` / `Arr<T>` while the call stays type-checked.
+#[lower(cpp, name = "arc_alloc", names = "n")]
+pub fn tpl_arc_alloc(n: int) -> any is
+    return rt_abi::hsh_rc_alloc(n)
+end
+
+#[lower(cpp, name = "arc_retain", names = "p")]
+pub fn tpl_arc_retain(p: any) is
+    rt_abi::hsh_rc_retain(p)
+end
+
+#[lower(cpp, name = "arc_release", names = "p")]
+pub fn tpl_arc_release(p: any) is
+    rt_abi::hsh_rc_release(p)
+end
+
+#[lower(cpp, name = "arc_count", names = "p")]
+pub fn tpl_arc_count(p: any) -> int is
+    return rt_abi::hsh_rc_count(p)
+end
+
+;; ── array kind: `kinds = "[string],string"` makes the C++ parameter an `Arr<Str>` (passed to the ABI as its handle `.a`) ──
+#[lower(cpp, name = "str_join", names = "a,sep", kinds = "[string],string")]
+pub fn tpl_str_join(a: any, sep: string) -> string is
+    return rt_abi_arrays::hsh_array_join(a, sep)
+end
+
+;; ── `fn = "<name>"`: a plain C++ function (here in namespace hs) instead of an hs_b_ builtin; `retkind` makes the result a C++ bool ──
+#[lower(cpp, fn = "eq", names = "a,b", retkind = "bool")]
+pub fn tpl_str_eq(a: string, b: string) -> int is
+    return rt_abi::hsh_str_eq(a, b)
+end
+
+#[lower(cpp, fn = "lt", names = "a,b", retkind = "bool")]
+pub fn tpl_str_lt(a: string, b: string) -> int is
+    return rt_abi::hsh_str_lt(a, b)
+end
+
+;; ── operators: `op = "<symbol>"` lowers the function to a C++ free operator ──────────────────────────────
+#[lower(cpp, op = "+", names = "a,b")]
+pub fn tpl_str_add(a: string, b: string) -> string is
+    return rt_abi::hsh_strcat(a, b)
+end
+
+;; ── posix / tcp (implemented in rt_posix) ──────────────────────────────────────────
+#[lower(cpp, name = "__builtin_tcp_connect", names = "host,port")]
+pub fn tpl_tcp_connect(host: string, port: int) -> int is
+    return rt_abi::hsh_tcp_connect(host, port)
+end
+
+#[lower(cpp, name = "__builtin_tcp_send", names = "fd,data", retkind = "bool")]
+pub fn tpl_tcp_send(fd: int, data: string) -> int is
+    return rt_abi::hsh_tcp_send(fd, data)
+end
+
+#[lower(cpp, name = "__builtin_tcp_recv", names = "fd,size")]
+pub fn tpl_tcp_recv(fd: int, size: int) -> string is
+    return rt_abi::hsh_tcp_recv(fd, size)
+end
+
+#[lower(cpp, name = "__builtin_tcp_close", names = "fd")]
+pub fn tpl_tcp_close(fd: int) is
+    rt_abi::hsh_tcp_close(fd)
+end
+
+#[lower(cpp, name = "__builtin_posix_errno")]
+pub fn tpl_posix_errno() -> int is
+    return rt_abi::hsh_posix_errno()
+end
+
+#[lower(cpp, name = "__builtin_posix_strerror", names = "e")]
+pub fn tpl_posix_strerror(e: int) -> string is
+    return rt_abi::hsh_posix_strerror(e)
+end
+
+#[lower(cpp, name = "__builtin_posix_getpid")]
+pub fn tpl_posix_getpid() -> int is
+    return rt_abi::hsh_posix_getpid()
+end
+
+#[lower(cpp, name = "__builtin_posix_getppid")]
+pub fn tpl_posix_getppid() -> int is
+    return rt_abi::hsh_posix_getppid()
+end
+
+#[lower(cpp, name = "__builtin_posix_kill", names = "pid,sig")]
+pub fn tpl_posix_kill(pid: int, sig: int) -> int is
+    return rt_abi::hsh_posix_kill(pid, sig)
+end
+
+#[lower(cpp, name = "__builtin_posix_open", names = "path,flags,mode")]
+pub fn tpl_posix_open(path: string, flags: int, mode: int) -> int is
+    return rt_abi::hsh_posix_open(path, flags, mode)
+end
+
+#[lower(cpp, name = "__builtin_posix_close", names = "fd")]
+pub fn tpl_posix_close(fd: int) -> int is
+    return rt_abi::hsh_posix_close(fd)
+end
+
+#[lower(cpp, name = "__builtin_posix_write", names = "fd,data")]
+pub fn tpl_posix_write(fd: int, data: string) -> int is
+    return rt_abi::hsh_posix_write(fd, data)
+end
+
+#[lower(cpp, name = "__builtin_posix_read", names = "fd,size")]
+pub fn tpl_posix_read(fd: int, size: int) -> string is
+    return rt_abi::hsh_posix_read(fd, size)
+end
+
+#[lower(cpp, name = "__builtin_posix_unlink", names = "path")]
+pub fn tpl_posix_unlink(path: string) -> int is
+    return rt_abi::hsh_posix_unlink(path)
+end
+
+#[lower(cpp, name = "__builtin_posix_rename", names = "a,b")]
+pub fn tpl_posix_rename(a: string, b: string) -> int is
+    return rt_abi::hsh_posix_rename(a, b)
+end
+
+#[lower(cpp, name = "__builtin_posix_mkdir", names = "path,mode")]
+pub fn tpl_posix_mkdir(path: string, mode: int) -> int is
+    return rt_abi::hsh_posix_mkdir(path, mode)
+end
+
+#[lower(cpp, name = "__builtin_posix_fsync", names = "fd")]
+pub fn tpl_posix_fsync(fd: int) -> int is
+    return rt_abi::hsh_posix_fsync(fd)
+end
+
+#[lower(cpp, name = "__builtin_posix_flock", names = "fd,op")]
+pub fn tpl_posix_flock(fd: int, op: int) -> int is
+    return rt_abi::hsh_posix_flock(fd, op)
+end
+
+#[lower(cpp, name = "__builtin_posix_stat_size", names = "path")]
+pub fn tpl_posix_stat_size(path: string) -> int is
+    return rt_abi::hsh_posix_stat_size(path)
+end
+
+#[lower(cpp, name = "__builtin_tcp_listen", names = "host,port,backlog")]
+pub fn tpl_tcp_listen(host: string, port: int, backlog: int) -> int is
+    return rt_abi::hsh_tcp_listen(host, port, backlog)
+end
+
+#[lower(cpp, name = "__builtin_tcp_local_port", names = "fd")]
+pub fn tpl_tcp_local_port(fd: int) -> int is
+    return rt_abi::hsh_tcp_local_port(fd)
+end
+
+#[lower(cpp, name = "__builtin_tcp_accept", names = "fd,timeout_ms")]
+pub fn tpl_tcp_accept(fd: int, timeout_ms: int) -> int is
+    return rt_abi::hsh_tcp_accept(fd, timeout_ms)
+end
+
+#[lower(cpp, name = "__builtin_tcp_peer", names = "fd")]
+pub fn tpl_tcp_peer(fd: int) -> string is
+    return rt_abi::hsh_tcp_peer(fd)
+end
+
+#[lower(cpp, name = "__builtin_tcp_set_timeout", names = "fd,ms")]
+pub fn tpl_tcp_set_timeout(fd: int, ms: int) -> int is
+    return rt_abi::hsh_tcp_set_timeout(fd, ms)
+end
+
+#[lower(cpp, name = "__builtin_tcp_recv_ex", names = "fd,size")]
+pub fn tpl_tcp_recv_ex(fd: int, size: int) -> string is
+    return rt_abi::hsh_tcp_recv_ex(fd, size)
+end
+
+#[lower(cpp, name = "__builtin_tcp_status")]
+pub fn tpl_tcp_status() -> int is
+    return rt_abi::hsh_tcp_status()
+end
