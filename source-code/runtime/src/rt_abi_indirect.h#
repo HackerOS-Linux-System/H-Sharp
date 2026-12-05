@@ -1,6 +1,7 @@
 mod rt_marshal
 mod rt_indirect
 mod rt_task
+mod rt_conc
 
 pub fn hsh_sort_by(p0: int, p1: int) -> int is
     ;; in place, returns the same array (core.c)
@@ -37,4 +38,105 @@ end
 
 pub fn hsh_task_spawn_shell(p0: string) -> int is
     return rt_task::task_spawn_shell(p0)
+end
+
+;; ── structured concurrency (rt_conc.h#): groups, channels, select, mutex / condvar handles ──
+pub fn hsh_conc_group_new(p0: int) -> int is
+    return rt_conc::group_new(p0)
+end
+
+pub fn hsh_conc_group_spawn(p0: int, p1: int, p2: int) -> int is
+    return rt_conc::group_spawn(p0, p1, p2)
+end
+
+pub fn hsh_conc_group_cancel(p0: int) is
+    rt_conc::group_cancel(p0)
+end
+
+pub fn hsh_conc_group_cancelled(p0: int) -> int is
+    return rt_conc::group_cancelled(p0)
+end
+
+pub fn hsh_conc_group_error(p0: int) -> string is
+    return rt_conc::group_error(p0)
+end
+
+pub fn hsh_conc_group_join(p0: int, p1: int) -> int is
+    return rt_conc::group_join(p0, p1)
+end
+
+pub fn hsh_conc_sleep(p0: int, p1: int) -> int is
+    return rt_conc::conc_sleep(p0, p1)
+end
+
+pub fn hsh_conc_chan_new(p0: int) -> int is
+    return rt_conc::chan_new(p0)
+end
+
+pub fn hsh_conc_chan_send(p0: int, p1: int, p2: int, p3: int) -> int is
+    return rt_conc::chan_send(p0, p1, p2, p3)
+end
+
+pub fn hsh_conc_chan_recv(p0: int, p1: int, p2: int, p3: int) -> int is
+    return rt_conc::chan_recv(p0, p1, p2, p3)
+end
+
+pub fn hsh_conc_chan_close(p0: int) is
+    rt_conc::chan_close(p0)
+end
+
+pub fn hsh_conc_chan_len(p0: int) -> int is
+    return rt_conc::chan_len(p0)
+end
+
+pub fn hsh_conc_chan_ready(p0: int) -> int is
+    return rt_conc::chan_ready(p0)
+end
+
+pub fn hsh_conc_chan_select(p0: int, p1: int, p2: int, p3: int, p4: int) -> int is
+    return rt_conc::chan_select(p0, p1, p2, p3, p4)
+end
+
+pub fn hsh_conc_mutex_new() -> int is
+    return rt_conc::mutex_new()
+end
+
+pub fn hsh_conc_mutex_lock(p0: int) is
+    rt_conc::mutex_lock(p0)
+end
+
+pub fn hsh_conc_mutex_trylock(p0: int) -> int is
+    return rt_conc::mutex_trylock(p0)
+end
+
+pub fn hsh_conc_mutex_unlock(p0: int) is
+    rt_conc::mutex_unlock(p0)
+end
+
+pub fn hsh_conc_mutex_free(p0: int) is
+    rt_conc::mutex_free(p0)
+end
+
+pub fn hsh_conc_cond_new() -> int is
+    return rt_conc::cond_new()
+end
+
+pub fn hsh_conc_cond_wait(p0: int, p1: int) is
+    rt_conc::cond_wait(p0, p1)
+end
+
+pub fn hsh_conc_cond_timedwait(p0: int, p1: int, p2: int) -> int is
+    return rt_conc::cond_timedwait(p0, p1, p2)
+end
+
+pub fn hsh_conc_cond_signal(p0: int) is
+    rt_conc::cond_signal(p0)
+end
+
+pub fn hsh_conc_cond_broadcast(p0: int) is
+    rt_conc::cond_broadcast(p0)
+end
+
+pub fn hsh_conc_cond_free(p0: int) is
+    rt_conc::cond_free(p0)
 end
