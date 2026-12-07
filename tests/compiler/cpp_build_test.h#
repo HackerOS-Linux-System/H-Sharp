@@ -33,6 +33,20 @@ fn test_hash_is_stable_and_order_sensitive() is
 end
 
 #[test]
+fn test_sqlite_missing_from_link_detection() is
+    let dso: string = "/usr/bin/ld.bfd: /usr/lib64/libsqlite3.so.0: error adding symbols: DSO missing from command line"
+    let undef: string = "hsharp_runtime.o: undefined reference to symbol 'sqlite3_column_text'"
+    assert_eq(cpp_build::sqlite_missing_from_link(dso, ["-lm", "-ldl"]), true)
+    assert_eq(cpp_build::sqlite_missing_from_link(undef, ["-lm"]), true)
+    ;; already named explicitly -> retrying would change nothing
+    assert_eq(cpp_build::sqlite_missing_from_link(dso, ["-lm", "-lsqlite3"]), false)
+    ;; unrelated link failures are left alone
+    assert_eq(cpp_build::sqlite_missing_from_link("cannot find -lfoo", ["-lm"]), false)
+    assert_eq(cpp_build::sqlite_missing_from_link("undefined reference to `foo'", ["-lm"]), false)
+    assert_eq(cpp_build::sqlite_missing_from_link("", ["-lm"]), false)
+end
+
+#[test]
 fn test_end_to_end_build_runs_the_program() is
     env::set("HSHARP_CACHE_DIR", "/tmp/hs_cb_cache")
     let cpp: string = fs::read("/tmp/hb/hello.cpp")
