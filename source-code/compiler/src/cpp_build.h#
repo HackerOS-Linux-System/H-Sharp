@@ -427,6 +427,19 @@ fn runtime_libs(cpp: string) -> [string] is
     return out
 end
 
+;; true when a failed link is only missing an explicit `-lsqlite3`.  The runtime object references sqlite3_* even for a program that
+;; never uses a db builtin (runtime_libs() then adds nothing).  On distros where libsqlite3.so is on the line only *indirectly*
+;; (a DT_NEEDED of another library, e.g. Fedora) GNU ld rejects it: "undefined reference to symbol 'sqlite3_…'" /
+;; "libsqlite3.so.0: error adding symbols: DSO missing from command line".  Naming the library explicitly fixes exactly that.
+pub fn sqlite_missing_from_link(err: string, args: [string]) -> bool is
+    if !contains(err, "sqlite3") is return false end
+    if !contains(err, "DSO missing from command line") && !contains(err, "undefined reference") is return false end
+    for a in args is
+        if a == "-lsqlite3" is return false end
+    end
+    return true
+end
+
 pub struct BuildInput is
     pub cpp: string
     pub link: ffi_linker::LinkFlags
@@ -622,7 +635,11 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
             if env::get_or("HSHARP_KEEP_SYMBOLS", "") != "1" && o.target.os == "linux" is l.push("-s") end
         end
         if o.static_link is l.push("-static") end
-        let first: string = run(tc.cxx, l, "linking")
+        let mut first: string = run(tc.cxx, l, "linking")
+        if first != "" && sqlite_missing_from_link(first, l) is
+            l.push("-lsqlite3")
+            first = run(tc.cxx, l, "linking")
+        end
         if first != "" && o.static_link is
             let mut l2: [string] = []
             for e in tc.extra is l2.push(e) end
@@ -641,7 +658,12 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
             for a in runtime_libs(inp.cpp) is l2.push(a) end
             for a in rt_link_flags(o.target) is l2.push(a) end
             if o.optimize is l2.push("-O2") end
-            let e2: string = run(tc.cxx, l2, "linking")
+            if sqlite_missing_from_link(first, l2) is l2.push("-lsqlite3") end
+            let mut e2: string = run(tc.cxx, l2, "linking")
+            if e2 != "" && sqlite_missing_from_link(e2, l2) is
+                l2.push("-lsqlite3")
+                e2 = run(tc.cxx, l2, "linking")
+            end
             if e2 != "" is
                 let mut hint: string = ""
                 if contains(e2, "sqlite3") is hint = "\nhint: sudo apt install libsqlite3-dev"
