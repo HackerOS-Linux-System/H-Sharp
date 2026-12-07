@@ -1,0 +1,10 @@
+|| getit
+// curl
+
+;; the H# main tool
+^> curl -L https://github.com/HackerOS-Linux-System/H-Sharp/releases/download/v1.0/hsharp -o /usr/bin/h#
+^> chmod a+x /usr/bin/h#
+
+;; std libs
+^> mkdir /usr/lib/HackerOS/H#
+^> cd /usr/lib/HackerOS/H# && getit dir https://github.com/HackerOS-Linux-System/H-Sharp/tree/main/std
