@@ -1,6 +1,6 @@
-using "2027"
-use "std -> test" from "test"
-use "std -> posix" from "posix"
+using: 2027
+get [std::test] from [*]
+get [std::posix] from [*]
 
 #[test]
 fn test_lock_file_is_exclusive_and_reclaims_dead_locks() is
