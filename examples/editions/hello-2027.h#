@@ -1,5 +1,4 @@
-using "2027"
-
+using: 2027
 ;; Edition 2027: `writeln` replaces `println`, `ewrite` prints to stderr, `defer` cleans up on every exit,
 ;; and errors travel as `(T, err)` tuples.
 fn divide(a: int, b: int) -> (int, err) is
