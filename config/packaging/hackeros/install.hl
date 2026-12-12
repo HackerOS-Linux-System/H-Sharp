@@ -2,7 +2,7 @@
 // curl
 
 ;; the H# main tool
-^> curl -L https://github.com/HackerOS-Linux-System/H-Sharp/releases/download/v1.0/hsharp -o /usr/bin/h#
+^> curl -L https://github.com/HackerOS-Linux-System/H-Sharp/releases/download/v1.1/hsharp -o /usr/bin/h#
 ^> chmod a+x /usr/bin/h#
 
 ;; std libs
