@@ -25,11 +25,20 @@ end
 
 ;; editions, oldest first (Edition::ALL); completion offers them newest first
 fn edition_names() -> [string] is
-    return ["2026"]
+    return ["2026", "2027"]
+end
+
+;; how a file declares an edition: `using "2026"` (2026), `using: 2027` (2027 and newer)
+fn edition_decl(e: string) -> string is
+    if e == "2026" is return "using \"2026\"" end
+    return "using: " + e
 end
 
 fn edition_summary(e: string) -> string is
-    return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `@: mode`, hlib/bit/workspace imports"
+    if e != "2026" is
+        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite`, `get [...] from [...]` imports, `using: 2027`"
+    end
+    return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `using \"2026\"`, `@: mode`, hlib/bit/workspace imports"
 end
 
 ;; ── small JSON helpers ────────────────────────────────────────────────────────
@@ -292,10 +301,11 @@ fn builtin_items() -> [string] is
         items.push(citem(names[i], LSP_KIND_FUNCTION, sigs[i], true))
         i += 1
     end
+    items.push(citem("get [std::module] from [*]", LSP_KIND_SNIPPET, "H# edition 2027 import: `get [std::tar] from [tar::{{extract, create}}]`, `get [bit::colors]`", true))
     let eds: [string] = edition_names()
     let mut e: int = eds.len() - 1
     while e >= 0 is
-        items.push(citem("using \"" + eds[e] + "\"", LSP_KIND_SNIPPET, "H# edition " + eds[e] + " — " + edition_summary(eds[e]), true))
+        items.push(citem(edition_decl(eds[e]), LSP_KIND_SNIPPET, "H# edition " + eds[e] + " — " + edition_summary(eds[e]), true))
         e -= 1
     end
     return items
@@ -360,7 +370,7 @@ end
 
 ;; ── server loop (lib.rs `run`) ────────────────────────────────────────────────
 pub fn run() -> int is
-    let mut srv: lsp::Server = lsp::new_server("hsharp-lsp", "1.0.0")
+    let mut srv: lsp::Server = lsp::new_server("hsharp-lsp", "1.1.0")
     srv = lsp::set_sync(srv, LSP_SYNC_FULL)
     srv = lsp::enable(srv, "hoverProvider")
     srv = lsp::enable(srv, "documentSymbolProvider")
