@@ -1,0 +1,397 @@
+use "std -> map" from "map"
+
+mod ast
+
+;; ── edition 2027: allocation-aware lowering of string code ─────────────────────────────────────────────────────────────
+;; Strings are immutable heap values and the default memory mode never frees them, so three everyday shapes were
+;; quadratic or leaked every intermediate.  Edition 2027 rewrites them to the runtime's single-allocation builtins:
+;;
+;;   a + b + c + d                  ->  __builtin_str_cat4(a, b, c, d)           one allocation instead of three
+;;   loop is  s += x  end           ->  a StrBuf filled in the loop, turned into `s` once after it (amortised O(1) append)
+;;   let t = a + "-" + b            ->  the same, plus a scope guard that frees `t` when its block is left — but only when
+;;                                      every use of `t` is one that cannot keep the pointer (len / contains / `+` / ==, write*)
+;;   writeln(a + "-" + b)           ->  the temporary is freed right after the call
+;;
+;; Every rule is conservative: a name that is not provably a string local, that a closure mentions, that is re-bound, or that is
+;; used in any other way is left exactly as written.  Nothing here changes what a program prints.
+
+fn is_cat_name(name: string) -> bool is
+    return name == "__builtin_str_cat3" || name == "__builtin_str_cat4" || name == "__builtin_str_cat5"
+end
+
+fn is_printlike(name: string) -> bool is
+    return name == "writeln" || name == "write" || name == "print" || name == "ewrite" || name == "eprint" || name == "eprintln"
+end
+
+fn is_keep_free_method(name: string) -> bool is
+    return name == "len" || name == "contains" || name == "starts_with" || name == "ends_with" || name == "find" || name == "rfind" || name == "is_empty" || name == "count" || name == "index_of"
+end
+
+fn is_cmp(op: string) -> bool is
+    return op == "Eq" || op == "NotEq" || op == "Lt" || op == "Gt" || op == "LtEq" || op == "GtEq"
+end
+
+;; ── node helpers ───────────────────────────────────────────────────────────────────────────────────────────────────────
+pub fn at(n: ast::Node, like: ast::Node) -> ast::Node is
+    if like.sp is return ast::with_sp(n, ast::sp_of(like)) end
+    return n
+end
+
+pub fn ident(name: string, like: ast::Node) -> ast::Node is
+    return at(ast::lf("Ident", name), like)
+end
+
+pub fn call_of(fname: string, args: [ast::Node], like: ast::Node) -> ast::Node is
+    return at(ast::nd("Call", "", [ident(fname, like), at(ast::nd("Args", "", args), like)]), like)
+end
+
+pub fn stmt_of(e: ast::Node, like: ast::Node) -> ast::Node is
+    return at(ast::nd("ExprStmt", "", [e]), like)
+end
+
+pub fn let_of(name: string, init: ast::Node, like: ast::Node) -> ast::Node is
+    return at(ast::nd("Let", name, [ast::bn(false), ast::nn(), init]), like)
+end
+
+;; `let __free_N = defer_guard(|| is __builtin_str_free(t) end)` — the shape `defer` itself is desugared to
+fn free_guard(id: string, t: string, like: ast::Node) -> ast::Node is
+    let free_call: ast::Node = call_of("__builtin_str_free", [ident(t, like)], like)
+    let clo: ast::Node = at(ast::nd("Closure", "", [ast::nd("Params", "", []), ast::lf("Void", ""), ast::nd("Block", "", [stmt_of(free_call, like)])]), like)
+    return let_of("__free_" + id, call_of("defer_guard", [clo], like), like)
+end
+
+fn assign_node(dst: ast::Node, src: ast::Node) is
+    dst.tag = src.tag
+    dst.text = src.text
+    dst.kids = src.kids
+end
+
+pub fn mentions(n: ast::Node, name: string) -> bool is
+    if n.tag == "Ident" && n.text == name is return true end
+    for k in n.kids is
+        if mentions(k, name) is return true end
+    end
+    return false
+end
+
+;; names that occur inside any closure of this subtree
+fn closure_names(n: ast::Node, out: map::Set<string>) is
+    if n.tag == "Closure" is
+        collect_idents(n, out)
+        return
+    end
+    for k in n.kids is closure_names(k, out) end
+end
+
+fn collect_idents(n: ast::Node, out: map::Set<string>) is
+    if n.tag == "Ident" is out.add(n.text) end
+    for k in n.kids is collect_idents(k, out) end
+end
+
+pub fn binds_name(n: ast::Node, name: string) -> bool is
+    let t: string = n.tag
+    if (t == "Let" || t == "Param" || t == "PIdent") && n.text == name is return true end
+    for k in n.kids is
+        if binds_name(k, name) is return true end
+    end
+    return false
+end
+
+;; ── a + b + c -> __builtin_str_catN ─────────────────────────────────────────────────────────────────────────────────────
+fn spine(n: ast::Node, ops: [ast::Node]) is
+    if n.tag == "BinOp" && n.text == "Add" && n.kids.len() == 2 is
+        spine(n.kids[0], ops)
+        ops.push(n.kids[1])
+    else
+        ops.push(n)
+    end
+end
+
+;; a chain is a string concatenation when at least one operand is a string literal / interpolation
+fn has_string_literal(ops: [ast::Node]) -> bool is
+    for o in ops is
+        if o.tag == "Str" || o.tag == "Interp" is return true end
+    end
+    return false
+end
+
+fn build_cat(ops: [ast::Node], like: ast::Node) -> ast::Node is
+    let mut cur: [ast::Node] = ops
+    while cur.len() > 5 is
+        let mut head: [ast::Node] = []
+        let mut rest: [ast::Node] = []
+        let mut i: int = 0
+        while i < cur.len() is
+            if i < 5 is head.push(cur[i]) else rest.push(cur[i]) end
+            i += 1
+        end
+        let mut next: [ast::Node] = [call_of("__builtin_str_cat5", head, like)]
+        for r in rest is next.push(r) end
+        cur = next
+    end
+    return call_of("__builtin_str_cat" + to_string(cur.len()), cur, like)
+end
+
+fn flatten_concat(n: ast::Node) is
+    if n.tag == "BinOp" && n.text == "Add" is
+        let mut ops: [ast::Node] = []
+        spine(n, ops)
+        if ops.len() >= 3 && has_string_literal(ops) is
+            let cat: ast::Node = build_cat(ops, n)
+            assign_node(n, cat)
+            for k in n.kids is flatten_concat(k) end
+            return
+        end
+    end
+    for k in n.kids is flatten_concat(k) end
+end
+
+;; ── `s += x` in a loop -> StrBuf ────────────────────────────────────────────────────────────────────────────────────────
+;; is `e` an append to `s`:  s += x   or   s = s + x ?  returns the appended expression, or None
+fn append_value(e: ast::Node, s: string) -> ast::Node is
+    if e.tag == "CompoundAssign" && e.text == "Add" && e.kids.len() == 2 && e.kids[0].tag == "Ident" && e.kids[0].text == s is
+        return e.kids[1]
+    end
+    if e.tag == "Assign" && e.kids.len() == 2 && e.kids[0].tag == "Ident" && e.kids[0].text == s is
+        let v: ast::Node = e.kids[1]
+        if v.tag == "BinOp" && v.text == "Add" && v.kids.len() == 2 && v.kids[0].tag == "Ident" && v.kids[0].text == s is
+            return v.kids[1]
+        end
+    end
+    return ast::nn()
+end
+
+fn append_target(e: ast::Node) -> string is
+    if e.tag == "CompoundAssign" && e.text == "Add" && e.kids.len() == 2 && e.kids[0].tag == "Ident" is return e.kids[0].text end
+    if e.tag == "Assign" && e.kids.len() == 2 && e.kids[0].tag == "Ident" is
+        let v: ast::Node = e.kids[1]
+        if v.tag == "BinOp" && v.text == "Add" && v.kids.len() == 2 && v.kids[0].tag == "Ident" && v.kids[0].text == e.kids[0].text is
+            return e.kids[0].text
+        end
+    end
+    return ""
+end
+
+fn collect_appends(n: ast::Node, out: [string]) is
+    if n.tag == "Closure" is return end
+    if n.tag == "ExprStmt" && n.kids.len() == 1 is
+        let t: string = append_target(n.kids[0])
+        if t != "" is
+            let mut seen: bool = false
+            for x in out is
+                if x == t is seen = true end
+            end
+            if !seen is out.push(t) end
+        end
+    end
+    for k in n.kids is collect_appends(k, out) end
+end
+
+;; every occurrence of `s` in the loop is the target of an append statement, and no appended value mentions `s`
+fn only_appends(n: ast::Node, s: string) -> bool is
+    let t: string = n.tag
+    if t == "Closure" is return !mentions(n, s) end
+    if t == "ExprStmt" && n.kids.len() == 1 && append_target(n.kids[0]) == s is
+        return !mentions(append_value(n.kids[0], s), s)
+    end
+    if t == "Ident" is return n.text != s end
+    if (t == "Let" || t == "Param" || t == "PIdent") && n.text == s is return false end
+    for k in n.kids is
+        if !only_appends(k, s) is return false end
+    end
+    return true
+end
+
+fn rewrite_appends(n: ast::Node, s: string, sb: string) is
+    if n.tag == "Closure" is return end
+    if n.tag == "ExprStmt" && n.kids.len() == 1 && append_target(n.kids[0]) == s is
+        let v: ast::Node = append_value(n.kids[0], s)
+        rewrite_appends(v, s, sb)
+        n.kids = [call_of("sb_push", [ident(sb, n), v], n)]
+        return
+    end
+    for k in n.kids is rewrite_appends(k, s, sb) end
+end
+
+;; ── per-function facts ──────────────────────────────────────────────────────────────────────────────────────────────────
+pub struct Ctx is
+    pub strs: map::Set<string>       ;; names declared as `string` somewhere in the function
+    pub others: map::Set<string>     ;; names declared as anything else (a name used for both is never touched)
+    pub closed: map::Set<string>     ;; names a closure mentions
+    pub user: map::Set<string>       ;; names the program declares itself (a user `writeln` is not the builtin)
+    pub count: [int]
+end
+
+fn is_string_type(t: ast::Node) -> bool is
+    return t.tag == "Named" && t.text == "string"
+end
+
+fn collect_decls(n: ast::Node, c: Ctx) is
+    let t: string = n.tag
+    if t == "Let" && n.kids.len() == 3 is
+        let ty: ast::Node = n.kids[1]
+        let init: ast::Node = n.kids[2]
+        if is_string_type(ty) || (ty.tag == "None" && (init.tag == "Str" || init.tag == "Interp")) is
+            c.strs.add(n.text)
+        else
+            c.others.add(n.text)
+        end
+    elsif t == "Param" && n.kids.len() == 2 is
+        if is_string_type(n.kids[1]) is c.strs.add(n.text) else c.others.add(n.text) end
+    elsif t == "PIdent" is
+        c.others.add(n.text)
+    end
+    for k in n.kids is collect_decls(k, c) end
+end
+
+fn is_string_local(c: Ctx, s: string) -> bool is
+    return c.strs.has(s) && !c.others.has(s) && !c.closed.has(s)
+end
+
+;; ── a fresh concatenation: a heap string nobody else points to ─────────────────────────────────────────────────────────
+fn is_fresh_concat(e: ast::Node) -> bool is
+    if e.tag == "Call" && e.kids.len() == 2 && e.kids[0].tag == "Ident" && is_cat_name(e.kids[0].text) is return true end
+    if e.tag == "BinOp" && e.text == "Add" is
+        let mut ops: [ast::Node] = []
+        spine(e, ops)
+        return has_string_literal(ops)
+    end
+    return false
+end
+
+;; every use of `t` in `n` is one that cannot keep the pointer
+fn uses_ok(n: ast::Node, t: string, c: Ctx) -> bool is
+    let tag: string = n.tag
+    if tag == "Closure" is return !mentions(n, t) end
+    if (tag == "Let" || tag == "Param" || tag == "PIdent") && n.text == t is return false end
+    if tag == "Ident" is return n.text != t end
+    if tag == "MethodCall" && n.kids.len() == 2 && n.kids[0].tag == "Ident" && n.kids[0].text == t is
+        if !is_keep_free_method(n.text) is return false end
+        for a in n.kids[1].kids is
+            if !uses_ok(a, t, c) is return false end
+        end
+        return true
+    end
+    if tag == "Call" && n.kids.len() == 2 && n.kids[0].tag == "Ident" && !c.user.has(n.kids[0].text) && (is_printlike(n.kids[0].text) || is_cat_name(n.kids[0].text)) is
+        for a in n.kids[1].kids is
+            if !(a.tag == "Ident" && a.text == t) && !uses_ok(a, t, c) is return false end
+        end
+        return true
+    end
+    if tag == "BinOp" && (n.text == "Add" || is_cmp(n.text)) is
+        for k in n.kids is
+            if !(k.tag == "Ident" && k.text == t) && !uses_ok(k, t, c) is return false end
+        end
+        return true
+    end
+    for k in n.kids is
+        if !uses_ok(k, t, c) is return false end
+    end
+    return true
+end
+
+fn next_id(c: Ctx, n: ast::Node) -> string is
+    c.count[0] += 1
+    return "{n.sl}_{n.so}_{c.count[0]}"
+end
+
+;; ── blocks ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+fn loop_of(st: ast::Node) -> ast::Node is
+    if st.tag == "ExprStmt" && st.kids.len() == 1 && (st.kids[0].tag == "While" || st.kids[0].tag == "For") is return st.kids[0] end
+    return ast::nn()
+end
+
+fn proc_block(blk: ast::Node, c: Ctx) is
+    ;; nested blocks first (never into closures: a closure is its own scope with its own captures)
+    for st in blk.kids is descend(st, c) end
+    let mut out: [ast::Node] = []
+    let mut i: int = 0
+    while i < blk.kids.len() is
+        let st: ast::Node = blk.kids[i]
+        let lp: ast::Node = loop_of(st)
+        if lp.tag != "None" is
+            let mut targets: [string] = []
+            collect_appends(lp, targets)
+            let mut pre: [ast::Node] = []
+            let mut post: [ast::Node] = []
+            for s in targets is
+                if is_string_local(c, s) && !c.user.has("sb_push") && !c.user.has("sb_new") && only_appends(lp, s) is
+                    let sb: string = "__sb_" + next_id(c, st)
+                    rewrite_appends(lp, s, sb)
+                    pre.push(let_of(sb, call_of("sb_new", [], st), st))
+                    pre.push(stmt_of(call_of("sb_push", [ident(sb, st), ident(s, st)], st), st))
+                    post.push(stmt_of(at(ast::nd("Assign", "", [ident(s, st), call_of("__builtin_sb_finish", [ident(sb, st)], st)]), st), st))
+                end
+            end
+            for p in pre is out.push(p) end
+            out.push(st)
+            for p in post is out.push(p) end
+        elsif st.tag == "ExprStmt" && st.kids.len() == 1 && st.kids[0].tag == "Call" && st.kids[0].kids.len() == 2 && st.kids[0].kids[0].tag == "Ident" && is_printlike(st.kids[0].kids[0].text) && !c.user.has(st.kids[0].kids[0].text) && st.kids[0].kids[1].kids.len() == 1 && is_fresh_concat(st.kids[0].kids[1].kids[0]) is
+            ;; writeln(a + "-" + b): the temporary dies right after the call
+            let tmp: string = "__tmp_" + next_id(c, st)
+            let call: ast::Node = st.kids[0]
+            let arg: ast::Node = call.kids[1].kids[0]
+            out.push(let_of(tmp, arg, st))
+            call.kids[1].kids = [ident(tmp, st)]
+            out.push(st)
+            out.push(stmt_of(call_of("__builtin_str_free", [ident(tmp, st)], st), st))
+        else
+            out.push(st)
+            if st.tag == "Let" && st.kids.len() == 3 && !(st.kids[0].text == "true") && (st.kids[1].tag == "None" || is_string_type(st.kids[1])) && is_fresh_concat(st.kids[2]) is
+                let t: string = st.text
+                let mut ok: bool = !c.closed.has(t) && !c.others.has(t)
+                let mut j: int = i + 1
+                while ok && j < blk.kids.len() is
+                    if !uses_ok(blk.kids[j], t, c) is ok = false end
+                    j += 1
+                end
+                if ok is out.push(free_guard(next_id(c, st), t, st)) end
+            end
+        end
+        i += 1
+    end
+    blk.kids = out
+end
+
+fn descend(n: ast::Node, c: Ctx) is
+    if n.tag == "Closure" || n.tag == "Fn" is return end
+    if n.tag == "Block" is
+        proc_block(n, c)
+        return
+    end
+    for k in n.kids is descend(k, c) end
+end
+
+fn lower_fn(f: ast::Node, user: map::Set<string>) is
+    if f.kids.len() < 5 || f.kids[4].tag != "Block" is return end
+    let c: Ctx = Ctx { strs: map::Set::new(), others: map::Set::new(), closed: map::Set::new(), user: user, count: [0] }
+    collect_decls(f, c)
+    closure_names(f, c.closed)
+    proc_block(f.kids[4], c)
+end
+
+fn walk(n: ast::Node, user: map::Set<string>) is
+    if n.tag == "Fn" is
+        lower_fn(n, user)
+        ;; nested items (impl methods are Fn nodes below Impl, not inside a Fn) — a Fn inside a Fn is rare; walk its body for them
+        if n.kids.len() >= 5 is
+            for k in n.kids[4].kids is walk_nested(k, user) end
+        end
+        return
+    end
+    for k in n.kids is walk(k, user) end
+end
+
+fn walk_nested(n: ast::Node, user: map::Set<string>) is
+    if n.tag == "Fn" is
+        lower_fn(n, user)
+        return
+    end
+    for k in n.kids is walk_nested(k, user) end
+end
+
+pub fn run(module: ast::Node, user: map::Set<string>) is
+    if module.kids.len() < 4 is return end
+    flatten_concat(module.kids[3])
+    walk(module.kids[3], user)
+end
