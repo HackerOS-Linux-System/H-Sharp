@@ -1,0 +1,135 @@
+use "std -> map" from "map"
+
+mod ast
+mod strings_lower
+
+;; ── edition 2027: `Drop` ────────────────────────────────────────────────────────────────────────────────────────────────
+;; A type that implements `Drop` is cleaned up when its owner goes out of scope — no hand-written `defer x.close()`:
+;;
+;;     impl File : Drop is
+;;         fn drop(self) is ... end
+;;     end
+;;
+;;     let f: File = File::open(path)       ->   let f = File::open(path)
+;;                                               let __drop_N = defer_guard(|| is f.drop() end)     (runs on every way out of the block)
+;;
+;; An owner is a `let` whose type is written as `File`, or whose initializer is `File { ... }` or `File::ctor(...)` where `ctor`
+;; is an inherent function of this file returning `File`.  Values are dropped in reverse order of declaration (defer is LIFO).
+;; The drop is generated only when the value provably never leaves its block: every use of it is a method call or a field
+;; access (a bare use — passed on, returned, stored, assigned, matched, captured by a closure — could move it, and a moved value
+;; must not be dropped twice), and the file does not call `.drop()` on it itself.  Anything else is left to the programmer.
+;; `trait Drop is fn drop(self) end` is added to the file when it implements `Drop` and does not declare the trait itself.
+
+fn impl_trait(imp: ast::Node) -> string is
+    if imp.tag == "Impl" && imp.kids.len() > 0 && imp.kids[0].tag == "S" is return imp.kids[0].text end
+    return ""
+end
+
+fn collect(items: [ast::Node], drops: map::Set<string>, ctors: map::Map<string, string>) is
+    for it in items is
+        if it.tag == "Impl" is
+            if impl_trait(it) == "Drop" is drops.add(it.text) end
+            if it.kids.len() > 1 && it.kids[0].tag == "None" is
+                for m in it.kids[1].kids is
+                    if m.tag == "Fn" && m.kids.len() > 3 is
+                        let r: ast::Node = m.kids[3]
+                        if r.tag == "Named" && (r.text == it.text || r.text == "Self") is ctors.put(it.text + "::" + m.text, it.text) end
+                    end
+                end
+            end
+        elsif it.tag == "ModDecl" && it.kids.len() > 1 && it.kids[1].tag == "Inline" is
+            collect(it.kids[1].kids, drops, ctors)
+        end
+    end
+end
+
+;; the Drop type a `let` declares, or ""
+fn owner_type(st: ast::Node, drops: map::Set<string>, ctors: map::Map<string, string>) -> string is
+    if st.tag != "Let" || st.kids.len() != 3 is return "" end
+    let ty: ast::Node = st.kids[1]
+    let init: ast::Node = st.kids[2]
+    if ty.tag == "Named" && drops.has(ty.text) is return ty.text end
+    if ty.tag != "None" is return "" end
+    if init.tag == "StructLit" && drops.has(init.text) is return init.text end
+    if init.tag == "Call" && init.kids.len() == 2 && init.kids[0].tag == "Path" is
+        let t: string = ctors.get(init.kids[0].text).unwrap_or("")
+        if t != "" && drops.has(t) is return t end
+    end
+    return ""
+end
+
+fn uses_ok(n: ast::Node, x: string) -> bool is
+    let tag: string = n.tag
+    if tag == "Closure" is return !strings_lower::mentions(n, x) end
+    if (tag == "Let" || tag == "Param" || tag == "PIdent") && n.text == x is return false end
+    if tag == "Ident" is return n.text != x end
+    if tag == "MethodCall" && n.kids.len() == 2 && n.kids[0].tag == "Ident" && n.kids[0].text == x is
+        if n.text == "drop" is return false end
+        for a in n.kids[1].kids is
+            if !uses_ok(a, x) is return false end
+        end
+        return true
+    end
+    if tag == "FieldAccess" && n.kids.len() == 1 && n.kids[0].tag == "Ident" && n.kids[0].text == x is return true end
+    for k in n.kids is
+        if !uses_ok(k, x) is return false end
+    end
+    return true
+end
+
+fn drop_guard(id: string, x: string, like: ast::Node) -> ast::Node is
+    let call: ast::Node = strings_lower::at(ast::nd("MethodCall", "drop", [strings_lower::ident(x, like), strings_lower::at(ast::nd("Args", "", []), like)]), like)
+    let clo: ast::Node = strings_lower::at(ast::nd("Closure", "", [ast::nd("Params", "", []), ast::lf("Void", ""), ast::nd("Block", "", [strings_lower::stmt_of(call, like)])]), like)
+    return strings_lower::let_of("__drop_" + id, strings_lower::call_of("defer_guard", [clo], like), like)
+end
+
+fn proc(n: ast::Node, drops: map::Set<string>, ctors: map::Map<string, string>, count: [int]) is
+    for k in n.kids is proc(k, drops, ctors, count) end
+    if n.tag != "Block" is return end
+    let mut out: [ast::Node] = []
+    let mut i: int = 0
+    while i < n.kids.len() is
+        let st: ast::Node = n.kids[i]
+        out.push(st)
+        let t: string = owner_type(st, drops, ctors)
+        if t != "" is
+            let mut ok: bool = true
+            let mut j: int = i + 1
+            while ok && j < n.kids.len() is
+                if !uses_ok(n.kids[j], st.text) is ok = false end
+                j += 1
+            end
+            if ok is
+                count[0] += 1
+                out.push(drop_guard("{st.sl}_{st.so}_{count[0]}", st.text, st))
+            end
+        end
+        i += 1
+    end
+    n.kids = out
+end
+
+fn drop_trait() -> ast::Node is
+    let selfp: ast::Node = ast::nd("Param", "self", [ast::bn(false), ast::lf("Named", "Self")])
+    let m: ast::Node = ast::nd("Method", "drop", [ast::nd("Params", "", [selfp]), ast::nn(), ast::nn()])
+    return ast::nd("Trait", "Drop", [ast::nd("TypeParams", "", []), ast::nd("Methods", "", [m]), ast::bn(false)])
+end
+
+pub fn run(module: ast::Node, user: map::Set<string>) is
+    if module.kids.len() < 4 is return end
+    let items: [ast::Node] = module.kids[3].kids
+    let drops: map::Set<string> = map::Set::new()
+    let ctors: map::Map<string, string> = map::Map::new()
+    collect(items, drops, ctors)
+    if drops.len() == 0 is return end
+    let mut has_trait: bool = false
+    for it in items is
+        if it.tag == "Trait" && it.text == "Drop" is has_trait = true end
+    end
+    if !has_trait is
+        let mut with_trait: [ast::Node] = [drop_trait()]
+        for it in items is with_trait.push(it) end
+        module.kids[3].kids = with_trait
+    end
+    proc(module.kids[3], drops, ctors, [0])
+end
