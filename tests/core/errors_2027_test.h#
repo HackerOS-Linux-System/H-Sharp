@@ -1,5 +1,5 @@
-using "2027"
-use "std -> test" from "test"
+using: 2027
+get [std::test] from [*]
 
 ;; edition 2027: `expr?` on (T, err) results, `errdefer`, `defer` ordering, and the new `write` (no newline)
 fn div(a: int, b: int) -> (int, err) is
