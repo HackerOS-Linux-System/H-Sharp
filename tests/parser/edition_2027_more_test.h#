@@ -21,11 +21,11 @@ end
 
 #[test]
 fn test_errdefer_needs_an_err_function_and_no_closure() is
-    assert_rejected("using \"2027\"\nfn f() is\n    errdefer writeln(\"x\")\nend\n", "needs the enclosing function to return")
-    assert_rejected("using \"2027\"\nfn f() -> err is\n    let g = || is\n        errdefer writeln(\"x\")\n    end\n    return \"\"\nend\n", "inside a closure")
+    assert_rejected("using: 2027\nfn f() is\n    errdefer writeln(\"x\")\nend\n", "needs the enclosing function to return")
+    assert_rejected("using: 2027\nfn f() -> err is\n    let g = || is\n        errdefer writeln(\"x\")\n    end\n    return \"\"\nend\n", "inside a closure")
 end
 
 #[test]
 fn test_question_mark_needs_a_default_for_the_first_part() is
-    assert_rejected("using \"2027\"\nstruct P is\n    x: int\nend\nfn mk() -> (P, err) is\n    return (P { x: 1 }, \"\")\nend\nfn f() -> (P, err) is\n    let p = mk()?\n    return (p, \"\")\nend\n", "no default value")
+    assert_rejected("using: 2027\nstruct P is\n    x: int\nend\nfn mk() -> (P, err) is\n    return (P { x: 1 }, \"\")\nend\nfn f() -> (P, err) is\n    let p = mk()?\n    return (p, \"\")\nend\n", "no default value")
 end
