@@ -105,9 +105,12 @@ pub fn check_phase(module: ast::Node, source: string, file: string, opts: option
     end
     let lc: lifetimes::LifetimeChecker = lifetimes::new_checker()
     for e in lifetimes::check_module(lc, m0) is memory_safety::eprint("warning: " + lifetimes::error_text(e) + "\n") end
-    let findings: int = memory_safety::audit_module(m0, opts.strict_memory)
+    let audit: (int, int) = memory_safety::audit_module_ex(m0, opts.strict_memory, file)
+    let findings: int = audit.0
     if diags.len() > 0 is diagnostics::print_diagnostics(diags, source, file) end
     if opts.strict_memory && findings > 0 is return front_fail(false, options::strict_memory_error(findings)) end
+    ;; edition 2027: a use after a move (M001) in the entry file is an error, not a warning
+    if audit.1 > 0 && edition::stamped_year(m0) >= 2027 is return front_fail(false, options::moved_use_error(audit.1)) end
     if has_error(diags) is return front_fail(true, "") end
 
     ;; generic bounds are an edition-2027 feature: a 2026 entry file compiles exactly as before (and does not pay for this pass)
@@ -128,7 +131,7 @@ end
 ;; phase 2: optimise + generate C++ (the module has already passed phase 1)
 pub fn gen_phase(module: ast::Node, opts: options::CompileOptions) -> FrontOut is
     let m0: ast::Node = prepare(module, opts)
-    let mut m1: ast::Node = m0
+    let mut m1: ast::Node = ast::nn()
     ;; edition 2027 (entry file): one concrete copy per instantiation instead of C++ templates + hs::Any boxing
     if edition::stamped_year(m0) >= 2027 is
         let tc: checker::TypeChecker = checker::new_checker("")
@@ -140,6 +143,8 @@ pub fn gen_phase(module: ast::Node, opts: options::CompileOptions) -> FrontOut i
             for x in gie is gmsg = gmsg + x + "\n" end
             return front_fail(false, gmsg)
         end
+    else
+        m1 = m0
     end
     let m: ast::Node = optimize_pass(m1, opts)
     let o: cppgen::GenOut = cppgen::generate(m, opts.test_mode)
