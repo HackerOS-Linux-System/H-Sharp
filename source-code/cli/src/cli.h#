@@ -32,7 +32,7 @@ fn eprint(s: string) is
     fflush(f)
 end
 
-fn version() -> string is return "1.0.0" end
+fn version() -> string is return "1.1.0" end
 
 ;; ── terminal colours (the `colors` library through cli_style.h#; only on a terminal, never with NO_COLOR) ──
 fn color_on() -> bool is
@@ -195,9 +195,9 @@ fn latest_edition() -> string is return "2027" end
 fn default_edition_s() -> string is return "2026" end
 fn edition_summary(year: string) -> string is
     if year == "2027" is
-        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), native `use \"std -> posix\"`"
+        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), `get [...] from [...]` imports, `using: 2027`, native `get [std::posix]`"
     end
-    return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `@: mode`, hlib/bit/workspace imports"
+    return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `using \"2026\"`, `@: mode`, hlib/bit/workspace imports"
 end
 
 ;; Err(message) reproduces `Edition::parse`'s message + hints
@@ -211,13 +211,13 @@ fn edition_error(raw: string) -> string is
     end
     let supported: string = "supported editions: 2026, 2027"
     if !digits is
-        return "invalid edition `" + raw + "` in `using` declaration (expected a four-digit year, e.g. \"" + latest_edition() + "\")\n  hint: write it as `using \"" + latest_edition() + "\"`; " + supported
+        return "invalid edition `" + raw + "` in `using` declaration (expected a four-digit year, e.g. `using: " + latest_edition() + "`)\n  hint: write it as `using: " + latest_edition() + "`; " + supported
     end
     if t == "2026" || t == "2027" is return "" end
     if to_int(t) > to_int(latest_edition()) is
-        return "edition \"" + t + "\" is newer than this H# toolchain (v" + version() + ") understands\n  hint: upgrade H# (`hsharp --version` shows v" + version() + "), or change the file to `using \"" + latest_edition() + "\"`; this file was written for edition " + t + "; " + supported
+        return "edition \"" + t + "\" is newer than this H# toolchain (v" + version() + ") understands\n  hint: upgrade H# (`hsharp --version` shows v" + version() + "), or change the file to `using: " + latest_edition() + "`; this file was written for edition " + t + "; " + supported
     end
-    return "edition \"" + t + "\" is no longer supported by this H# toolchain (v" + version() + ")\n  hint: migrate the file to `using \"" + latest_edition() + "\"`; " + supported
+    return "edition \"" + t + "\" is no longer supported by this H# toolchain (v" + version() + ")\n  hint: migrate the file to `using: " + latest_edition() + "`; " + supported
 end
 
 ;; nearest directory (walking up from `start`) holding a Bit.hk / bit.hk; "" if none
@@ -362,7 +362,7 @@ fn cmd_editions(info: EditionInfo) is
     end
     out_line("")
     out_line("  " + bold("default for files without `using`:") + " " + cyan(info.edition) + "  " + dim("(from " + describe_source(info.source) + ")"))
-    out_line(dim("  pick one per file:      using \"2027\"  (or \"2026\")"))
+    out_line(dim("  pick one per file:      using: 2027  (or using \"2026\")"))
     out_line(dim("  pick one per run:       h# compile main.h# --edition 2027   (or HSHARP_EDITION=2027)"))
     out_line(dim("  pick one per project:   Bit.hk  [edition] -> edition => 2027   (needs lang => h#)"))
 end
@@ -452,7 +452,8 @@ fn cmd_fix(paths: [string], target: string, dry: bool, check: bool) -> int is
         n_kill += r.n_kill
         n_shell += r.n_shell_left
         let mut what: [string] = []
-        if r.using_changed is what.push("using \"2027\"") end
+        if r.using_changed is what.push("using: 2027") end
+        if r.n_imports > 0 is what.push("use→get ×" + to_string(r.n_imports)) end
         if r.n_println > 0 is what.push("println→writeln ×" + to_string(r.n_println)) end
         if r.n_write > 0 is what.push("write→writeln ×" + to_string(r.n_write)) end
         if r.n_kill > 0 is what.push("proc::shell kill→posix::kill ×" + to_string(r.n_kill)) end
@@ -475,7 +476,7 @@ fn cmd_fix(paths: [string], target: string, dry: bool, check: bool) -> int is
         out_line(dim("note: in edition 2026 `write` printed a newline and in 2027 it does not; the " + to_string(n_write) + " `write(...)` call(s) became `writeln(...)` so the output stays the same."))
     end
     if n_shell > 0 is
-        out_line(dim("note: " + to_string(n_shell) + " other `proc::shell(...)` call(s) were not rewritten; see `std -> posix` for native replacements."))
+        out_line(dim("note: " + to_string(n_shell) + " other `proc::shell(...)` call(s) were not rewritten; see `get [std::posix]` for native replacements."))
     end
     if changed > 0 && !dry && !check is out_line(dim("next: run `h# check` to confirm the project builds under edition 2027.")) end
     if check && changed > 0 is return 1 end
@@ -530,7 +531,7 @@ fn cmd_new(name: string, template: string) is
 
     let is_lib: bool = template == "lib"
     let mut bit: string = "[package]\n-> name        => " + name + "\n-> version     => 0.1.0\n-> lang        => h#\n\n"
-    bit += "! default edition for files without `using \"<year>\"` (only read for lang => h#)\n[edition]\n-> edition => 2027\n\n"
+    bit += "! default edition for files without `using: <year>` (only read for lang => h#)\n[edition]\n-> edition => 2027\n\n"
     bit += "[layout]\n-> src => src\n"
     if is_lib is bit += "-> hsharp-lib-entry => src/main.h#\n" end
     bit += "\n[build]\n-> link => static\n"
@@ -538,7 +539,7 @@ fn cmd_new(name: string, template: string) is
     let mut wasm_line: string = ""
     if template == "wasm" is wasm_line = "-> target  => wasm\n" end
     bit += "\n! what a bare `bit` / `bit build` does\n[default-build]\n-> profile => release\n-> emit    => " + (if is_lib is "hlib" else "bin" end) + "\n" + wasm_line + "\n"
-    bit += "! libraries: `bit add <name>` installs one and records it here;\n! use it in code with:  use \"bit -> <name>\"\n[dependencies]\n"
+    bit += "! libraries: `bit add <name>` installs one and records it here;\n! use it in code with:  get [bit::<name>]   (edition 2026: use \"bit -> <name>\")\n[dependencies]\n"
     if template == "wasm" is bit += "-> wasm => newest\n" end
     fs::write(name + "/Bit.hk", bit)
 
@@ -572,7 +573,7 @@ fn cmd_new(name: string, template: string) is
     end
     ;; every generated source states its edition right after the template's first line
     let nl: int = index_of(main_src, "\n")
-    main_src = main_src[0..nl] + "\nusing \"2027\"\n\n" + main_src[nl + 1..main_src.len()]
+    main_src = main_src[0..nl] + "\nusing: 2027\n\n" + main_src[nl + 1..main_src.len()]
     fs::write(name + "/src/main.h#", main_src)
     fs::write(name + "/README.md", readme)
     fs::write(name + "/tests/main_test.h#", test_src)
@@ -589,7 +590,7 @@ fn cmd_new(name: string, template: string) is
     out_line("    h# compile src/main.h#    # compile to native binary")
     out_line("    bit                       # build with bit (reads Bit.hk)")
     out_line("    bit check                 # syntax + type check")
-    out_line("    bit add <lib>             # add a library, then: use \"bit -> <lib>\"")
+    out_line("    bit add <lib>             # add a library, then: get [bit::<lib>]")
 end
 
 ;; ── lib inspect | verify | keygen | bind (hlib_cmd.rs) ───────────────────────────
@@ -704,7 +705,7 @@ fn cmd_bind(file: string, into: string) is
     end
     if generic_names.len() > 0 is
         stub += "\n// Generic exports (" + cli_join(generic_names, ", ") + ") cannot cross the C ABI, so they are not in the extern block above.\n"
-        stub += "// They are carried as AST in " + into + "/ast/" + m.name + ".ast.json; `use \"hlib -> " + m.name + "\"` expands them into your program automatically.\n"
+        stub += "// They are carried as AST in " + into + "/ast/" + m.name + ".ast.json; `get [hlib::" + m.name + "]` (edition 2026: `use \"hlib -> " + m.name + "\"`) expands them into your program automatically.\n"
     end
     let stub_path: string = into + "/" + m.name + "_hlib_bind.h#"
     fs::write(stub_path, stub)
@@ -1823,6 +1824,10 @@ fn cmd_compile_native(cmd: string, rest: [string], info: EditionInfo) -> int is
             if prog.len() > 0 is
                 prog.push(a)
             elsif a == "-q" || a == "--quiet" is quiet = true
+            elsif a == "--mem-stats" is env::set("HSHARP_MEM_STATS", "1")
+                elsif a == "--asan" is
+                env::set("HSHARP_ASAN", "1")
+                if env::get_or("ASAN_OPTIONS", "") == "" is env::set("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0") end
             elsif file != "" is
                 prog.push(a)
             elsif a == "--" is
@@ -1843,11 +1848,22 @@ fn cmd_compile_native(cmd: string, rest: [string], info: EditionInfo) -> int is
             print(cli_style::help(cli_help2::help_test()))
             return 0
         end
-        if rest.len() != 1 || starts_with(rest[0], "-") is
-            eprint("error: the following required arguments were not provided:\n  <FILE>\n\nUsage: h# test <FILE>\n\nFor more information, try '--help'.\n")
+        let mut tfile: string = ""
+        for a in rest is
+            if a == "--mem-stats" is env::set("HSHARP_MEM_STATS", "1")
+            elsif a == "--asan" is
+                env::set("HSHARP_ASAN", "1")
+                if env::get_or("ASAN_OPTIONS", "") == "" is env::set("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0") end
+            elsif starts_with(a, "-") || tfile != "" is
+                eprint("error: the following required arguments were not provided:\n  <FILE>\n\nUsage: h# test [--asan] [--mem-stats] <FILE>\n\nFor more information, try '--help'.\n")
+                return 2
+            else tfile = a end
+        end
+        if tfile == "" is
+            eprint("error: the following required arguments were not provided:\n  <FILE>\n\nUsage: h# test [--asan] [--mem-stats] <FILE>\n\nFor more information, try '--help'.\n")
             return 2
         end
-        return build_and_run(rest[0], [], true, false, year)
+        return build_and_run(tfile, [], true, false, year)
     end
     if has_help(rest) is
         print(cli_style::help(cli_help2::help_compile()))
@@ -1883,6 +1899,10 @@ fn cmd_compile_native(cmd: string, rest: [string], info: EditionInfo) -> int is
         elsif a == "--save-cpp" is ca.save_cpp = true
         elsif a == "--test-mode" is ca.test_mode = true
         elsif a == "--strict-memory" is ca.strict_memory = true
+        elsif a == "--mem-stats" is env::set("HSHARP_MEM_STATS", "1")
+        elsif a == "--asan" is
+            env::set("HSHARP_ASAN", "1")
+            if env::get_or("ASAN_OPTIONS", "") == "" is env::set("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0") end
         elsif a == "-v" || a == "--verbose" is ca.verbose = true
         elsif starts_with(a, "-") && a != "-" is return unexpected(a, "Usage: h# compile [OPTIONS] <FILE>")
         else ca.file = a end
