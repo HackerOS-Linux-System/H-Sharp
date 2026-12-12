@@ -1,8 +1,8 @@
-using "2027"
-use "std -> test" from "test"
-use "std -> tcp" from "tcp"
-use "std -> http" from "http"
-use "std -> net_http" from "nh"
+using: 2027
+get [std::test] from [*]
+get [std::tcp] from [*]
+get [std::http] from [*]
+get [std::net_http as nh] from [*]
 
 #[test]
 fn test_tcp_listen_accept_try_recv() is
