@@ -1,6 +1,6 @@
-using "2027"
-use "std -> test" from "test"
-use "std -> conc" from "conc"
+using: 2027
+get [std::test] from [*]
+get [std::conc] from [*]
 
 #[test]
 fn test_group_runs_tasks_and_channels_carry_values() is
