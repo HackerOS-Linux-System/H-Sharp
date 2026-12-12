@@ -1,5 +1,5 @@
-using "2027"
-use "std -> test" from "test"
+using: 2027
+get [std::test] from [*]
 
 mod rt_tpl_types
 mod rt_tpl_builtins
