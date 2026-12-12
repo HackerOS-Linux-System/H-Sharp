@@ -8,6 +8,7 @@ pub struct Report is
     pub n_shell_left: int    ;; other `proc::shell(..)` calls (nothing to rewrite automatically)
     pub using_changed: bool
     pub posix_added: bool
+    pub n_imports: int       ;; `use "..."` imports rewritten to `get [...] from [...]`
 end
 
 struct Edit is
@@ -54,6 +55,26 @@ fn import_alias(toks: [lexer::Token], module: string) -> string is
     return ""
 end
 
+;; is `<module>` imported with the 2027 form `get [std::<module>]` / `get [std::<module> as x]`? the name it is reachable under, "" when absent
+fn get_form_alias(toks: [lexer::Token], module: string) -> string is
+    let mut i: int = 0
+    while i + 1 < toks.len() is
+        if toks[i].kind == "ident" && toks[i].text == "get" && is_op(toks[i + 1], "[") is
+            let mut j: int = i + 2
+            while j < toks.len() && !is_op(toks[j], "]") is
+                if j + 2 < toks.len() && is_op(toks[j], "::") && is_word(toks[j + 1], module) is
+                    if is_word(toks[j + 2], "as") && j + 3 < toks.len() is return toks[j + 3].text end
+                    return module
+                end
+                j += 1
+            end
+            i = j
+        end
+        i += 1
+    end
+    return ""
+end
+
 fn signal_of(flag: string) -> string is
     if flag == "" || flag == "-15" || flag == "-TERM" || flag == "-SIGTERM" is return "SIGTERM" end
     if flag == "-9" || flag == "-KILL" || flag == "-SIGKILL" is return "SIGKILL" end
@@ -78,6 +99,57 @@ fn all_digits(s: string) -> bool is
     return true
 end
 
+
+;; `use "<path>" [from "<alias>"]` (edition 2026) -> `get [...] [from [...]]` (edition 2027); "" when the path has no 2027 form
+fn use_to_get(path: string, has_alias: bool, alias: string, dynamic: bool) -> string is
+    let parts: [string] = str_split(path, " -> ")
+    let head: string = __builtin_str_trim(parts[0])
+    let dyn: string = if dynamic is "dynamic " else "" end
+    if parts.len() >= 2 && (head == "std" || head == "core") is
+        let mut name: string = ""
+        let mut k: int = 1
+        while k < parts.len() is
+            if k > 1 is name += "::" end
+            name += __builtin_str_trim(parts[k])
+            k += 1
+        end
+        let last: string = __builtin_str_trim(parts[parts.len() - 1])
+        let mut as_part: string = ""
+        if has_alias && alias != last is as_part = " as " + alias end
+        return dyn + "get [" + head + "::" + name + as_part + "] from [*]"
+    end
+    if parts.len() == 2 && (head == "bit" || head == "hlib" || head == "python" || head == "github") is
+        let rest: string = __builtin_str_trim(parts[1])
+        let mut base: string = rest
+        let mut at: int = 0
+        while at < rest.len() is
+            if byte_at(rest, at) == 47 && head != "github" is
+                base = rest[0..at]
+                at = rest.len()
+            end
+            at += 1
+        end
+        let mut as_part2: string = ""
+        if has_alias && alias != base is as_part2 = " as " + alias end
+        return dyn + "get [" + head + "::" + rest + as_part2 + "]"
+    end
+    if parts.len() == 2 && head == "workspace" is
+        let member: string = __builtin_str_trim(parts[1])
+        if has_alias is
+            let ap: [string] = str_split(alias, " -> ")
+            if ap.len() == 2 is return "get [workspace::" + member + "] from [" + __builtin_str_trim(ap[0]) + "::" + __builtin_str_trim(ap[1]) + "]" end
+            return "get [workspace::" + member + "] from [" + __builtin_str_trim(alias) + "::*]"
+        end
+        return "get [workspace::" + member + "]"
+    end
+    if parts.len() == 1 && (path.len() > 11 && (path[0..11] == "github.com/" || path[0..11] == "gitlab.com/")) is
+        let mut as_part3: string = ""
+        if has_alias is as_part3 = " as " + alias end
+        return "get [github::" + path + as_part3 + "]"
+    end
+    return ""
+end
+
 ;; index of the `)` that closes the `(` at `open`, or -1
 fn close_paren(toks: [lexer::Token], open: int) -> int is
     let mut depth: int = 0
@@ -91,6 +163,10 @@ fn close_paren(toks: [lexer::Token], open: int) -> int is
         i += 1
     end
     return -1
+end
+
+fn line_start(src: string, at: int) -> bool is
+    return at == 0 || byte_at(src, at - 1) == 10
 end
 
 fn apply(src: string, edits: [Edit]) -> string is
@@ -127,13 +203,24 @@ end
 ;; project_2027: files without `using` already read as 2027 (Bit.hk `[edition]`), so `write` must not be rewritten
 pub fn migrate(src: string, project_2027: bool) -> Report is
     let toks: [lexer::Token] = lexer::tokenize(src)
-    let mut r: Report = Report { out: src, changed: false, skipped: "", n_println: 0, n_write: 0, n_kill: 0, n_shell_left: 0, using_changed: false, posix_added: false }
+    let mut r: Report = Report { out: src, changed: false, skipped: "", n_println: 0, n_write: 0, n_kill: 0, n_shell_left: 0, using_changed: false, posix_added: false, n_imports: 0 }
     let n: int = toks.len()
     ;; declared edition
+    let mut using_kw: int = -1
     let mut using_idx: int = -1
+    let mut using_colon: bool = false
     let mut i: int = 0
     while i + 1 < n && using_idx < 0 is
-        if is_word(toks[i], "using") && toks[i + 1].kind == "str" is using_idx = i + 1 end
+        if is_word(toks[i], "using") is
+            if toks[i + 1].kind == "str" || toks[i + 1].kind == "int" is
+                using_kw = i
+                using_idx = i + 1
+            elsif is_op(toks[i + 1], ":") && i + 2 < n && (toks[i + 2].kind == "str" || toks[i + 2].kind == "int") is
+                using_kw = i
+                using_idx = i + 2
+                using_colon = true
+            end
+        end
         i += 1
     end
     let mut file_year: int = if project_2027 is 2027 else 2026 end
@@ -150,6 +237,7 @@ pub fn migrate(src: string, project_2027: bool) -> Report is
     let user: [string] = user_fns(toks)
     let proc_alias: string = import_alias(toks, "process")
     let mut posix_alias: string = import_alias(toks, "posix")
+    if posix_alias == "" is posix_alias = get_form_alias(toks, "posix") end
     let mut need_posix: bool = false
     let mut edits: [Edit] = []
     i = 0
@@ -209,21 +297,48 @@ pub fn migrate(src: string, project_2027: bool) -> Report is
         end
         i += 1
     end
+    ;; top-level `use "..." [from "..."]` imports -> `get [...] [from [...]]` (edition 2027 has no `use`)
+    i = 0
+    while i + 1 < n is
+        let t2: lexer::Token = toks[i]
+        let after_dynamic: bool = i > 0 && is_word(toks[i - 1], "dynamic") && line_start(src, toks[i - 1].bs)
+        if t2.kind == "kw" && t2.text == "use" && (line_start(src, t2.bs) || after_dynamic) && toks[i + 1].kind == "str" is
+            let mut start_tok: int = i
+            let mut dynamic: bool = false
+            if after_dynamic is
+                start_tok = i - 1
+                dynamic = true
+            end
+            let mut last_tok: int = i + 1
+            let mut has_alias: bool = false
+            let mut alias: string = ""
+            if i + 3 < n && is_word(toks[i + 2], "from") && toks[i + 3].kind == "str" is
+                has_alias = true
+                alias = toks[i + 3].text
+                last_tok = i + 3
+            end
+            let g: string = use_to_get(toks[i + 1].text, has_alias, alias, dynamic)
+            if g != "" is
+                edits.push(Edit { a: toks[start_tok].bs, b: toks[last_tok].be, text: g })
+                r.n_imports += 1
+            end
+            i = last_tok
+        end
+        i += 1
+    end
     ;; using line + posix import
     let mut head: string = ""
     if using_idx >= 0 is
-        if from_2026 is
-            let ut: lexer::Token = toks[using_idx]
-            let quoted: bool = ut.be - ut.bs >= 2 && src[ut.bs..ut.bs + 1] == "\""
-            edits.push(Edit { a: ut.bs, b: ut.be, text: if quoted is "\"2027\"" else "2027" end })
+        if !using_colon is
+            edits.push(Edit { a: toks[using_kw].bs, b: toks[using_idx].be, text: "using: 2027" })
             r.using_changed = true
         end
     elsif from_2026 is
-        head = "using \"2027\"\n"
+        head = "using: 2027\n"
         r.using_changed = true
     end
-    if need_posix && import_alias(toks, "posix") == "" is
-        head = head + "use \"std -> posix\" from \"posix\"\n"
+    if need_posix && import_alias(toks, "posix") == "" && get_form_alias(toks, "posix") == "" is
+        head = head + "get [std::posix] from [*]\n"
         r.posix_added = true
     end
     if head != "" is
