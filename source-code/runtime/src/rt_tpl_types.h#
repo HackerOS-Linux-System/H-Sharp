@@ -1,5 +1,4 @@
-using "2027"
-
+using: 2027
 ;; rt_tpl_types — C++ template/type layer of the runtime, part 1: plain data types.
 ;;
 ;; These declarations are the source of truth for cpp/hsharp_rt.hpp: `tools/gen_rt_hpp.py` lowers every `#[lower(cpp)]` item here
