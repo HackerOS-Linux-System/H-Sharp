@@ -498,6 +498,8 @@ end
 pub struct Ctx is
     pub owned_structs: map::Set<string>
     pub fn_params: map::Map<string, string>
+    pub entry: string          ;; the entry file: its M001 findings are errors in edition 2027
+    pub moves: [int]           ;; moves[0] = number of M001 findings in `entry`
 end
 
 pub fn audit_fn(f: ast::Node, strict: bool, c: Ctx) -> int is
@@ -509,7 +511,10 @@ pub fn audit_fn(f: ast::Node, strict: bool, c: Ctx) -> int is
     a.owned_structs = c.owned_structs
     a.fn_params = c.fn_params
     fn_body(a, f)
-    for m in a.msgs is eprint(m + "\n") end
+    for m in a.msgs is
+        eprint(m + "\n")
+        if c.entry != "" && cg::has_prefix(m, "warning[M001]: " + c.entry + ":") is c.moves[0] += 1 end
+    end
     if safety is region_drop_audit(f) end
     if full is return a.msgs.len() end
     return 0
@@ -541,10 +546,16 @@ fn audit_item(it: ast::Node, strict: bool, c: Ctx) -> int is
     return n
 end
 
-pub fn audit_module(module: ast::Node, strict: bool) -> int is
-    let c: Ctx = Ctx { owned_structs: map::Set::new(), fn_params: map::Map::new() }
+;; (all findings that count for --strict-memory, M001 findings in `entry`)
+pub fn audit_module_ex(module: ast::Node, strict: bool, entry: string) -> (int, int) is
+    let c: Ctx = Ctx { owned_structs: map::Set::new(), fn_params: map::Map::new(), entry: entry, moves: [0] }
     collect_ctx(module.kids[3].kids, c)
     let mut total: int = 0
     for it in module.kids[3].kids is total += audit_item(it, strict, c) end
-    return total
+    return (total, c.moves[0])
+end
+
+pub fn audit_module(module: ast::Node, strict: bool) -> int is
+    let r: (int, int) = audit_module_ex(module, strict, "")
+    return r.0
 end
