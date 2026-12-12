@@ -1,0 +1,223 @@
+using: 2027
+get [std::test] from [*]
+
+;; Edition 2027 string lowering (parser/src/strings_lower.h#): results must be exactly what the plain code computes.
+
+fn accumulate(n: int) -> string is
+    let mut s: string = ""
+    let mut i: int = 0
+    while i < n is
+        s += "ab"
+        i += 1
+    end
+    return s
+end
+
+fn accumulate_assign(parts: [string]) -> string is
+    let mut s: string = "<"
+    for p in parts is
+        s = s + p + ","
+    end
+    return s + ">"
+end
+
+fn two_accumulators(n: int) -> string is
+    let mut a: string = ""
+    let mut b: string = "#"
+    let mut i: int = 0
+    while i < n is
+        a += "x"
+        b += "y"
+        i += 1
+    end
+    return a + "|" + b
+end
+
+fn nested_loops() -> string is
+    let mut s: string = ""
+    for i in [1, 2, 3] is
+        for j in [1, 2] is
+            s += to_string(i * 10 + j) + " "
+        end
+    end
+    return s
+end
+
+fn with_break_and_continue() -> string is
+    let mut s: string = ""
+    let mut i: int = 0
+    while true is
+        i += 1
+        if i == 2 is continue end
+        if i > 5 is break end
+        s += to_string(i)
+    end
+    return s
+end
+
+;; `s` is read inside the loop: the loop must stay as written
+fn read_in_loop() -> int is
+    let mut s: string = ""
+    let mut total: int = 0
+    let mut i: int = 0
+    while i < 4 is
+        s += "ab"
+        total += s.len()
+        i += 1
+    end
+    return total
+end
+
+;; the loop condition reads `s`
+fn read_in_condition() -> string is
+    let mut s: string = ""
+    while s.len() < 7 is
+        s += "xy"
+    end
+    return s
+end
+
+;; a closure captured `s` (by value, in every edition): the loop must stay as written, so the capture is still the empty string
+fn closure_sees_it() -> int is
+    let mut s: string = ""
+    let size = || -> int is return s.len() end
+    let mut i: int = 0
+    while i < 3 is
+        s += "abc"
+        i += 1
+    end
+    return size()
+end
+
+fn param_is_appended(prefix: string) -> string is
+    let mut p: string = prefix
+    for i in [1, 2, 3] is p += to_string(i) end
+    return p
+end
+
+fn empty_loop() -> string is
+    let mut s: string = "keep"
+    while false is s += "no" end
+    return s
+end
+
+fn integers_are_left_alone() -> int is
+    let mut n: int = 0
+    for i in [1, 2, 3] is n += i end
+    return n
+end
+
+fn chain(a: string, b: string) -> string is
+    return a + "-" + b + "-" + a + "-" + b + "-" + a + "-" + b + "-" + a
+end
+
+fn temp_is_freed(a: string) -> int is
+    let t: string = a + "-" + a
+    let mut hits: int = 0
+    if t.contains("-") is hits += 1 end
+    if t == "ab-ab" is hits += 1 end
+    return hits * 100 + t.len()
+end
+
+;; the temporary escapes by `return`: it must not be freed
+fn temp_escapes(a: string) -> string is
+    let t: string = a + "-" + a
+    return t
+end
+
+;; ... by being stored
+fn temp_is_stored(a: string) -> [string] is
+    let mut out: [string] = []
+    let t: string = a + "+" + a
+    out.push(t)
+    return out
+end
+
+;; ... by being aliased
+fn temp_is_aliased(a: string) -> string is
+    let t: string = a + "=" + a
+    let u: string = t
+    return u
+end
+
+;; ... by being captured
+fn temp_is_captured(a: string) -> string is
+    let t: string = a + "~" + a
+    let f = || -> string is return t end
+    return f()
+end
+
+fn temp_in_loop() -> int is
+    let mut total: int = 0
+    for w in ["a", "bb", "ccc"] is
+        let t: string = w + "-" + w
+        total += t.len()
+    end
+    return total
+end
+
+#[test]
+fn test_append_loop_result() is
+    test::assert_true(accumulate(5) == "ababababab")
+    test::assert_true(accumulate(0) == "")
+    test::assert_eq(accumulate(20000).len(), 40000)
+end
+
+#[test]
+fn test_append_by_assignment() is
+    test::assert_true(accumulate_assign(["a", "b", "c"]) == "<a,b,c,>")
+end
+
+#[test]
+fn test_two_accumulators_and_nesting() is
+    test::assert_true(two_accumulators(3) == "xxx|#yyy")
+    test::assert_true(nested_loops() == "11 12 21 22 31 32 ")
+end
+
+#[test]
+fn test_break_continue() is
+    test::assert_true(with_break_and_continue() == "1345")
+end
+
+#[test]
+fn test_loops_that_read_the_string_are_unchanged() is
+    test::assert_eq(read_in_loop(), 2 + 4 + 6 + 8)
+    test::assert_true(read_in_condition() == "xyxyxyxy")
+    test::assert_eq(closure_sees_it(), 0)
+end
+
+#[test]
+fn test_param_and_edge_cases() is
+    test::assert_true(param_is_appended("n") == "n123")
+    test::assert_true(empty_loop() == "keep")
+    test::assert_eq(integers_are_left_alone(), 6)
+end
+
+#[test]
+fn test_concat_chain_with_more_than_five_parts() is
+    test::assert_true(chain("a", "b") == "a-b-a-b-a-b-a")
+end
+
+#[test]
+fn test_temporaries() is
+    test::assert_eq(temp_is_freed("ab"), 205)
+    test::assert_true(temp_escapes("q") == "q-q")
+    test::assert_true(temp_is_stored("r")[0] == "r+r")
+    test::assert_true(temp_is_aliased("s") == "s=s")
+    test::assert_true(temp_is_captured("t") == "t~t")
+    test::assert_eq(temp_in_loop(), 3 + 5 + 7)
+end
+
+#[test]
+fn test_escaped_temporaries_survive_later_allocations() is
+    let a: string = temp_escapes("keep")
+    let b: [string] = temp_is_stored("keep")
+    let mut junk: [string] = []
+    let mut i: int = 0
+    while i < 200 is
+        junk.push("filler-" + to_string(i) + "-" + to_string(i * 7))
+        i += 1
+    end
+    test::assert_true(a == "keep-keep")
+    test::assert_true(b[0] == "keep+keep")
+end
