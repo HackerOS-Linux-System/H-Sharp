@@ -1,4 +1,4 @@
-using "2027"
+using: 2027
 ;; H# standard library — std -> posix                                        (edition 2027 and newer)
 ;;
 ;; Native POSIX syscalls, no `sh -c` in between: no process is forked just to send a signal or to take a lock file.
