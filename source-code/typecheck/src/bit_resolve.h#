@@ -1205,7 +1205,7 @@ pub struct EditionParse is
     pub hints: [string]
 end
 
-pub fn toolchain_version() -> string is return "1.0.0" end
+pub fn toolchain_version() -> string is return "1.1.0" end
 
 pub fn parse_edition(s: string) -> EditionParse is
     let t: string = str::trim(s)
@@ -1221,19 +1221,19 @@ pub fn parse_edition(s: string) -> EditionParse is
     let latest: string = "2026"
     if !four_digits is
         return EditionParse { ok: false, edition: "",
-            message: "invalid edition `" + s + "` in `using` declaration (expected a four-digit year, e.g. \"" + latest + "\")",
-            hints: ["write it as `using \"" + latest + "\"`", "supported editions: " + latest] }
+            message: "invalid edition `" + s + "` in `using` declaration (expected a four-digit year, e.g. `using: " + latest + "`)",
+            hints: ["write it as `using: " + latest + "`", "supported editions: " + latest] }
     end
     if year == 2026 is return EditionParse { ok: true, edition: "2026", message: "", hints: [] } end
     if year > 2026 is
         return EditionParse { ok: false, edition: "",
             message: "edition \"" + to_string(year) + "\" is newer than this H# toolchain (v" + toolchain_version() + ") understands",
-            hints: ["upgrade H# (`hsharp --version` shows v" + toolchain_version() + "), or change the file to `using \"" + latest + "\"`",
+            hints: ["upgrade H# (`hsharp --version` shows v" + toolchain_version() + "), or change the file to `using: " + latest + "`",
                     "this file was written for edition " + to_string(year), "supported editions: " + latest] }
     end
     return EditionParse { ok: false, edition: "",
         message: "edition \"" + to_string(year) + "\" is no longer supported by this H# toolchain (v" + toolchain_version() + ")",
-        hints: ["migrate the file to `using \"" + latest + "\"`", "supported editions: " + latest] }
+        hints: ["migrate the file to `using: " + latest + "`", "supported editions: " + latest] }
 end
 
 ;; Result<Option<Edition>, String>
