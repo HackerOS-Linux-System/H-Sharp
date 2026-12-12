@@ -1,0 +1,58 @@
+using: 2027
+
+;; edition 2027 memory: what the compiler does for you, and the library pieces for the rest
+;;   h# run --mem-stats examples/editions/memory-2027.h#      counts every allocation (2026 would leak 380 MiB here)
+;;   h# test --asan <file>                                     AddressSanitizer: use-after-free, overflows
+
+get [std::arenas] from [*]
+get [std::strview] from [*]
+
+struct Conn is
+    pub id: int
+end
+
+impl Conn : Drop is
+    fn drop(self) is
+        writeln("closed connection " + to_string(self.id))
+    end
+end
+
+;; `s += x` in a loop is compiled to a buffer; `a + b + c` is one allocation; a temporary that does not escape is freed
+fn banner(n: int) -> string is
+    let mut s: string = ""
+    let mut i: int = 0
+    while i < n is
+        s += "ab"
+        i += 1
+    end
+    let t: string = "[" + s + "]"
+    writeln("banner length " + to_string(t.len()))
+    return s
+end
+
+fn main() is
+    writeln(to_string(banner(20000).len()))
+
+    ;; Drop: closed when the block ends, in reverse order, also on early return
+    let a: Conn = Conn { id: 1 }
+    let b: Conn = Conn { id: 2 }
+    writeln("using " + to_string(a.id) + " and " + to_string(b.id))
+
+    ;; an arena: allocate a batch, forget it all at once
+    let pool = arenas::create(1 << 16)
+    pool.enter()
+    let mut i: int = 0
+    while i < 100 is
+        let c: Conn = Conn { id: 100 + i }
+        i += 1
+    end
+    pool.leave()
+    writeln("arena used " + to_string(pool.used()) + " bytes")
+    pool.reset()
+    pool.free()
+
+    ;; a view: parse without copying
+    let line = strview::of("  host : example.org  ")
+    let (k, v, ok) = line.split_once(58)
+    if ok is writeln(k.trim().to_string() + "=" + v.trim().to_string()) end
+end
