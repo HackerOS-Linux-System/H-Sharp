@@ -1,6 +1,6 @@
 [package]
 -> name        => hsharp-playground
--> version     => 1.0.0
+-> version     => 1.1.0
 -> description => In-browser H# playground — the H# parser + type checker compiled to WebAssembly (written in H#, built with `bit --target wasm`)
 -> license     => MPL-2.0
 -> lang        => h#
