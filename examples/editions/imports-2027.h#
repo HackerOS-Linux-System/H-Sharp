@@ -1,0 +1,41 @@
+using: 2027
+
+;; edition 2027 imports: `get [<what>] from [<which names>]`   (edition 2026 wrote `use "std -> strings" from "str"`)
+
+;; a whole module under another name:  str::trim(...)
+get [std::strings as str] from [*]
+
+;; several modules at once:  math::sqrt(...), fs::exists(...)
+get [std::{math, fs}] from [*]
+
+;; chosen names: callable bare (`upper`) or qualified (`s2::upper`), with an alias (`shout`)
+get [std::strbuf] from [strbuf::new as fresh]
+get [std::strings] from [strings::{upper, lower as quiet}]
+
+;; a list may span several lines
+get [
+    std::map,
+    std::json
+] from [
+    map::Set
+]
+
+;; a bit.io library: no `from` needed
+;; get [bit::colors]
+
+fn main() is
+    writeln(str::trim("  hello  "))
+    writeln(upper("hello"))
+    writeln(strings::upper("hello"))
+    writeln(quiet("HELLO"))
+
+    let mut sb = fresh()
+    sb.push("imports ")
+    sb.push("2027")
+    writeln(sb.build())
+
+    let mut seen: Set<string> = Set::new()
+    seen.add("a")
+    writeln(to_string(seen.has("a")))
+    writeln(to_string(math::sqrt(16.0)))
+end
