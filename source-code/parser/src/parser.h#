@@ -86,6 +86,11 @@ fn is_kw_at(p: Parser, off: int, k: string) -> bool is
     return t.kind == "kw" && t.text == k
 end
 
+fn is_ident_at(p: Parser, off: int, t: string) -> bool is
+    let c: lexer::Token = p_at(p, off)
+    return c.kind == "ident" && c.text == t
+end
+
 fn is_op_at(p: Parser, off: int, o: string) -> bool is
     let t: lexer::Token = p_at(p, off)
     return t.kind == "op" && t.text == o
@@ -120,9 +125,16 @@ fn at_ident_text(p: Parser, t: string) -> bool is
     return c.kind == "ident" && c.text == t
 end
 
+;; edition 2027 import: `get [std::tar] from [*]` — `get` is only a keyword here (an identifier everywhere else), i.e. when
+;; it is directly followed by `[` at the start of an import
+fn at_get_import(p: Parser) -> bool is
+    return at_ident_text(p, "get") && is_op_at(p, 1, "[")
+end
+
 fn at_use_import(p: Parser) -> bool is
     if at_kw(p, "use") is return true end
-    if at_ident_text(p, "dynamic") && is_kw_at(p, 1, "use") is return true end
+    if at_get_import(p) is return true end
+    if at_ident_text(p, "dynamic") && (is_kw_at(p, 1, "use") || (is_ident_at(p, 1, "get") && is_op_at(p, 2, "["))) is return true end
     return false
 end
 
@@ -563,8 +575,9 @@ fn parse_import(p: Parser) -> option::Result<ast::Node, error::ParseError> is
         dynamic = true
         p_adv(p)
     end
+    if at_get_import(p) is return parse_get_import(p, start, dynamic) end
     if dynamic && !at_kw(p, "use") is
-        return fail(perr(p, "expected `use` after `dynamic`", ["write: dynamic use \"bit -> libname\""]))
+        return fail(perr(p, "expected `use` or `get` after `dynamic`", ["write: dynamic get [bit::libname]   (edition 2027)   or   dynamic use \"bit -> libname\"   (edition 2026)"]))
     end
     p_adv(p)
     let mut path_tok: string = ""
@@ -609,6 +622,254 @@ fn parse_import(p: Parser) -> option::Result<ast::Node, error::ParseError> is
     for x in k.kids is ks.push(x) end
     ks.push(opt_s(has_alias, alias))
     return ok(spn(nd("Import", k.text, ks), span))
+end
+
+
+;; ── edition 2027 imports: `get [<what>] from [<which names>]` ─────────────────────────────────────────────────────────────
+;;   get [std::tar] from [*]                                       the whole module, called as `tar::extract(...)`
+;;   get [std::tar] from [tar::{extract, create}]                  chosen names — callable as `extract(...)` AND `tar::extract(...)`
+;;   get [std::{tar, io, fs}] from [*]                             several modules at once
+;;   get [std::tar] from [tar::extract as unpack]                  a chosen name under another name
+;;   get [std::strings as str] from [*]                            the module under another name (`str::trim(...)`)
+;;   get [bit::colors]                                             a bit.io library (`from` is optional)
+;;   get [bit::colors/1.1]  /  get [hlib::name]  /  get [python::numpy]  /  get [workspace::parser] from [lib::*]
+;; The result is the same `Import` nodes as the 2026 `use "…"` form (so the rest of the toolchain is unchanged), plus one
+;; `Pick` node per chosen name (a bare name -> `<namespace>::<name>`, lowered by `edition::lower_module`).
+pub struct GetMod is
+    pub head:  string
+    pub rest:  string
+    pub alias: string
+end
+
+pub struct GetFrom is
+    pub ns:    string
+    pub all:   bool
+    pub item:  string
+    pub alias: string
+end
+
+;; the text of a name inside `get [...]`: every token up to `,` `]` `}` `as` or the end of the line (`progress-bar`, `lib/1.1`)
+fn get_name_text(p: Parser) -> string is
+    let mut s: string = ""
+    while !at_eof(p) && !at_nl(p) && !at_op(p, ",") && !at_op(p, "]") && !at_op(p, "}") && !at_kw(p, "as") is
+        s += p_cur(p).text
+        p_adv(p)
+    end
+    return s
+end
+
+fn get_alias(p: Parser, out: [string]) -> option::Result<ast::Node, error::ParseError> is
+    if at_kw(p, "as") is
+        p_adv(p)
+        let a: string = attr_name(p)
+        if a == "" is return fail(perr(p, "expected a name after `as`", ["write: as <name>"])) end
+        out.push(a)
+    end
+    return ok(ast::nn())
+end
+
+fn parse_get_mods(p: Parser, mods: [GetMod]) -> option::Result<ast::Node, error::ParseError> is
+    p_adv(p)
+    skip_nl(p)
+    while !at_op(p, "]") && !at_eof(p) is
+        skip_nl(p)
+        if at_op(p, "]") is break end
+        let head: string = attr_name(p)
+        if head == "" is return fail(perr(p, "expected a source in `get [...]`", ["write: get [std::tar]  or  get [bit::colors]"])) end
+        if !at_op(p, "::") is return fail(perr(p, "expected `::` after `{head}` in `get [...]`", ["write: get [{head}::name]"])) end
+        p_adv(p)
+        if at_op(p, "{") is
+            p_adv(p)
+            skip_nl(p)
+            while !at_op(p, "}") && !at_eof(p) is
+                skip_nl(p)
+                if at_op(p, "}") is break end
+                let rest: string = get_name_text(p)
+                if rest == "" is return fail(perr(p, "expected a module name inside `{{...}}`", ["write: get [std::{{tar, io, fs}}]"])) end
+                let mut al: [string] = []
+                get_alias(p, al)?
+                let mut a: string = ""
+                if al.len() > 0 is a = al[0] end
+                mods.push(GetMod { head: head, rest: rest, alias: a })
+                if at_op(p, ",") is p_adv(p) end
+                skip_nl(p)
+            end
+            p_expect_op(p, "}")?
+        else
+            let rest2: string = get_name_text(p)
+            if rest2 == "" is return fail(perr(p, "expected a name after `{head}::`", ["write: get [{head}::name]"])) end
+            let mut al2: [string] = []
+            get_alias(p, al2)?
+            let mut a2: string = ""
+            if al2.len() > 0 is a2 = al2[0] end
+            mods.push(GetMod { head: head, rest: rest2, alias: a2 })
+        end
+        if at_op(p, ",") is p_adv(p) end
+        skip_nl(p)
+    end
+    p_expect_op(p, "]")?
+    return ok(ast::nn())
+end
+
+fn parse_get_from(p: Parser, froms: [GetFrom]) -> option::Result<ast::Node, error::ParseError> is
+    p_adv(p)
+    skip_nl(p)
+    while !at_op(p, "]") && !at_eof(p) is
+        skip_nl(p)
+        if at_op(p, "]") is break end
+        if at_op(p, "*") is
+            p_adv(p)
+            froms.push(GetFrom { ns: "", all: true, item: "*", alias: "" })
+        else
+            let ns: string = attr_name(p)
+            if ns == "" is return fail(perr(p, "expected `*` or `module::name` in `from [...]`", ["write: from [*]  or  from [tar::extract]  or  from [tar::{{extract, create}}]"])) end
+            if !at_op(p, "::") is return fail(perr(p, "expected `::` after `{ns}` in `from [...]`", ["write: from [{ns}::name]"])) end
+            p_adv(p)
+            if at_op(p, "*") is
+                p_adv(p)
+                froms.push(GetFrom { ns: ns, all: true, item: "*", alias: "" })
+            elsif at_op(p, "{") is
+                p_adv(p)
+                skip_nl(p)
+                while !at_op(p, "}") && !at_eof(p) is
+                    skip_nl(p)
+                    if at_op(p, "}") is break end
+                    let it: string = attr_name(p)
+                    if it == "" is return fail(perr(p, "expected a name inside `{{...}}`", ["write: from [{ns}::{{extract, create}}]"])) end
+                    let mut al: [string] = []
+                    get_alias(p, al)?
+                    let mut a: string = ""
+                    if al.len() > 0 is a = al[0] end
+                    froms.push(GetFrom { ns: ns, all: false, item: it, alias: a })
+                    if at_op(p, ",") is p_adv(p) end
+                    skip_nl(p)
+                end
+                p_expect_op(p, "}")?
+            else
+                let it2: string = attr_name(p)
+                if it2 == "" is return fail(perr(p, "expected a name after `{ns}::`", ["write: from [{ns}::name]"])) end
+                let mut al2: [string] = []
+                get_alias(p, al2)?
+                let mut a2: string = ""
+                if al2.len() > 0 is a2 = al2[0] end
+                froms.push(GetFrom { ns: ns, all: false, item: it2, alias: a2 })
+            end
+        end
+        if at_op(p, ",") is p_adv(p) end
+        skip_nl(p)
+    end
+    p_expect_op(p, "]")?
+    return ok(ast::nn())
+end
+
+;; the name a module is reachable under without an alias: the last path segment (`std::net_http` -> `net_http`, `bit::lib/1.1` -> `lib`)
+fn get_last_name(m: GetMod) -> string is
+    if m.head == "std" || m.head == "core" is
+        let parts: [string] = split_all(m.rest, "::")
+        return parts[parts.len() - 1]
+    end
+    let i: int = find_from(m.rest, "/", 0)
+    if m.head == "github" is
+        let segs: [string] = split_all(m.rest, "/")
+        return segs[segs.len() - 1]
+    end
+    if i >= 0 is return m.rest[0..i] end
+    return m.rest
+end
+
+fn get_use_path(m: GetMod) -> string is
+    if m.head == "std" || m.head == "core" is
+        let mut out: string = m.head
+        for part in split_all(m.rest, "::") is out += " -> " + part end
+        return out
+    end
+    return m.head + " -> " + m.rest
+end
+
+fn parse_get_import(p: Parser, start: ast::Sp, dynamic: bool) -> option::Result<ast::Node, error::ParseError> is
+    let mut mods: [GetMod] = []
+    let mut froms: [GetFrom] = []
+    p_adv(p)
+    parse_get_mods(p, mods)?
+    let mut has_from: bool = false
+    if at_kw(p, "from") is
+        p_adv(p)
+        if !at_op(p, "[") is return fail(perr(p, "expected `[` after `from`", ["write: get [std::tar] from [*]"])) end
+        parse_get_from(p, froms)?
+        has_from = true
+    end
+    let span: ast::Sp = mrg(start, cur_sp(p))
+    if mods.len() == 0 is return fail(err_at(p, "Custom", span, "`get [...]` names nothing", ["write: get [std::tar] from [*]"])) end
+    let mut kids: [ast::Node] = []
+    let mut used: [bool] = []
+    for f in froms is used.push(f.ns == "") end
+    for m in mods is
+        if dynamic && m.head != "bit" is
+            return fail(err_at(p, "Custom", span, "`dynamic get [{m.head}::{m.rest}]` is not allowed", ["std and core are always statically linked into the compiler", "only `bit::libname` imports may be dynamic"]))
+        end
+        let last: string = get_last_name(m)
+        let mut ns: string = last
+        if m.alias != "" is ns = m.alias end
+        if m.head == "workspace" is
+            let wpath: string = "workspace -> " + m.rest
+            let mut found: bool = false
+            let mut fi: int = 0
+            while fi < froms.len() is
+                let f: GetFrom = froms[fi]
+                if f.ns != "" is
+                    used[fi] = true
+                    let mut item: string = "*"
+                    if !f.all is item = f.item end
+                    let wk: ast::Node = parse_use_path(wpath, true, f.ns + " -> " + item, false)
+                    let mut wks: [ast::Node] = []
+                    for x in wk.kids is wks.push(x) end
+                    wks.push(opt_s(true, f.ns + " -> " + item))
+                    kids.push(spn(nd("Import", wk.text, wks), span))
+                    found = true
+                end
+                fi += 1
+            end
+            if !found is
+                let wk0: ast::Node = parse_use_path(wpath, false, "", false)
+                let mut wks0: [ast::Node] = []
+                for x in wk0.kids is wks0.push(x) end
+                wks0.push(opt_s(false, ""))
+                kids.push(spn(nd("Import", wk0.text, wks0), span))
+            end
+            continue
+        end
+        let has_alias: bool = m.alias != ""
+        let k: ast::Node = parse_use_path(get_use_path(m), has_alias, m.alias, dynamic)
+        if k.tag == "None" is
+            return fail(err_at(p, "Custom", span, "cannot parse `get [{m.head}::{m.rest}]`", ["valid forms: get [std::module], get [bit::lib], get [bit::lib/1.1], get [hlib::lib], get [python::lib], get [workspace::member] from [lib::*]"]))
+        end
+        let mut ks: [ast::Node] = []
+        for x in k.kids is ks.push(x) end
+        ks.push(opt_s(has_alias, m.alias))
+        kids.push(spn(nd("Import", k.text, ks), span))
+        let mut fj: int = 0
+        while fj < froms.len() is
+            let f2: GetFrom = froms[fj]
+            if f2.ns != "" && (f2.ns == last || f2.ns == m.alias) is
+                used[fj] = true
+                if !f2.all is
+                    let mut bare: string = f2.item
+                    if f2.alias != "" is bare = f2.alias end
+                    kids.push(nd("Pick", bare, [ast::sn(ns), ast::sn(f2.item)]))
+                end
+            end
+            fj += 1
+        end
+    end
+    let mut fk: int = 0
+    while fk < froms.len() is
+        if !used[fk] is
+            let bad: string = froms[fk].ns
+            return fail(err_at(p, "Custom", span, "`from [{bad}::…]` names a module that is not in `get [...]`", ["name the module in `get [...]` first, e.g. get [std::{bad}] from [{bad}::name]"]))
+        end
+        fk += 1
+    end
+    return ok(spn(nd("ImportGroup", "", kids), span))
 end
 
 ;; ── attributes / memory modes ─────────────────────────────────────────────────
@@ -2469,6 +2730,22 @@ fn parse_interpolated_string(p: Parser, raw: string, span: ast::Sp) -> ast::Node
     return spn(nd("Interp", "", parts), span)
 end
 
+;; `get [...]` yields an `ImportGroup` (several `Import`s and the `Pick`s); a `use "..."` yields one `Import`
+fn absorb_import(im: ast::Node, imports: [ast::Node], picks: [ast::Node], gets: [ast::Node]) is
+    if im.tag == "ImportGroup" is
+        for k in im.kids is
+            if k.tag == "Pick" is
+                picks.push(k)
+            else
+                imports.push(k)
+                gets.push(spn(lf("GetImport", ""), sp_of(k)))
+            end
+        end
+        return
+    end
+    imports.push(im)
+end
+
 ;; ── module ────────────────────────────────────────────────────────────────────
 ;; Module(Edition[span], FileMem, Imports, Items)
 pub fn parse_module(p: Parser) -> ast::Node is
@@ -2478,6 +2755,9 @@ pub fn parse_module(p: Parser) -> ast::Node is
     let mut has_edition: bool = false
     let mut edition_span: ast::Sp = cur_sp(p)
     let mut using_seen: bool = false
+    let mut using_form: string = ""
+    let mut gets: [ast::Node] = []
+    let mut picks: [ast::Node] = []
     let mut item_seen: bool = false
     let mut file_mem: string = ""
     skip_nl(p)
@@ -2521,6 +2801,11 @@ pub fn parse_module(p: Parser) -> ast::Node is
             p_adv(p)
             let mut has_payload: bool = false
             let mut text: string = ""
+            let mut form: string = "string"
+            if at_op(p, ":") is
+                form = "colon"
+                p_adv(p)
+            end
             let sp: ast::Sp = cur_sp(p)
             if at_kind(p, "str") is
                 text = p_cur(p).text
@@ -2532,7 +2817,7 @@ pub fn parse_module(p: Parser) -> ast::Node is
                 p_adv(p)
             end
             if !has_payload is
-                report(p, err_at(p, "Custom", using_span, "`using` must be followed by an edition", ["write it as `using \"2026\"`"]))
+                report(p, err_at(p, "Custom", using_span, "`using` must be followed by an edition", ["write it as `using: 2027` (edition 2027) or `using \"2026\"` (edition 2026)"]))
             else
                 let full: ast::Sp = mrg(using_span, sp)
                 if using_seen is
@@ -2544,6 +2829,7 @@ pub fn parse_module(p: Parser) -> ast::Node is
                     if r.ok is
                         edition = "{r.year}"
                         has_edition = true
+                        using_form = form
                         edition_span = full
                     else
                         report(p, err_at(p, "Custom", sp, edition::edition_error_message(r.err), edition::edition_error_hints(r.err)))
@@ -2562,7 +2848,7 @@ pub fn parse_module(p: Parser) -> ast::Node is
                 let ion: bool = cfg_on(p, iattrs)
                 match parse_import(p) is
                     option::Result::Ok(im) => is
-                        if ion is imports.push(im) end
+                        if ion is absorb_import(im, imports, picks, gets) end
                     end
                     option::Result::Err(em) => is
                         report(p, em)
@@ -2575,7 +2861,7 @@ pub fn parse_module(p: Parser) -> ast::Node is
         end
         if at_use_import(p) is
             match parse_import(p) is
-                option::Result::Ok(im) => is imports.push(im) end
+                option::Result::Ok(im) => is absorb_import(im, imports, picks, gets) end
                 option::Result::Err(em) => is
                     report(p, em)
                     recover(p)
@@ -2596,5 +2882,10 @@ pub fn parse_module(p: Parser) -> ast::Node is
     end
     let mut ed: ast::Node = lf("Edition", edition)
     if has_edition is ed = spn(ed, edition_span) end
+    ;; what the edition gate (`edition::check_features`) and the lowering (`edition::lower_module`) need to know about the
+    ;; syntax the file was written in: the form of its `using`, which imports were `get [...]`, which names they picked
+    if using_form != "" is ed.kids.push(lf("Form", using_form)) end
+    for g in gets is ed.kids.push(g) end
+    for pk in picks is ed.kids.push(pk) end
     return nd("Module", "", [ed, lf("FileMem", file_mem), nd("Imports", "", imports), nd("Items", "", items)])
 end
