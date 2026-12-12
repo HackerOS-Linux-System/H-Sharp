@@ -111,7 +111,7 @@ end
 ;; `h# targets` output
 pub fn targets_text() -> string is
     let names: [string] = all_named()
-    let mut out: string = "  H# v1.0.0  (editions 2026, 2027; default edition 2026)\n\nAvailable cross-compilation targets:\n\n"
+    let mut out: string = "  H# v1.1.0  (editions 2026, 2027; default edition 2026)\n\nAvailable cross-compilation targets:\n\n"
     let mut i: int = 0
     while i + 1 < names.len() is
         let name: string = names[i]
