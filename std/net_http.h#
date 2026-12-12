@@ -1,7 +1,7 @@
-using "2027"
+using: 2027
 ;; H# standard library — std -> net_http                                   (HTTP client + a small HTTP/1.1 server)
-use "std -> http" from "http"
-use "std -> tcp" from "tcp"
+get [std::http] from [*]
+get [std::tcp] from [*]
 
 ;; ── client ───────────────────────────────────────────────────────────────────
 ;; `http://` and `https://` (system OpenSSL, certificate and host verified — see `std -> http` for tls_ca / tls_insecure).
