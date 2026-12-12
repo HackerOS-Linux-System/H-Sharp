@@ -91,4 +91,8 @@ pub fn strict_memory_error(n: int) -> string is
     return "--strict-memory: " + to_string(n) + " memory-safety warning(s) treated as errors"
 end
 
+pub fn moved_use_error(n: int) -> string is
+    return "edition 2027: " + to_string(n) + " use-after-move error(s) [M001] in this file — a value that was moved cannot be used again; clone it first, or declare `using \"2026\"` to keep these as warnings"
+end
+
 pub fn codegen_error(e: string) -> string is return "codegen: " + e end
