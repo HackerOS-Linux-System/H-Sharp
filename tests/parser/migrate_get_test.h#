@@ -1,0 +1,43 @@
+use "std -> test" from "test"
+use "workspace -> parser" from "lib -> *"
+
+;; `h# fix --edition 2027` — `using "2026"` / `use "..." from "..."` become `using: 2027` / `get [...] from [...]`.
+
+fn fixed(src: string) -> string is
+    let r: migrate::Report = migrate::migrate(src, false)
+    return r.out
+end
+
+#[test]
+fn test_using_and_std_imports() is
+    let out: string = fixed("using \"2026\"\nuse \"std -> tar\" from \"tar\"\nuse \"std -> strings\" from \"str\"\nfn main() is\nend\n")
+    test::assert_true(out.contains("using: 2027\n"))
+    test::assert_true(out.contains("get [std::tar] from [*]\n"))
+    test::assert_true(out.contains("get [std::strings as str] from [*]\n"))
+    test::assert_true(!out.contains("use \""))
+end
+
+#[test]
+fn test_bit_and_workspace_imports() is
+    let out: string = fixed("use \"bit -> colors\"\nuse \"bit -> progress-bar\" from \"pb\"\nuse \"bit -> colors/1.1\" from \"c\"\ndynamic use \"bit -> nidus\"\nuse \"workspace -> parser\" from \"lib -> *\"\nfn main() is\nend\n")
+    test::assert_true(out.contains("get [bit::colors]\n"))
+    test::assert_true(out.contains("get [bit::progress-bar as pb]\n"))
+    test::assert_true(out.contains("get [bit::colors/1.1 as c]\n"))
+    test::assert_true(out.contains("dynamic get [bit::nidus]\n"))
+    test::assert_true(out.contains("get [workspace::parser] from [lib::*]\n"))
+end
+
+#[test]
+fn test_old_style_2027_file_is_converted_too() is
+    let out: string = fixed("using \"2027\"\nuse \"std -> posix\" from \"posix\"\nfn main() is\n    writeln(\"x\")\nend\n")
+    test::assert_true(out.contains("using: 2027\n"))
+    test::assert_true(out.contains("get [std::posix] from [*]\n"))
+end
+
+#[test]
+fn test_migrated_source_is_valid_2027_and_idempotent() is
+    let once: string = fixed("using \"2026\"\nuse \"std -> strings\" from \"str\"\nfn main() is\n    println(str::trim(\" a \"))\nend\n")
+    let r: parser::ParseResult = parser::parse(once, "t.h#")
+    test::assert_true(!parser::has_errors(r))
+    test::assert_true(fixed(once) == once)
+end
