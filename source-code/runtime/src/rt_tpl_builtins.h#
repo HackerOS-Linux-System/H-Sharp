@@ -1,5 +1,4 @@
-using "2027"
-
+using: 2027
 mod rt_abi
 mod rt_abi_arrays
 
