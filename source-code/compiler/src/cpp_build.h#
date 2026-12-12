@@ -520,6 +520,29 @@ fn link_wasm(inp: BuildInput, o: options::CompileOptions, tc: Toolchain, main_o:
     return run(tc.cxx, l, "linking with emcc")
 end
 
+
+;; ── `--mem-stats` / `--asan` (HSHARP_MEM_STATS=1 / HSHARP_ASAN=1) ─────────────────────────────────────────────────────────
+;; --mem-stats wraps malloc/calloc/realloc/free at link time (static link: the runtime, strdup and operator new included) and
+;; prints allocation counts, the peak and what is still live when the program exits.  --asan builds with AddressSanitizer
+;; (use-after-free, overflows; leak reports stay off unless ASAN_OPTIONS asks for them) and links dynamically.
+fn memstats_source() -> string is
+    return "// H# --mem-stats: counts every malloc/calloc/realloc/free of the program (the runtime, strdup and operator new included —\n// the link wraps the allocator) and prints a summary to stderr when the process exits.\n#include <cstdio>\n#include <cstdlib>\n#include <cstddef>\n#include <atomic>\n#include <malloc.h>\nextern \"C\" {{\nvoid* __real_malloc(size_t n);\nvoid* __real_calloc(size_t a, size_t b);\nvoid* __real_realloc(void* p, size_t n);\nvoid  __real_free(void* p);\n}}\nnamespace {{\nstd::atomic<long long> n_alloc{{0}}, n_free{{0}}, total{{0}}, live{{0}}, peak{{0}}, live_blocks{{0}};\ninline void added(void* p) {{\n    if (!p) return;\n    long long sz = (long long)malloc_usable_size(p);\n    n_alloc++; total += sz; live_blocks++;\n    long long now = (live += sz);\n    long long pk = peak.load();\n    while (now > pk && !peak.compare_exchange_weak(pk, now)) {{}}\n}}\ninline void removed(void* p) {{\n    if (!p) return;\n    n_free++; live_blocks--; live -= (long long)malloc_usable_size(p);\n}}\nvoid human(long long b, char* out, size_t cap) {{\n    if (b >= (1LL << 30)) snprintf(out, cap, \"%.2f GiB\", (double)b / (double)(1LL << 30));\n    else if (b >= (1LL << 20)) snprintf(out, cap, \"%.2f MiB\", (double)b / (double)(1LL << 20));\n    else if (b >= (1LL << 10)) snprintf(out, cap, \"%.1f KiB\", (double)b / (double)(1LL << 10));\n    else snprintf(out, cap, \"%lld B\", b);\n}}\n}}\nextern \"C\" {{\nvoid* __wrap_malloc(size_t n) {{ void* p = __real_malloc(n); added(p); return p; }}\nvoid* __wrap_calloc(size_t a, size_t b) {{ void* p = __real_calloc(a, b); added(p); return p; }}\nvoid* __wrap_realloc(void* q, size_t n) {{\n    if (q) removed(q);\n    void* p = __real_realloc(q, n);\n    if (p) added(p); else if (q && n) added(q);\n    return p;\n}}\nvoid __wrap_free(void* p) {{ removed(p); __real_free(p); }}\n}}\n__attribute__((destructor)) static void hs_mem_report() {{\n    char a[32], b[32], c[32];\n    human(total.load(), a, sizeof a); human(peak.load(), b, sizeof b); human(live.load(), c, sizeof c);\n    fprintf(stderr, \"\\n-- mem-stats ------------------------------------------------\\n\");\n    fprintf(stderr, \"  allocations      %lld   (%s in total)\\n\", n_alloc.load(), a);\n    fprintf(stderr, \"  frees            %lld\\n\", n_free.load());\n    fprintf(stderr, \"  peak live        %s\\n\", b);\n    fprintf(stderr, \"  still live       %lld blocks, %s\\n\", live_blocks.load(), c);\n    if (live_blocks.load() > 1000)\n        fprintf(stderr, \"  note: the default memory mode never frees strings; edition 2027 frees provable temporaries\\n\"\n                        \"        and compiles `s += x` loops into a buffer (see `using: 2027`).\\n\");\n    fprintf(stderr, \"-------------------------------------------------------------\\n\");\n}}\n"
+end
+
+fn memstats_wrap_flags() -> [string] is
+    return ["-Wl,--wrap=malloc", "-Wl,--wrap=calloc", "-Wl,--wrap=realloc", "-Wl,--wrap=free"]
+end
+
+;; compiles the counter object; "" on success
+fn build_memstats(tc: Toolchain, work: string) -> string is
+    let src: string = work + "/hs_memstats.cpp"
+    fs::write(src, memstats_source())
+    let mut a: [string] = []
+    for e in tc.extra is a.push(e) end
+    for x in ["-O1", "-w", "-c", src, "-o", work + "/hs_memstats.o"] is a.push(x) end
+    return run(tc.cxx, a, "compiling the --mem-stats counters")
+end
+
 ;; returns "" on success, otherwise the error text (Toolchain error in the Rust version)
 pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
     let rp: string = runtime_problem()
@@ -542,6 +565,9 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
     if !tc.ok is return tc.err end
     let mut stem: string = file_stem_of(o.output)
     if stem == "" is stem = "program" end
+    let asan: bool = env::get_or("HSHARP_ASAN", "") == "1" && o.target.os == "linux" && !target::is_wasm(o.target)
+    let mstats: bool = !asan && env::get_or("HSHARP_MEM_STATS", "") == "1" && o.target.os == "linux" && !target::is_wasm(o.target)
+    let use_static: bool = o.static_link && !asan
     let hpp: string = rt_hpp()
     let work: string = cache_root() + "/" + stem + "-" + hex8(hash_str([inp.cpp, hpp, o.target.llvm_triple]))
     write_headers(work)
@@ -563,6 +589,11 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
     if !wasm is cargs.push("-fPIC") end
     for f in ["-std=gnu++17", "-I" + work, opt_flag(o), "-w", "-fwrapv", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections", "-c"] is cargs.push(f) end
     if o.debug_info is cargs.push("-g") end
+    if asan is
+        cargs.push("-fsanitize=address")
+        cargs.push("-fno-omit-frame-pointer")
+        cargs.push("-g")
+    end
     if inp.strict_memory is cargs.push("-DHSH_STRICT_MEMORY") end
     cargs.push(cpp_path)
     cargs.push("-o")
@@ -580,7 +611,15 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
     elsif o.target.os == "macos" is linux_libs = ["-lm"] end
     let lf: ffi_linker::LinkFlags = inp.link
     if !o.static_link && !wasm is ffi_linker::resolve_missing_static_libs(lf) end
-    let ext_args: [string] = ffi_linker::to_cc_args_ex(lf, o.static_link)
+    let ext_args: [string] = ffi_linker::to_cc_args_ex(lf, use_static)
+    let mut diag_args: [string] = []
+    if asan is diag_args.push("-fsanitize=address") end
+    if mstats is
+        let me: string = build_memstats(tc, work)
+        if me != "" is return me end
+        diag_args.push(work + "/hs_memstats.o")
+        for w in memstats_wrap_flags() is diag_args.push(w) end
+    end
     let mut result: string = ""
     if wasm && o.output_kind == "Binary" && inp.has_main is
         ;; x.js + x.wasm (or x.html / a standalone x.wasm), linked by em++
@@ -622,6 +661,7 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
         for e in tc.extra is l.push(e) end
         l.push(main_o)
         for ob in ro.objs is l.push(ob) end
+        for x in diag_args is l.push(x) end
         l.push("-o")
         l.push(out)
         if on_linux is l.push("-no-pie") end
@@ -632,19 +672,20 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
         for a in rt_link_flags(o.target) is l.push(a) end
         if o.optimize is
             l.push("-O2")
-            if env::get_or("HSHARP_KEEP_SYMBOLS", "") != "1" && o.target.os == "linux" is l.push("-s") end
+            if env::get_or("HSHARP_KEEP_SYMBOLS", "") != "1" && o.target.os == "linux" && !asan is l.push("-s") end
         end
-        if o.static_link is l.push("-static") end
+        if use_static is l.push("-static") end
         let mut first: string = run(tc.cxx, l, "linking")
         if first != "" && sqlite_missing_from_link(first, l) is
             l.push("-lsqlite3")
             first = run(tc.cxx, l, "linking")
         end
-        if first != "" && o.static_link is
+        if first != "" && use_static is
             let mut l2: [string] = []
             for e in tc.extra is l2.push(e) end
             l2.push(main_o)
             for ob in ro.objs is l2.push(ob) end
+            for x in diag_args is l2.push(x) end
             l2.push("-o")
             l2.push(out)
             if on_linux is l2.push("-no-pie") end
