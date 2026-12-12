@@ -1,0 +1,93 @@
+using: 2027
+get [std::test] from [*]
+get [std::strview] from [*]
+
+#[test]
+fn test_len_and_bytes() is
+    let v = strview::of("hello")
+    test::assert_eq(v.len(), 5)
+    test::assert_eq(v.byte(0), 104)
+    test::assert_eq(v.byte(4), 111)
+    test::assert_eq(v.byte(5), -1)
+    test::assert_true(!v.is_empty())
+    test::assert_true(strview::of("").is_empty())
+end
+
+#[test]
+fn test_slices_copy_nothing_and_clamp() is
+    let v = strview::of("hello world")
+    test::assert_true(v.slice(0, 5).to_string() == "hello")
+    test::assert_true(v.skip(6).to_string() == "world")
+    test::assert_true(v.take(5).len() == 5)
+    test::assert_true(v.slice(6, 99).to_string() == "world")
+    test::assert_true(v.slice(8, 2).is_empty())
+    test::assert_true(v.skip(6).take(3).to_string() == "wor")
+    test::assert_true(strview::range("abcdef", 2, 4).to_string() == "cd")
+end
+
+#[test]
+fn test_prefix_suffix_equals() is
+    let v = strview::of("key: value").skip(5)
+    test::assert_true(v.starts_with("val"))
+    test::assert_true(v.ends_with("lue"))
+    test::assert_true(v.equals("value"))
+    test::assert_true(!v.equals("valu"))
+    test::assert_true(!v.starts_with("value!"))
+end
+
+#[test]
+fn test_trim_and_split() is
+    let v = strview::of("  name :  Ada Lovelace  ")
+    let (k, rest, found) = v.split_once(58)
+    test::assert_true(found)
+    test::assert_true(k.trim().to_string() == "name")
+    test::assert_true(rest.trim().to_string() == "Ada Lovelace")
+    let (a, b, ok) = strview::of("nocolon").split_once(58)
+    test::assert_true(!ok)
+    test::assert_true(a.to_string() == "nocolon")
+    test::assert_true(b.is_empty())
+end
+
+#[test]
+fn test_lines() is
+    let mut rest = strview::of("one\r\ntwo\n\nthree")
+    let mut got: [string] = []
+    let mut more: bool = true
+    while more is
+        let (line, r, found) = rest.next_line()
+        if found is got.push(line.to_string()) end
+        rest = r
+        more = found
+    end
+    test::assert_eq(got.len(), 4)
+    test::assert_true(got[0] == "one")
+    test::assert_true(got[1] == "two")
+    test::assert_true(got[2] == "")
+    test::assert_true(got[3] == "three")
+end
+
+#[test]
+fn test_walking_a_large_text_is_linear() is
+    let mut sb = sb_new()
+    let mut i: int = 0
+    while i < 20000 is
+        sb_push(sb, "line " + to_string(i) + "\n")
+        i += 1
+    end
+    let text: string = __builtin_sb_finish(sb)
+    let mut rest = strview::of(text)
+    let mut count: int = 0
+    let mut longest: int = 0
+    let mut more: bool = true
+    while more is
+        let (line, r, found) = rest.next_line()
+        if found is
+            count += 1
+            if line.len() > longest is longest = line.len() end
+        end
+        rest = r
+        more = found
+    end
+    test::assert_eq(count, 20000)
+    test::assert_eq(longest, 10)
+end
