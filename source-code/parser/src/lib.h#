@@ -9,6 +9,8 @@ mod parser
 mod edition
 mod conditional
 mod migrate
+mod strings_lower
+mod drop_lower
 
 pub struct ParseResult is
     pub module: ast::Node
