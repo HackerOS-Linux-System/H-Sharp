@@ -755,8 +755,7 @@ end
 
 ;; the `Path` node of `Base::name` / `Base::name(..)` (none otherwise)
 fn assoc_path(e: ast::Node, base: string) -> ast::Node is
-    let mut p: ast::Node = e
-    if e.tag == "Call" is p = e.kids[0] end
+    let p: ast::Node = if e.tag == "Call" is e.kids[0] else e end
     if p.tag != "Path" is return ast::nn() end
     let segs: [string] = cg::split_on_str(p.text, "::")
     if segs.len() >= 2 && segs[segs.len() - 2] == base is return p end
