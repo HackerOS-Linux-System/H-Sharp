@@ -1,4 +1,4 @@
-using "2027"
+using: 2027
 ;; H# standard library — std -> conc                                         (edition 2027 and newer)
 ;;
 ;; Structured concurrency. `async fn` is still there for "run this and await the result"; this module is for the cases
