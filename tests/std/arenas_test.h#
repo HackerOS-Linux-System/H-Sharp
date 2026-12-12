@@ -1,0 +1,101 @@
+using: 2027
+get [std::test] from [*]
+get [std::arenas] from [*]
+
+struct Point is
+    pub x: int
+    pub y: int
+end
+
+fn make(n: int) -> int is
+    let mut total: int = 0
+    let mut i: int = 0
+    while i < n is
+        let p: Point = Point { x: i, y: i * 2 }
+        total += p.x + p.y
+        i += 1
+    end
+    return total
+end
+
+#[test]
+fn test_allocations_inside_enter_come_from_the_arena() is
+    let a = arenas::create(4096)
+    test::assert_eq(a.used(), 0)
+    a.enter()
+    let total: int = make(10)
+    a.leave()
+    test::assert_eq(total, 135)
+    test::assert_true(a.used() >= 10 * 16)
+    a.free()
+end
+
+#[test]
+fn test_reset_reuses_the_memory() is
+    let a = arenas::create(4096)
+    a.enter()
+    make(20)
+    let first: int = a.used()
+    a.leave()
+    test::assert_true(first > 0)
+    a.reset()
+    test::assert_eq(a.used(), 0)
+    a.enter()
+    make(20)
+    a.leave()
+    test::assert_eq(a.used(), first)
+    a.free()
+end
+
+#[test]
+fn test_nested_arenas_use_the_innermost() is
+    let outer = arenas::create(4096)
+    let inner = arenas::create(4096)
+    outer.enter()
+    make(5)
+    inner.enter()
+    make(40)
+    inner.leave()
+    let outer_after_inner: int = outer.used()
+    make(5)
+    outer.leave()
+    test::assert_true(inner.used() > outer_after_inner)
+    test::assert_true(outer.used() > outer_after_inner)
+    inner.free()
+    outer.free()
+end
+
+#[test]
+fn test_mark_and_release() is
+    let a = arenas::create(4096)
+    a.enter()
+    make(3)
+    let m: int = a.mark()
+    make(30)
+    test::assert_true(a.used() > m)
+    a.release(m)
+    test::assert_eq(a.used(), m)
+    a.leave()
+    a.free()
+end
+
+#[test]
+fn test_a_full_arena_chains_a_bigger_block() is
+    let a = arenas::create(256)
+    a.enter()
+    let total: int = make(200)
+    a.leave()
+    test::assert_eq(total, 200 * 199 / 2 * 3)
+    a.reset()
+    test::assert_eq(a.used(), 0)
+    a.free()
+end
+
+#[test]
+fn test_scope_frees_the_arena() is
+    let mut result: int = 0
+    arenas::scope(1024, || is
+        result = make(8)
+    end)
+    test::assert_eq(result, 84)
+end
