@@ -1,0 +1,97 @@
+pub struct View is
+    pub s: string
+    pub a: int          ;; first byte
+    pub n: int          ;; length in bytes
+end
+
+pub fn of(s: string) -> View is
+    return View { s: s, a: 0, n: s.len() }
+end
+
+;; a view of `s[a..b]` (out-of-range ends are clamped)
+pub fn range(s: string, a: int, b: int) -> View is
+    return slice_of(of(s), a, b)
+end
+
+fn slice_of(v: View, a0: int, b0: int) -> View is
+    let mut a: int = a0
+    let mut b: int = b0
+    if a < 0 is a = 0 end
+    if b > v.n is b = v.n end
+    if b < a is b = a end
+    return View { s: v.s, a: v.a + a, n: b - a }
+end
+
+impl View is
+    pub fn len(self) -> int is return self.n end
+    pub fn is_empty(self) -> bool is return self.n == 0 end
+
+    ;; byte `i` of the view, -1 out of range
+    pub fn byte(self, i: int) -> int is
+        if i < 0 || i >= self.n is return -1 end
+        return byte_at(self.s, self.a + i)
+    end
+
+    pub fn slice(self, a: int, b: int) -> View is return slice_of(self, a, b) end
+    pub fn skip(self, k: int) -> View is return slice_of(self, k, self.n) end
+    pub fn take(self, k: int) -> View is return slice_of(self, 0, k) end
+
+    ;; the bytes of `p` at position `at`?
+    pub fn has_at(self, at: int, p: string) -> bool is
+        let m: int = p.len()
+        if at < 0 || at + m > self.n is return false end
+        let mut i: int = 0
+        while i < m is
+            if byte_at(self.s, self.a + at + i) != byte_at(p, i) is return false end
+            i += 1
+        end
+        return true
+    end
+
+    pub fn starts_with(self, p: string) -> bool is return self.has_at(0, p) end
+    pub fn ends_with(self, p: string) -> bool is return self.has_at(self.n - p.len(), p) end
+    pub fn equals(self, p: string) -> bool is return self.n == p.len() && self.has_at(0, p) end
+
+    ;; index of the first byte `b` at or after `from_i`, -1 when absent
+    pub fn find_byte(self, b: int, from_i: int) -> int is
+        let mut i: int = from_i
+        if i < 0 is i = 0 end
+        while i < self.n is
+            if byte_at(self.s, self.a + i) == b is return i end
+            i += 1
+        end
+        return -1
+    end
+
+    ;; the view without surrounding whitespace
+    pub fn trim(self) -> View is
+        let mut lo: int = 0
+        let mut hi: int = self.n
+        while lo < hi && is_space_byte(byte_at(self.s, self.a + lo)) is lo += 1 end
+        while hi > lo && is_space_byte(byte_at(self.s, self.a + hi - 1)) is hi -= 1 end
+        return slice_of(self, lo, hi)
+    end
+
+    ;; (before, after, found): split at the first byte `b`, which belongs to neither part
+    pub fn split_once(self, b: int) -> (View, View, bool) is
+        let i: int = self.find_byte(b, 0)
+        if i < 0 is return (self, slice_of(self, self.n, self.n), false) end
+        return (slice_of(self, 0, i), slice_of(self, i + 1, self.n), true)
+    end
+
+    ;; (line, rest, found): the next line without its `\n` (a trailing `\r` is dropped too); found is false once the text is used up
+    pub fn next_line(self) -> (View, View, bool) is
+        if self.n == 0 is return (self, self, false) end
+        let i: int = self.find_byte(10, 0)
+        if i < 0 is return (self, slice_of(self, self.n, self.n), true) end
+        let mut e: int = i
+        if e > 0 && byte_at(self.s, self.a + e - 1) == 13 is e -= 1 end
+        return (slice_of(self, 0, e), slice_of(self, i + 1, self.n), true)
+    end
+
+    ;; the only copy
+    pub fn to_string(self) -> string is
+        if self.n == 0 is return "" end
+        return self.s[self.a..self.a + self.n]
+    end
+end
