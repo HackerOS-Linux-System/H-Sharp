@@ -1,0 +1,133 @@
+using: 2027
+get [std::test] from [*]
+
+;; Edition 2027 `Drop` (parser/src/drop_lower.h#): `impl T : Drop` runs `drop` when the owner leaves its block.
+
+struct Res is
+    pub name: string
+    pub log: [string]
+end
+
+impl Res is
+    pub fn open(name: string, log: [string]) -> Res is
+        return Res { name: name, log: log }
+    end
+    pub fn id(self) -> string is
+        return self.name
+    end
+end
+
+impl Res : Drop is
+    fn drop(self) is
+        self.log.push("drop " + self.name)
+    end
+end
+
+fn consume(r: Res) is
+    r.log.push("consumed " + r.name)
+end
+
+fn in_order(log: [string]) is
+    let a: Res = Res::open("a", log)
+    let b = Res { name: "b", log: log }
+    log.push("body " + a.id() + b.id())
+end
+
+fn early_return(log: [string], flag: bool) -> int is
+    let r: Res = Res::open("r", log)
+    if flag is return 1 end
+    log.push("after-if")
+    return 2
+end
+
+fn in_a_loop(log: [string]) is
+    for n in ["x", "y"] is
+        let r: Res = Res::open(n, log)
+        log.push("iter " + r.id())
+    end
+end
+
+;; escapes by `return`: the caller owns it now
+fn handed_out(log: [string]) -> Res is
+    let r: Res = Res::open("out", log)
+    return r
+end
+
+;; moved into a call
+fn handed_over(log: [string]) is
+    let r: Res = Res::open("moved", log)
+    consume(r)
+end
+
+;; stored
+fn stored(log: [string]) -> [Res] is
+    let mut all: [Res] = []
+    let r: Res = Res::open("kept", log)
+    all.push(r)
+    return all
+end
+
+;; dropped by hand: the file stays in charge
+fn by_hand(log: [string]) is
+    let r: Res = Res::open("manual", log)
+    r.drop()
+end
+
+fn count(log: [string], what: string) -> int is
+    let mut n: int = 0
+    for l in log is
+        if l == what is n += 1 end
+    end
+    return n
+end
+
+#[test]
+fn test_drop_runs_in_reverse_order() is
+    let log: [string] = []
+    in_order(log)
+    test::assert_true(log.len() == 3)
+    test::assert_true(log[0] == "body ab")
+    test::assert_true(log[1] == "drop b")
+    test::assert_true(log[2] == "drop a")
+end
+
+#[test]
+fn test_drop_runs_on_early_return() is
+    let log: [string] = []
+    test::assert_eq(early_return(log, true), 1)
+    test::assert_true(count(log, "drop r") == 1)
+    test::assert_true(count(log, "after-if") == 0)
+    let log2: [string] = []
+    test::assert_eq(early_return(log2, false), 2)
+    test::assert_true(count(log2, "drop r") == 1)
+end
+
+#[test]
+fn test_drop_runs_once_per_iteration() is
+    let log: [string] = []
+    in_a_loop(log)
+    test::assert_true(log.len() == 4)
+    test::assert_true(log[1] == "drop x")
+    test::assert_true(log[3] == "drop y")
+end
+
+#[test]
+fn test_values_that_leave_the_block_are_not_dropped() is
+    let log: [string] = []
+    let out: Res = handed_out(log)
+    handed_over(log)
+    let kept: [Res] = stored(log)
+    test::assert_true(count(log, "drop out") == 0)
+    test::assert_true(count(log, "drop moved") == 0)
+    test::assert_true(count(log, "drop kept") == 0)
+    test::assert_true(count(log, "consumed moved") == 1)
+    test::assert_true(out.id() == "out")
+    test::assert_true(kept.len() == 1)
+end
+
+#[test]
+fn test_explicit_drop_is_not_doubled() is
+    let log: [string] = []
+    by_hand(log)
+    test::assert_true(count(log, "drop manual") == 1)
+end
