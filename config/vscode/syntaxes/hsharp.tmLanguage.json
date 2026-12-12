@@ -22,10 +22,19 @@
       "patterns": [
         {
           "name": "meta.edition.hsharp",
-          "match": "^\\s*(using)\\s+(\"\\d{4}\"|\\d{4})",
+          "match": "^\\s*(using)(?::\\s*|\\s+)(\"\\d{4}\"|\\d{4})",
           "captures": {
             "1": { "name": "keyword.other.edition.hsharp" },
             "2": { "name": "constant.numeric.edition.hsharp" }
+          }
+        },
+        {
+          "comment": "edition 2027 import: `get [std::tar] from [tar::extract]` — `get` is only a keyword at the start of a line, followed by `[`",
+          "name": "meta.import.hsharp",
+          "match": "^\\s*(dynamic\\s+)?(get)(?=\\s*\\[)",
+          "captures": {
+            "1": { "name": "keyword.other.hsharp" },
+            "2": { "name": "keyword.control.import.hsharp" }
           }
         }
       ]
