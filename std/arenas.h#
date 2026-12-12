@@ -1,0 +1,57 @@
+using: 2027
+;; H# standard library — std -> arenas                                            (edition 2027 and newer)
+;;
+;; Arenas as values: allocate a batch of things, use them, drop them all at once.  Inside `enter` … `leave` every allocation of
+;; the program (structs, arrays, maps) comes out of the arena's bump allocator and is released by one `free` / reused by `reset`.
+;;
+;;     get [std::arenas] from [*]
+;;
+;;     let a = arenas::create(1 << 20)           ;; 1 MiB, chains a bigger block when it fills up
+;;     a.enter()
+;;     ... build the request's data ...
+;;     a.leave()
+;;     a.reset()                              ;; next request: the same memory again, nothing returned to the system
+;;     a.free()
+;;
+;; * nested: `enter` pushes, `leave` pops; the innermost entered arena is the one allocations use (64 levels per thread)
+;; * `mark` / `release`: free a whole stretch of the arena (a checkpoint) without resetting the rest
+;; * kinds: `create` (grows), `fixed` (panics when full), `pool` (64-byte aligned), `page` (4096-byte aligned), `ring` (wraps around)
+;; * per thread: the stack of entered arenas is thread-local; an arena is not synchronised, so enter it from one thread at a time
+;; * what outlives the arena must be copied out first: a value allocated in an arena dangles after `free` / `reset`.  Strings made by
+;;   `+` and friends are plain heap strings, not arena memory; array element storage that grows past its first block is malloc'd
+;;   (the array header is in the arena)
+
+pub struct Arena is
+    pub h: int
+end
+
+pub fn create(cap: int) -> Arena is return Arena { h: __builtin_arena_new(cap, 0) } end
+pub fn fixed(cap: int) -> Arena is return Arena { h: __builtin_arena_new(cap, 1) } end
+pub fn pool(cap: int) -> Arena is return Arena { h: __builtin_arena_new(cap, 2) } end
+pub fn page(cap: int) -> Arena is return Arena { h: __builtin_arena_new(cap, 3) } end
+pub fn ring(cap: int) -> Arena is return Arena { h: __builtin_arena_new(cap, 4) } end
+
+impl Arena is
+    ;; make this the arena allocations use, until the matching `leave`
+    pub fn enter(self) is __builtin_arena_enter(self.h) end
+    pub fn leave(self) is __builtin_arena_leave() end
+    ;; forget everything in it, keep the memory
+    pub fn reset(self) is __builtin_arena_reset(self.h) end
+    ;; give all of it back; the arena must not be used afterwards
+    pub fn free(self) is __builtin_arena_free(self.h) end
+    ;; bytes handed out / capacity of the current block
+    pub fn used(self) -> int is return __builtin_arena_used_of(self.h) end
+    pub fn capacity(self) -> int is return __builtin_arena_cap_of(self.h) end
+    ;; a checkpoint, and going back to it
+    pub fn mark(self) -> int is return __builtin_arena_used_of(self.h) end
+    pub fn release(self, m: int) is __builtin_arena_rewind_of(self.h, m) end
+end
+
+;; run `body` with a fresh arena entered, and free the arena after it (also when `body` returns early)
+pub fn scope(cap: int, body: fn()) is
+    let a: Arena = create(cap)
+    a.enter()
+    defer a.free()
+    defer a.leave()
+    body()
+end
