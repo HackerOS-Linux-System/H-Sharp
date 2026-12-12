@@ -79,22 +79,38 @@ struct Str {
     const char* c_str() const { return p; }
     int64_t size() const;
 };
-namespace hs {
-// strlen with a tiny pointer cache: scanning a multi-megabyte source with `s.len()` / `byte_at(s, i)` in a
-// loop would otherwise be O(n²).  Only long strings are cached and the entry is validated on every hit.
-inline int64_t fast_strlen(const char* p) {
+// strlen with a small pointer cache: scanning a multi-megabyte source with `s.len()` / `byte_at(s, i)` in a
+// loop would otherwise be O(n²).  Only long strings (>= 256 bytes) are cached and the entry is validated on every hit.
+// Strings the runtime builds itself (`+`, `__builtin_str_cat*`, `sb_finish`) note their length here when they are created, so
+// `len()` of a freshly concatenated string is O(1); `__builtin_str_free` forgets the entry (the address may be reused).
+struct hs_LenEnt { const char* p; int64_t n; };
+inline hs_LenEnt& hs_len_slot(const char* p) { static thread_local hs_LenEnt c[16]; return c[((uintptr_t)p >> 4) & 15]; }
+inline void hs_len_note(const char* p, int64_t n) { if (n >= 256) { hs_LenEnt& e = hs_len_slot(p); e.p = p; e.n = n; } }
+inline void hs_len_forget(const char* p) { hs_LenEnt& e = hs_len_slot(p); if (e.p == p) e.p = nullptr; }
+inline int64_t hs_fast_strlen(const char* p) {
     const char* e = (const char*)memchr(p, 0, 256);
     if (e) return (int64_t)(e - p);
-    struct Ent { const char* p; int64_t n; };
-    static thread_local Ent cache[4]; static thread_local unsigned next = 0;
-    for (auto& c : cache) if (c.p == p && p[c.n] == 0 && p[c.n > 0 ? c.n - 1 : 0] != 0) return c.n;
+    hs_LenEnt& c = hs_len_slot(p);
+    if (c.p == p && p[c.n] == 0 && p[c.n > 0 ? c.n - 1 : 0] != 0) return c.n;
     int64_t n = (int64_t)strlen(p);
-    cache[next++ & 3] = Ent{p, n};
+    c.p = p; c.n = n;
     return n;
 }
+// one allocation for the whole result: n parts are measured once and copied once (the old `+` took a scratch buffer, a strdup
+// and a free per operand pair, and chains `a + b + c` allocated every intermediate)
+inline Str hs_cat_parts(const char* const* parts, int n) {
+    int64_t lens[8]; int64_t total = 0;
+    for (int i = 0; i < n; i++) { lens[i] = hs_fast_strlen(parts[i]); total += lens[i]; }
+    char* r = (char*)malloc((size_t)total + 1);
+    if (!r) return Str("");
+    char* w = r;
+    for (int i = 0; i < n; i++) { memcpy(w, parts[i], (size_t)lens[i]); w += lens[i]; }
+    *w = 0;
+    hs_len_note(r, total);
+    return Str((const char*)r);
 }
-inline int64_t Str::size() const { return hs::fast_strlen(p); }
-inline Str operator+(Str a, Str b) { return Str(hsh_strcat(a.p, b.p)); }
+inline int64_t Str::size() const { return hs_fast_strlen(p); }
+inline Str operator+(Str a, Str b) { const char* ps[2] = { a.p, b.p }; return hs_cat_parts(ps, 2); }
 inline Str& operator+=(Str& a, Str b) { a = a + b; return a; }
 struct Any;
 
@@ -945,10 +961,49 @@ inline bool hs_b_is_space_byte(int64_t c) { return c == ' ' || c == '\t' || c ==
 inline int64_t hs_b_hash_str(Str s) { uint64_t h = 1469598103934665603ULL; for (const unsigned char* c = (const unsigned char*)s.p; *c; ++c) { h ^= *c; h *= 1099511628211ULL; } return (int64_t)(h & 0x7fffffffffffffffULL); }
 namespace hs { struct StrBuf { std::string s; }; }
 inline Any hs_b_sb_new() { return Any(new hs::StrBuf()); }
-inline void hs_b_sb_push(Any b, Str s) { ((hs::StrBuf*)(intptr_t)b.v)->s.append(s.p); }
+inline void hs_b_sb_push(Any b, Str s) { ((hs::StrBuf*)(intptr_t)b.v)->s.append(s.p, (size_t)s.size()); }
 inline int64_t hs_b_sb_len(Any b) { return (int64_t)((hs::StrBuf*)(intptr_t)b.v)->s.size(); }
 inline Str hs_b_sb_build(Any b) { return Str(((hs::StrBuf*)(intptr_t)b.v)->s); }
 inline void hs_b_sb_clear(Any b) { ((hs::StrBuf*)(intptr_t)b.v)->s.clear(); }
+// edition 2027 lowering targets (see edition.h# lower_strings): `a + b + c` -> one allocation; a `s += x` loop -> a StrBuf that is
+// turned into the string once and freed; a temporary string that provably does not escape is freed at the end of its scope.
+inline Str hs_b___builtin_str_cat3(Str a, Str b, Str c) { const char* ps[3] = { a.p, b.p, c.p }; return hs::hs_cat_parts(ps, 3); }
+inline Str hs_b___builtin_str_cat4(Str a, Str b, Str c, Str d) { const char* ps[4] = { a.p, b.p, c.p, d.p }; return hs::hs_cat_parts(ps, 4); }
+inline Str hs_b___builtin_str_cat5(Str a, Str b, Str c, Str d, Str e) { const char* ps[5] = { a.p, b.p, c.p, d.p, e.p }; return hs::hs_cat_parts(ps, 5); }
+inline Str hs_b___builtin_sb_finish(Any b) {
+    hs::StrBuf* sb = (hs::StrBuf*)(intptr_t)b.v;
+    size_t n = sb->s.size();
+    char* r = (char*)malloc(n + 1);
+    if (!r) { delete sb; return Str(""); }
+    memcpy(r, sb->s.data(), n); r[n] = 0;
+    delete sb;
+    hs::hs_len_note(r, (int64_t)n);
+    return Str((const char*)r);
+}
+inline void hs_b___builtin_str_free(Str s) { hs::hs_len_forget(s.p); free((void*)s.p); }
+
+// ── std::arena (edition 2027 module, usable from any edition): handles to arenas, nested use, reset without freeing ─────────
+// layout (rt_mem.h#): base @0, capacity @8, used @16, kind @24, exhausted blocks (chain) @32 — the same 40 bytes for every block
+inline int64_t hs_b___builtin_arena_new(int64_t cap, int64_t kind) { return (int64_t)(intptr_t)hsh_arena_new_kind((uint64_t)cap, kind); }
+inline void hs_b___builtin_arena_enter(int64_t a) { if (a) hsh_arena_push_current((HshArena*)(intptr_t)a); }
+inline void hs_b___builtin_arena_leave() { hsh_arena_pop_current(); }
+inline void hs_b___builtin_arena_free(int64_t a) { if (a) hsh_arena_free((HshArena*)(intptr_t)a); }
+inline int64_t hs_b___builtin_arena_used_of(int64_t a) { return a ? ((int64_t*)(intptr_t)a)[2] : 0; }
+inline int64_t hs_b___builtin_arena_cap_of(int64_t a) { return a ? ((int64_t*)(intptr_t)a)[1] : 0; }
+inline void hs_b___builtin_arena_rewind_of(int64_t a, int64_t mark) {
+    if (!a) return;
+    int64_t* w = (int64_t*)(intptr_t)a;
+    if (mark >= 0 && mark <= w[1]) w[2] = mark;
+}
+// forget everything allocated in the arena without returning its memory to the system: the chained blocks of a grown arena are
+// released, the current block is kept and used from the start again
+inline void hs_b___builtin_arena_reset(int64_t a) {
+    if (!a) return;
+    int64_t* w = (int64_t*)(intptr_t)a;
+    int64_t b = w[4];
+    while (b) { int64_t* blk = (int64_t*)(intptr_t)b; int64_t nx = blk[4]; free((void*)(intptr_t)blk[0]); free(blk); b = nx; }
+    w[4] = 0; w[2] = 0;
+}
 // ── function addresses and indirect calls (what lets the runtime itself be written in H#) ──
 // `fn_addr(f)` is the C-callable address of the named H# function `f` (0 for anything that is not a plain function);
 // `call_ptr0..4(p, a..)` call such an address with 0..4 integer arguments and give back its integer result.
@@ -987,7 +1042,7 @@ template<class T> inline bool hs_m_is_some(const hs::Opt<T>& o) { return o.has; 
 template<class T> inline bool hs_m_is_none(const hs::Opt<T>& o) { return !o.has; }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// H# 1.0 native additions (all `__builtin_*` hand builtins; names are registered in cg.h# `extra_hand`)
+// H# 1.1 native additions (all `__builtin_*` hand builtins; names are registered in cg.h# `extra_hand`)
 //   posix (edition 2027 `std -> posix`), tcp server, http client with headers, DNS wire client, uuid v5,
 //   wrapping / checked integer arithmetic.
 // ═════════════════════════════════════════════════════════════════════════════
