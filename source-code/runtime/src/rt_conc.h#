@@ -1,5 +1,4 @@
-using "2027"
-
+using: 2027
 mod rt_ptr
 mod rt_state
 
