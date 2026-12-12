@@ -2,9 +2,11 @@ use "std -> strbuf" from "strbuf"
 use "std -> map" from "map"
 
 mod ast
+mod strings_lower
+mod drop_lower
 
 pub fn toolchain_version() -> string is
-    return "1.0.0"
+    return "1.1.0"
 end
 
 ;; newest edition this toolchain understands
@@ -83,7 +85,7 @@ end
 pub fn edition_error_message(e: EditionError) -> string is
     let v: string = toolchain_version()
     if e.kind == "Malformed" is
-        return "invalid edition `{e.text}` in `using` declaration (expected a four-digit year, e.g. \"2027\")"
+        return "invalid edition `{e.text}` in `using` declaration (expected a four-digit year, e.g. `using: 2027`)"
     end
     if e.kind == "TooNew" is
         return "edition \"{e.year}\" is newer than this H# toolchain (v{v}) understands"
@@ -95,12 +97,12 @@ pub fn edition_error_hints(e: EditionError) -> [string] is
     let v: string = toolchain_version()
     let mut h: [string] = []
     if e.kind == "Malformed" is
-        h.push("write it as `using \"2027\"`")
+        h.push("write it as `using: 2027` (edition 2027) or `using \"2026\"` (edition 2026)")
     elsif e.kind == "TooNew" is
-        h.push("upgrade H# (`h# --version` shows v{v}), or change the file to `using \"2027\"` / `using \"2026\"`")
+        h.push("upgrade H# (`h# --version` shows v{v}), or change the file to `using: 2027` / `using \"2026\"`")
         h.push("this file was written for edition {e.year}")
     else
-        h.push("migrate the file to `using \"2026\"` or `using \"2027\"`")
+        h.push("migrate the file to `using \"2026\"` or `using: 2027`")
     end
     h.push("supported editions: " + supported_list_pretty())
     return h
@@ -207,9 +209,9 @@ end
 
 pub fn edition_summary(year: int) -> string is
     if year >= 2027 is
-        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), native `use \"std -> posix\"` syscalls, monomorphized generics, `op_*` operator methods, closure-free `defer` lowering"
+        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), `get [...] from [...]` imports, `using: 2027`, native `get [std::posix]` syscalls, monomorphized generics, `op_*` operator methods, closure-free `defer` lowering"
     end
-    return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `@: mode`, hlib/bit/workspace imports"
+    return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `using \"2026\"`, `@: mode`, hlib/bit/workspace imports"
 end
 
 pub fn std_edition() -> int is
@@ -247,10 +249,10 @@ end
 
 ;; EditionFeature names:
 ;;   2026: FileMemMode StdImport BitImport HlibImport WorkspaceImport
-;;   2027: PosixImport Defer ErrType WritelnCall EwriteCall
-;;   removed in 2027 (valid in 2026 only): PrintlnCall EprintCall
+;;   2027: PosixImport Defer ErrType WritelnCall EwriteCall GetImport UsingColon
+;;   removed in 2027 (valid in 2026 only): PrintlnCall EprintCall UseImport UsingString
 pub fn feature_since(feature: string) -> int is
-    if feature == "PosixImport" || feature == "Defer" || feature == "Errdefer" || feature == "ErrType" || feature == "WritelnCall" || feature == "EwriteCall" is
+    if feature == "PosixImport" || feature == "Defer" || feature == "Errdefer" || feature == "ErrType" || feature == "WritelnCall" || feature == "EwriteCall" || feature == "GetImport" || feature == "UsingColon" is
         return 2027
     end
     return 2026
@@ -258,7 +260,7 @@ end
 
 ;; first edition in which the feature is gone; 0 = never removed
 pub fn feature_removed_in(feature: string) -> int is
-    if feature == "PrintlnCall" || feature == "EprintCall" is return 2027 end
+    if feature == "PrintlnCall" || feature == "EprintCall" || feature == "UseImport" || feature == "UsingString" is return 2027 end
     return 0
 end
 
@@ -266,6 +268,8 @@ end
 pub fn feature_replacement(feature: string) -> string is
     if feature == "PrintlnCall" is return "writeln" end
     if feature == "EprintCall" is return "ewrite" end
+    if feature == "UseImport" is return "get [module] from [names]" end
+    if feature == "UsingString" is return "using: <year>" end
     return ""
 end
 
@@ -282,6 +286,10 @@ pub fn feature_name(feature: string) -> string is
     if feature == "EwriteCall" is return "`ewrite`" end
     if feature == "PrintlnCall" is return "`println`" end
     if feature == "EprintCall" is return "`eprint`" end
+    if feature == "GetImport" is return "`get [...] from [...]` imports" end
+    if feature == "UseImport" is return "`use \"…\"` imports" end
+    if feature == "UsingColon" is return "`using: <year>`" end
+    if feature == "UsingString" is return "`using: <year>`" end
     return "`use \"workspace -> …\"` imports"
 end
 
@@ -311,13 +319,22 @@ pub fn violation_message(v: FeatureViolation) -> string is
 end
 
 pub fn violation_hint(v: FeatureViolation) -> string is
+    if v.feature == "UseImport" is
+        return "write `get [std::tar] from [*]` (a bit.io library: `get [bit::colors]`) instead, or declare `using \"2026\"` at the top of the file to keep `use \"…\"`"
+    end
+    if v.feature == "UsingString" is
+        return "write `using: {v.year}` instead, or use edition 2026 (`using \"2026\"`)"
+    end
+    if v.feature == "UsingColon" is
+        return "edition \"{v.year}\" is declared as `using \"{v.year}\"`; the `using: <year>` form starts with edition \"2027\""
+    end
     if v.removed is
         let repl: string = feature_replacement(v.feature)
         let gone: int = feature_removed_in(v.feature)
         return "use `{repl}` instead, or declare `using \"{gone - 1}\"` at the top of the file to keep the old name"
     end
     let since: int = feature_since(v.feature)
-    return "write `using \"{since}\"` (or newer) at the top of the file, or pass `--edition {since}` / set `[edition] -> edition => {since}` in Bit.hk"
+    return "write `using: {since}` (or newer) at the top of the file, or pass `--edition {since}` / set `[edition] -> edition => {since}` in Bit.hk"
 end
 
 ;; effective_edition_with(module, file_default): declared edition if it parses, else file default, else the state default
@@ -360,6 +377,10 @@ fn is_posix_import(im: ast::Node) -> bool is
     return path.kids[0].text == "posix"
 end
 
+fn span_key(n: ast::Node) -> string is
+    return "{n.so}:{n.eo}"
+end
+
 fn gate_walk(n: ast::Node, year: int, out: [FeatureViolation], user: map::Set<string>, cur: ast::Sp) is
     let mut here: ast::Sp = cur
     if n.sp is here = ast::sp_of(n) end
@@ -393,7 +414,20 @@ pub fn check_features(module: ast::Node, year: int) -> [FeatureViolation] is
     if module.kids[1].text.len() > 0 && !supports(year, "FileMemMode") is
         out.push(viol("FileMemMode", year, decl, false))
     end
+    ;; which top-level imports were written as `get [...]` (the parser records their spans on the `Edition` node), and the
+    ;; form of the `using` declaration: `using: 2027` (2027 and newer) / `using "2026"` (2026; removed in 2027)
+    let mut form: string = ""
+    let gets: map::Set<string> = map::Set::new()
+    for k in ed.kids is
+        if k.tag == "Form" is form = k.text end
+        if k.tag == "GetImport" is gets.add(span_key(k)) end
+    end
     for im in module.kids[2].kids is
+        if im.sp is
+            let is_get: bool = gets.has(span_key(im))
+            if is_get && !supports(year, "GetImport") is out.push(viol("GetImport", year, ast::sp_of(im), false)) end
+            if !is_get && !supports(year, "UseImport") is out.push(viol("UseImport", year, ast::sp_of(im), true)) end
+        end
         let mut f: string = ""
         if im.text == "Std" || im.text == "Core" is f = "StdImport"
         elsif im.text == "BitRepo" is f = "BitImport"
@@ -403,6 +437,8 @@ pub fn check_features(module: ast::Node, year: int) -> [FeatureViolation] is
             out.push(viol(f, year, ast::sp_of(im), false))
         end
     end
+    if form == "colon" && !supports(year, "UsingColon") is out.push(viol("UsingColon", year, decl, false)) end
+    if form == "string" && !supports(year, "UsingString") is out.push(viol("UsingString", year, decl, true)) end
     let user: map::Set<string> = map::Set::new()
     collect_user_names(module, user)
     gate_walk(module, year, out, user, decl)
@@ -431,6 +467,9 @@ pub fn lower_module(module: ast::Node, from: int) is
         collect_user_names(module, user)
         if !user.has("err") is lower_err(module) end
         lower_write(module, user)
+        lower_picks(module)
+        strings_lower::run(module, user)
+        drop_lower::run(module, user)
         lower_operators(module, user)
         lower_repr(module)
         stamp_edition(module, from)
@@ -486,6 +525,81 @@ fn lower_operators(n: ast::Node, user: map::Set<string>) is
         end
     end
     for k in n.kids is lower_operators(k, user) end
+end
+
+
+;; ── edition 2027: names picked by `get [std::tar] from [tar::{extract, create as make}]` ───────────────────────────────────
+;; The parser records one `Pick[bare]` per chosen name on the `Edition` node, with kids (namespace, item). A bare `extract`
+;; is the same thing as `tar::extract`, so the file's uses of it are rewritten to the qualified form the rest of the toolchain
+;; already understands:  `extract(x)` / `extract` -> `tar::extract`,  `Buf` as a type or struct literal -> `tar_Buf`,
+;; `Buf::new()` -> `tar::Buf::new()`.  A name the file declares itself (top level) or binds locally (`let`, a parameter, a
+;; pattern) is the file's own and is never rewritten — `tar::extract(...)` always still works.
+fn index_of_colons(s: string) -> int is
+    let mut i: int = 0
+    while i + 1 < s.len() is
+        if byte_at(s, i) == 58 && byte_at(s, i + 1) == 58 is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn pick_index(names: [string], s: string) -> int is
+    let mut i: int = 0
+    while i < names.len() is
+        if names[i] == s is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn collect_bound_names(n: ast::Node, out: map::Set<string>) is
+    let t: string = n.tag
+    if n.text.len() > 0 && (t == "Let" || t == "Param" || t == "PIdent") is out.add(n.text) end
+    for k in n.kids is collect_bound_names(k, out) end
+end
+
+fn rewrite_picks(n: ast::Node, names: [string], nss: [string], items: [string], top: map::Set<string>, bound: map::Set<string>) is
+    let t: string = n.tag
+    if t == "Ident" is
+        let i: int = pick_index(names, n.text)
+        if i >= 0 && !top.has(n.text) && !bound.has(n.text) is
+            n.tag = "Path"
+            n.text = nss[i] + "::" + items[i]
+        end
+    elsif t == "Path" is
+        let at: int = index_of_colons(n.text)
+        if at > 0 is
+            let first: string = n.text[0..at]
+            let i2: int = pick_index(names, first)
+            if i2 >= 0 && !top.has(first) is n.text = nss[i2] + "::" + items[i2] + n.text[at..n.text.len()] end
+        end
+    elsif t == "Named" || t == "Generic" || t == "StructLit" is
+        let i3: int = pick_index(names, n.text)
+        if i3 >= 0 && !top.has(n.text) is n.text = nss[i3] + "_" + items[i3] end
+    end
+    for k in n.kids is rewrite_picks(k, names, nss, items, top, bound) end
+end
+
+fn lower_picks(module: ast::Node) is
+    let mut names: [string] = []
+    let mut nss: [string] = []
+    let mut items: [string] = []
+    for k in module.kids[0].kids is
+        if k.tag == "Pick" && k.kids.len() == 2 is
+            names.push(k.text)
+            nss.push(k.kids[0].text)
+            items.push(k.kids[1].text)
+        end
+    end
+    if names.len() == 0 is return end
+    let top: map::Set<string> = map::Set::new()
+    for it in module.kids[3].kids is
+        let t: string = it.tag
+        if it.text.len() > 0 && (t == "Fn" || t == "ExternFn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "TypeAlias" || t == "Type") is top.add(it.text) end
+    end
+    let bound: map::Set<string> = map::Set::new()
+    collect_bound_names(module.kids[3], bound)
+    rewrite_picks(module.kids[3], names, nss, items, top, bound)
 end
 
 ;; `#[repr(C)]` on a struct is only checked in edition 2027 (the parser records it as `Repr(C)`; 2026 files keep ignoring it)
