@@ -1,0 +1,150 @@
+use "std -> test" from "test"
+use "workspace -> parser" from "lib -> *"
+
+;; Edition 2027 imports — `get [std::tar] from [*]`, `get [bit::colors]`, `using: 2027` — and their gates against 2026.
+
+fn parse_ok(src: string) -> parser::ParseResult is
+    let r: parser::ParseResult = parser::parse(src, "t.h#")
+    if parser::has_errors(r) is test::fail("expected no errors, got: " + parser::render_errors(r)) end
+    return r
+end
+
+fn errors_of(src: string) -> string is
+    let r: parser::ParseResult = parser::parse(src, "t.h#")
+    if !parser::has_errors(r) is return "" end
+    return parser::render_errors(r)
+end
+
+fn assert_rejected(src: string, needle: string) is
+    let e: string = errors_of(src)
+    if e == "" is test::fail("expected an error mentioning `" + needle + "`, got none") end
+    if !e.contains(needle) is test::fail("expected an error mentioning `" + needle + "`, got: " + e) end
+end
+
+fn imports_of(src: string) -> [ast::Node] is
+    return parse_ok(src).module.kids[2].kids
+end
+
+fn picks_of(src: string) -> [ast::Node] is
+    let mut out: [ast::Node] = []
+    for k in parse_ok(src).module.kids[0].kids is
+        if k.tag == "Pick" is out.push(k) end
+    end
+    return out
+end
+
+#[test]
+fn test_using_colon_declares_2027() is
+    let r: parser::ParseResult = parse_ok("using: 2027\nfn main() is\n    writeln(\"x\")\nend\n")
+    test::assert_true(r.module.kids[0].text == "2027")
+end
+
+#[test]
+fn test_using_forms_are_tied_to_their_edition() is
+    assert_rejected("using \"2027\"\nfn main() is\nend\n", "replaced it with `using: <year>`")
+    assert_rejected("using: 2026\nfn main() is\nend\n", "`using: <year>` was introduced in edition \"2027\"")
+    parse_ok("using \"2026\"\nfn main() is\nend\n")
+end
+
+#[test]
+fn test_get_whole_module() is
+    let im: [ast::Node] = imports_of("using: 2027\nget [std::tar] from [*]\nfn main() is\nend\n")
+    test::assert_eq(im.len(), 1)
+    test::assert_true(im[0].text == "Std")
+    test::assert_true(im[0].kids[0].kids[0].text == "tar")
+end
+
+#[test]
+fn test_get_several_modules() is
+    let im: [ast::Node] = imports_of("using: 2027\nget [std::{{tar, io, fs}}] from [*]\nfn main() is\nend\n")
+    test::assert_eq(im.len(), 3)
+    test::assert_true(im[0].kids[0].kids[0].text == "tar")
+    test::assert_true(im[1].kids[0].kids[0].text == "io")
+    test::assert_true(im[2].kids[0].kids[0].text == "fs")
+end
+
+#[test]
+fn test_get_chosen_names_are_recorded_as_picks() is
+    let p: [ast::Node] = picks_of("using: 2027\nget [std::tar] from [tar::{{extract, create, compress}}]\nfn main() is\nend\n")
+    test::assert_eq(p.len(), 3)
+    test::assert_true(p[0].text == "extract")
+    test::assert_true(p[0].kids[0].text == "tar")
+    test::assert_true(p[2].text == "compress")
+end
+
+#[test]
+fn test_get_alias_of_a_chosen_name() is
+    let p: [ast::Node] = picks_of("using: 2027\nget [std::tar] from [tar::extract as unpack]\nfn main() is\nend\n")
+    test::assert_eq(p.len(), 1)
+    test::assert_true(p[0].text == "unpack")
+    test::assert_true(p[0].kids[1].text == "extract")
+end
+
+#[test]
+fn test_get_alias_of_a_module() is
+    let im: [ast::Node] = imports_of("using: 2027\nget [std::strings as str] from [*]\nfn main() is\nend\n")
+    test::assert_true(im[0].kids[1].text == "str")
+end
+
+#[test]
+fn test_get_multiline() is
+    let src: string = "using: 2027\nget [\n    std::tar,\n    std::archive\n] from [\n    tar::extract,\n    archive::open\n]\nfn main() is\nend\n"
+    test::assert_eq(imports_of(src).len(), 2)
+    let p: [ast::Node] = picks_of(src)
+    test::assert_eq(p.len(), 2)
+    test::assert_true(p[1].kids[0].text == "archive")
+end
+
+#[test]
+fn test_get_bit_without_from() is
+    let im: [ast::Node] = imports_of("using: 2027\nget [bit::colors]\nget [bit::progress-bar as pb]\ndynamic get [bit::nidus]\nfn main() is\nend\n")
+    test::assert_eq(im.len(), 3)
+    test::assert_true(im[0].text == "BitRepo")
+    test::assert_true(im[0].kids[0].text == "colors")
+    test::assert_true(im[1].kids[0].text == "progress-bar")
+    test::assert_true(im[1].kids[im[1].kids.len() - 1].text == "pb")
+end
+
+#[test]
+fn test_get_workspace() is
+    let im: [ast::Node] = imports_of("using: 2027\nget [workspace::parser] from [lib::*]\nfn main() is\nend\n")
+    test::assert_true(im[0].text == "Workspace")
+end
+
+#[test]
+fn test_from_must_name_a_module_of_get() is
+    assert_rejected("using: 2027\nget [std::tar] from [zip::open]\nfn main() is\nend\n", "names a module that is not in `get [...]`")
+end
+
+#[test]
+fn test_get_is_an_identifier_everywhere_else() is
+    parse_ok("fn get(a: int) -> int is\n    return a\nend\nfn main() is\n    let g = [1, 2]\n    let x = get(g[0])\nend\n")
+    parse_ok("using: 2027\nfn get(a: int) -> int is\n    return a\nend\nfn main() is\n    let x: int = get(1)\nend\n")
+end
+
+#[test]
+fn test_2026_rejects_get_and_2027_rejects_use() is
+    assert_rejected("using \"2026\"\nget [std::tar] from [*]\nfn main() is\nend\n", "`get [...] from [...]` imports was introduced in edition \"2027\"")
+    assert_rejected("using: 2027\nuse \"std -> tar\" from \"tar\"\nfn main() is\nend\n", "replaced it with `get [module] from [names]`")
+    assert_rejected("using: 2027\nuse \"bit -> colors\"\nfn main() is\nend\n", "replaced it with `get [module] from [names]`")
+    parse_ok("using \"2026\"\nuse \"std -> tar\" from \"tar\"\nfn main() is\nend\n")
+end
+
+#[test]
+fn test_chosen_names_are_rewritten_to_the_qualified_form() is
+    let r: parser::ParseResult = parse_ok("using: 2027\nget [std::tar] from [tar::{{extract, create as make}}]\nfn main() is\n    extract(1)\n    make(2)\n    tar::extract(3)\nend\n")
+    let body: ast::Node = r.module.kids[3].kids[0].kids[4]
+    let a: string = body.kids[0].kids[0].kids[0].text
+    let b: string = body.kids[1].kids[0].kids[0].text
+    let c: string = body.kids[2].kids[0].kids[0].text
+    test::assert_true(a == "tar::extract")
+    test::assert_true(b == "tar::create")
+    test::assert_true(c == "tar::extract")
+end
+
+#[test]
+fn test_a_local_name_wins_over_a_chosen_name() is
+    let r: parser::ParseResult = parse_ok("using: 2027\nget [std::tar] from [tar::extract]\nfn extract(x: int) -> int is\n    return x\nend\nfn main() is\n    extract(1)\nend\n")
+    let body: ast::Node = r.module.kids[3].kids[1].kids[4]
+    test::assert_true(body.kids[0].kids[0].kids[0].tag == "Ident")
+end
