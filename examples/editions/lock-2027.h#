@@ -1,5 +1,5 @@
-using "2027"
-use "std -> posix" from "posix"
+using: 2027
+get [std::posix] from [*]
 
 ;; `std -> posix` (edition 2027 only): native syscalls, no `sh`. A lock file taken with O_EXCL, released with `defer`
 ;; on every way out of the function.
