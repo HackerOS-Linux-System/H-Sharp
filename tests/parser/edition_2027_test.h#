@@ -1,7 +1,7 @@
 use "std -> test" from "test"
 use "workspace -> parser" from "lib -> *"
 
-;; Edition 2027 (defer, `err`, writeln / ewrite, std -> posix) and the two-way gates between 2026 and 2027.
+;; Edition 2027 (defer, `err`, writeln / ewrite, std::posix, `get [...]`, `using: 2027`) and the two-way gates between 2026 and 2027.
 
 fn errors_of(src: string) -> string is
     let r: parser::ParseResult = parser::parse(src, "t.h#")
@@ -31,7 +31,7 @@ end
 
 #[test]
 fn test_2027_accepts_its_features() is
-    assert_clean("using \"2027\"\nuse \"std -> posix\" from \"posix\"\nfn f(n: int) -> (int, err) is\n    defer writeln(\"bye\")\n    if n < 0 is return (0, \"neg\") end\n    return (n, \"\")\nend\nfn main() is\n    writeln(\"hi\")\n    ewrite(\"warn\")\nend\n")
+    assert_clean("using: 2027\nget [std::posix] from [*]\nfn f(n: int) -> (int, err) is\n    defer writeln(\"bye\")\n    if n < 0 is return (0, \"neg\") end\n    return (n, \"\")\nend\nfn main() is\n    writeln(\"hi\")\n    ewrite(\"warn\")\nend\n")
 end
 
 #[test]
@@ -45,8 +45,8 @@ end
 
 #[test]
 fn test_2027_rejects_removed_names() is
-    assert_rejected("using \"2027\"\nfn main() is\n    println(\"x\")\nend\n", "replaced it with `writeln`")
-    assert_rejected("using \"2027\"\nfn main() is\n    eprint(\"x\")\nend\n", "replaced it with `ewrite`")
+    assert_rejected("using: 2027\nfn main() is\n    println(\"x\")\nend\n", "replaced it with `writeln`")
+    assert_rejected("using: 2027\nfn main() is\n    eprint(\"x\")\nend\n", "replaced it with `ewrite`")
 end
 
 #[test]
@@ -57,7 +57,7 @@ end
 
 #[test]
 fn test_user_defined_println_is_not_the_builtin() is
-    assert_clean("using \"2027\"\nfn println(s: string) is\n    write(s)\nend\nfn main() is\n    println(\"x\")\nend\n")
+    assert_clean("using: 2027\nfn println(s: string) is\n    write(s)\nend\nfn main() is\n    println(\"x\")\nend\n")
 end
 
 #[test]
