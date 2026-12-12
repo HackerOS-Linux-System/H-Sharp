@@ -6,11 +6,11 @@
 -> lang        => h#
 
 ! Read ONLY because `lang => h#` (ignored for hl / hs).
-!   edition   : default edition for files without `using "<year>"`
+!   edition   : default edition for files without `using: <year>`
 !   toolchain : minimum H#  — `h# --version` must report this or NEWER (older = error)
 [edition]
 -> edition   => 2026
--> toolchain => 1.0
+-> toolchain => 1.1
 
 [layout]
 -> src => src
