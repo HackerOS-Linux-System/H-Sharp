@@ -10,7 +10,7 @@ mod run
 ;; export named functions the way wasm-bindgen does — it exposes `main`.  The playground is therefore one command with a
 ;; tiny, stable protocol; the host page calls it with `Module.callMain([...])` and reads ONE line of JSON from stdout:
 ;;
-;;   hsharp-playground version               -> 1.0.0
+;;   hsharp-playground version               -> 1.1.0
 ;;   hsharp-playground editions              -> ["2026"]
 ;;   hsharp-playground latest-edition        -> 2026
 ;;   hsharp-playground run   <file> [--max-steps N]   -> RunResult JSON   (what `run` / `run_with_limit` returned)
