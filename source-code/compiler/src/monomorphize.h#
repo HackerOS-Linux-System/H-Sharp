@@ -589,8 +589,8 @@ end
 
 ;; ── generic structs ───────────────────────────────────────────────────────────
 fn is_generic_item(it: ast::Node) -> bool is
-    if it.tag == "Fn" is return it.kids[1].kids.len() > 0 end
-    if it.tag == "Struct" || it.tag == "Enum" is return it.kids[0].kids.len() > 0 end
+    if it.tag == "Fn" is return it.kids.len() > 1 && it.kids[1].kids.len() > 0 end
+    if it.tag == "Struct" || it.tag == "Enum" is return it.kids.len() > 0 && it.kids[0].kids.len() > 0 end
     return false
 end
 
@@ -604,6 +604,11 @@ fn scan_struct_uses(n: ast::Node, sname: string, acc: [int], in_gen: bool, ret_s
         return
     end
     if t == "Fn" is
+        ;; a declaration without a body (extern / trait method) has fewer children: those reads used to fall off the end and yield a zero node
+        if n.kids.len() < 5 is
+            for k in n.kids is scan_struct_uses(k, sname, acc, in_gen, false) end
+            return
+        end
         let g3: bool = in_gen || n.kids[1].kids.len() > 0
         let r: bool = n.kids[3].tag == "Generic" && n.kids[3].text == sname
         let fbody: [ast::Node] = n.kids[4].kids
@@ -901,6 +906,7 @@ fn tp_expr(ex: Expander, ps: TPass, e: ast::Node, hint: ast::Node, has_hint: boo
 end
 
 fn tp_fn(ex: Expander, ps: TPass, f: ast::Node, in_gen: bool, selfty: ast::Node, has_self: bool) is
+    if f.kids.len() < 4 is return end         ;; no params / body children (a declaration without a body): nothing to walk
     let gen_fn: bool = f.kids[1].kids.len() > 0
     if gen_fn && ps.rewrite is return end
     let g2: bool = in_gen || gen_fn
