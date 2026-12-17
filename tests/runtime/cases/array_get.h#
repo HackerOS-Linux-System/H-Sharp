@@ -1,0 +1,8 @@
+using: 2027
+
+fn main() is
+    let a: [int] = [1, 2, 3]
+    writeln(to_string(a.get(1)))
+    writeln(to_string(a.get(9)))
+    writeln(to_string(a.get(-1)))
+end
