@@ -1,6 +1,7 @@
 use "std -> fs" from "fs"
 use "std -> strbuf" from "strbuf"
 use "std -> sort" from "sort"
+use "std -> env" from "env"
 use "workspace -> parser" from "lib -> *"
 use "workspace -> typecheck" from "lib -> *"
 use "workspace -> compiler" from "lib -> *"
@@ -197,6 +198,9 @@ fn rest_of(args: [string], from: int) -> [string] is
 end
 
 fn main() is
+    ;; the runtime seeds its hash maps randomly (hash-flooding defence); the compiler's output must not depend on map iteration order, so it pins the
+    ;; seed (children inherit it).  An explicit HSH_HASH_SEED wins.
+    if env::get("HSH_HASH_SEED") == "" is env::set("HSH_HASH_SEED", "0") end
     let args: [string] = env_args()
     if args.len() >= 3 && args[1] == "__lex" is exit(cmd_lex(args[2])) end
     if args.len() >= 3 && args[1] == "__parse" is exit(cmd_parse(args[2])) end
