@@ -1,0 +1,30 @@
+using: 2027
+get [std::recover] from [*]
+
+fn at(a: [int], i: int) -> int is
+    return a[i]
+end
+
+fn guarded(flag: [bool]) is
+    defer flag[0] = true
+    let a: [int] = [1, 2, 3]
+    let v = at(a, 9)
+    writeln("not reached " + to_string(v))
+end
+
+fn main() is
+    let e0 = recover::run(|| is writeln("") end)
+    writeln("ok-run=[" + e0 + "]")
+    let flag: [bool] = [false]
+    let e1 = recover::run(|| is guarded(flag) end)
+    writeln("caught=" + to_string(contains(e1, "array index out of bounds")))
+    writeln("defer ran: " + to_string(flag[0]))
+    let e2 = recover::run(|| is panic("boom") end)
+    writeln("caught2=[" + e2 + "]")
+    let e3 = recover::run(|| is
+        let inner = recover::run(|| is panic("inner") end)
+        panic(inner[7..inner.len()])
+    end)
+    writeln("nested=[" + e3 + "]")
+    writeln("after")
+end
