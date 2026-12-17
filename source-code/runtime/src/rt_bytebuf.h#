@@ -1,0 +1,195 @@
+mod rt_ptr
+mod rt_mem
+
+;; rt_bytebuf - a packed, growable byte buffer: ONE byte per element (an `[int]`/`[u8]` array spends 8), embedded NUL bytes allowed, and
+;; socket I/O straight into / out of it (binary protocols: websocket frames, gRPC messages, TLS records).  Block { data* @0, len @8, cap @16 }.
+;; The language sees it through the `__builtin_bb_*` builtins and std -> bytebuf; the handle is the address of the block.
+
+extern static [c] is
+    fn malloc(n: int) -> int
+    fn realloc(p: int, n: int) -> int
+    fn free(p: int) -> int
+    fn memcpy(dst: int, src: string, n: int) -> int
+    fn memmove(dst: int, src: int, n: int) -> int
+    fn send(fd: int, buf: int, n: int, flags: int) -> int
+    fn recv(fd: int, buf: int, n: int, flags: int) -> int
+    fn getrandom(buf: int, n: int, flags: int) -> int
+    fn __errno_location() -> int
+end
+
+fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
+fn wr(p: int, off: int, v: int) is rt_ptr::ptr_write_i64(p, off, v) end
+
+pub fn bb_new(cap0: int) -> int is
+    let mut cap: int = cap0
+    if cap < 16 is cap = 16 end
+    let b: int = malloc(24)
+    wr(b, 0, malloc(cap))
+    wr(b, 8, 0)
+    wr(b, 16, cap)
+    return b
+end
+
+pub fn bb_free(b: int) is
+    if b == 0 is return end
+    free(rd(b, 0))
+    free(b)
+end
+
+pub fn bb_len(b: int) -> int is
+    if b == 0 is return 0 end
+    return rd(b, 8)
+end
+
+;; room for `extra` more bytes (plus one spare for the NUL bb_to_str writes)
+fn reserve(b: int, extra: int) is
+    let need: int = rd(b, 8) + extra + 1
+    let cap: int = rd(b, 16)
+    if need > cap is
+        let mut nc: int = cap * 2
+        while nc < need is nc = nc * 2 end
+        wr(b, 0, realloc(rd(b, 0), nc))
+        wr(b, 16, nc)
+    end
+end
+
+pub fn bb_push(b: int, v: int) is
+    reserve(b, 1)
+    let n: int = rd(b, 8)
+    rt_ptr::ptr_write_i8(rd(b, 0), n, v & 255)
+    wr(b, 8, n + 1)
+end
+
+;; the byte at i as 0..255; -1 when out of range
+pub fn bb_get(b: int, i: int) -> int is
+    if i < 0 || i >= rd(b, 8) is return -1 end
+    return rt_ptr::peek_byte(rd(b, 0) + i)
+end
+
+pub fn bb_set(b: int, i: int, v: int) -> bool is
+    if i < 0 || i >= rd(b, 8) is return false end
+    rt_ptr::ptr_write_i8(rd(b, 0), i, v & 255)
+    return true
+end
+
+pub fn bb_append_str(b: int, s: string) is
+    let n: int = s.len()
+    reserve(b, n)
+    memcpy(rd(b, 0) + rd(b, 8), s, n)
+    wr(b, 8, rd(b, 8) + n)
+end
+
+pub fn bb_append(b: int, src: int) is
+    let n: int = rd(src, 8)
+    reserve(b, n)
+    memmove(rd(b, 0) + rd(b, 8), rd(src, 0), n)
+    wr(b, 8, rd(b, 8) + n)
+end
+
+;; the bytes as a string (a C string: it ends at the first NUL byte, so use bb_get for binary data)
+pub fn bb_to_str(b: int) -> string is
+    reserve(b, 0)
+    rt_ptr::ptr_write_i8(rd(b, 0), rd(b, 8), 0)
+    return rt_mem::text_at(rd(b, 0))
+end
+
+pub fn bb_clear(b: int) is wr(b, 8, 0) end
+
+;; a new buffer with the bytes [from, to) (clamped)
+pub fn bb_slice(b: int, from0: int, to0: int) -> int is
+    let len: int = rd(b, 8)
+    let mut from: int = from0
+    let mut to: int = to0
+    if from < 0 is from = 0 end
+    if to > len is to = len end
+    if to < from is to = from end
+    let out: int = bb_new(to - from)
+    reserve(out, to - from)
+    memmove(rd(out, 0), rd(b, 0) + from, to - from)
+    wr(out, 8, to - from)
+    return out
+end
+
+;; removes the first n bytes (the consumed part of a stream buffer)
+pub fn bb_drop_front(b: int, n0: int) is
+    let len: int = rd(b, 8)
+    let mut n: int = n0
+    if n > len is n = len end
+    if n <= 0 is return end
+    memmove(rd(b, 0), rd(b, 0) + n, len - n)
+    wr(b, 8, len - n)
+end
+
+pub fn bb_eq(a: int, b: int) -> bool is
+    let n: int = rd(a, 8)
+    if n != rd(b, 8) is return false end
+    let mut i: int = 0
+    while i < n is
+        if rt_ptr::peek_byte(rd(a, 0) + i) != rt_ptr::peek_byte(rd(b, 0) + i) is return false end
+        i += 1
+    end
+    return true
+end
+
+;; XOR the bytes from `off` on with a 4-byte key, cyclically (websocket client masking; the key is a 32-bit value, byte 0 = lowest)
+pub fn bb_mask(b: int, off: int, key: int) is
+    let len: int = rd(b, 8)
+    let d: int = rd(b, 0)
+    let mut i: int = off
+    while i < len is
+        let k: int = (key >> (8 * ((i - off) % 4))) & 255
+        rt_ptr::ptr_write_i8(d, i, rt_ptr::peek_byte(d + i) ^ k)
+        i += 1
+    end
+end
+
+;; n random bytes appended (getrandom)
+pub fn bb_random(b: int, n: int) is
+    reserve(b, n)
+    let got: int = getrandom(rd(b, 0) + rd(b, 8), n, 0)
+    if got > 0 is wr(b, 8, rd(b, 8) + got) end
+end
+
+;; send the whole buffer; its length, or -1 on error
+pub fn bb_tcp_send(fd: int, b: int) -> int is
+    let len: int = rd(b, 8)
+    let mut sent: int = 0
+    while sent < len is
+        let w: int = send(fd, rd(b, 0) + sent, len - sent, 16384)
+        if w < 0 is
+            if rt_ptr::ptr_read_i32(__errno_location(), 0) != 4 is return -1 end
+        else
+            sent += w
+        end
+    end
+    return len
+end
+
+;; one recv of at most `max` bytes appended to the buffer: bytes read, 0 at end of stream, -1 on error / timeout
+pub fn bb_tcp_recv(fd: int, b: int, max: int) -> int is
+    reserve(b, max)
+    let n: int = recv(fd, rd(b, 0) + rd(b, 8), max, 0)
+    if n > 0 is wr(b, 8, rd(b, 8) + n) end
+    return n
+end
+
+;; the address of the bytes (valid until the buffer grows) and an append straight from raw memory: for C++ glue that reads into a stack buffer (TLS)
+pub fn bb_data(b: int) -> int is return rd(b, 0) end
+
+pub fn bb_append_mem(b: int, src: int, n: int) is
+    if n <= 0 is return end
+    reserve(b, n)
+    memmove(rd(b, 0) + rd(b, 8), src, n)
+    wr(b, 8, rd(b, 8) + n)
+end
+
+;; room for n more bytes: the address to write them at (the end of the data).  After writing, bb_commit(b, written).  The address is valid until the
+;; buffer grows - io_uring / DMA-style APIs write there while the buffer is not touched.
+pub fn bb_spare(b: int, n: int) -> int is
+    reserve(b, n)
+    return rd(b, 0) + rd(b, 8)
+end
+
+pub fn bb_commit(b: int, n: int) is
+    if n > 0 is wr(b, 8, rd(b, 8) + n) end
+end
