@@ -457,6 +457,7 @@ fn cmd_fix(paths: [string], target: string, dry: bool, check: bool) -> int is
         if r.n_println > 0 is what.push("println→writeln ×" + to_string(r.n_println)) end
         if r.n_write > 0 is what.push("write→writeln ×" + to_string(r.n_write)) end
         if r.n_kill > 0 is what.push("proc::shell kill→posix::kill ×" + to_string(r.n_kill)) end
+        if r.n_safety > 0 is what.push("@safety removed ×" + to_string(r.n_safety)) end
         let verb: string = if dry || check is "would fix:" else "fixed:" end
         out_line(green_b(verb) + " " + path + "  " + cli_join(what, ", "))
         if !dry && !check is fs::write(path, r.out) end
