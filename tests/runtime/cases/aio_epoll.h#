@@ -1,0 +1,25 @@
+use "std -> aio" from "aio"
+use "std -> tcp" from "tcp"
+fn main() is
+    let p = aio::new(16)
+    println("ok=" + to_string(p.ok()))
+    let l = tcp::listen("127.0.0.1", 18090)
+    p.add(l.handle, aio::readable(), 7)
+    println("idle=" + to_string(p.wait(50)))
+    let c = tcp::connect("127.0.0.1", 18090)
+    let n = p.wait(2000)
+    if n == 1 && p.token(0) == 7 is println("listener ready token=7") end
+    let s = tcp::accept(l)
+    println("accepted")
+    p.add(s.handle, aio::readable() + aio::peer_closed(), 8)
+    tcp::send(c, "ping")
+    let n2 = p.wait(2000)
+    let f = p.flags(0)
+    println("client data ready token=" + to_string(p.token(0)) + " readable=" + to_string((f % 2) == 1))
+    println("recv=" + tcp::recv(s, 16))
+    tcp::close(c)
+    let n3 = p.wait(2000)
+    let f3 = p.flags(0)
+    println("after close: hangup/peer_closed=" + to_string(((f3 / 8192) % 2) == 1 || ((f3 / 16) % 2) == 1))
+    p.close()
+end
