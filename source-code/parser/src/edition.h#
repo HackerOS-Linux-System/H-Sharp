@@ -250,7 +250,7 @@ end
 ;; EditionFeature names:
 ;;   2026: FileMemMode StdImport BitImport HlibImport WorkspaceImport
 ;;   2027: PosixImport Defer ErrType WritelnCall EwriteCall GetImport UsingColon
-;;   removed in 2027 (valid in 2026 only): PrintlnCall EprintCall UseImport UsingString
+;;   removed in 2027 (valid in 2026 only): PrintlnCall EprintCall UseImport UsingString SafetyAnnotation
 pub fn feature_since(feature: string) -> int is
     if feature == "PosixImport" || feature == "Defer" || feature == "Errdefer" || feature == "ErrType" || feature == "WritelnCall" || feature == "EwriteCall" || feature == "GetImport" || feature == "UsingColon" is
         return 2027
@@ -260,7 +260,7 @@ end
 
 ;; first edition in which the feature is gone; 0 = never removed
 pub fn feature_removed_in(feature: string) -> int is
-    if feature == "PrintlnCall" || feature == "EprintCall" || feature == "UseImport" || feature == "UsingString" is return 2027 end
+    if feature == "PrintlnCall" || feature == "EprintCall" || feature == "UseImport" || feature == "UsingString" || feature == "SafetyAnnotation" is return 2027 end
     return 0
 end
 
@@ -270,6 +270,7 @@ pub fn feature_replacement(feature: string) -> string is
     if feature == "EprintCall" is return "ewrite" end
     if feature == "UseImport" is return "get [module] from [names]" end
     if feature == "UsingString" is return "using: <year>" end
+    if feature == "SafetyAnnotation" is return "the default memory model" end
     return ""
 end
 
@@ -290,6 +291,7 @@ pub fn feature_name(feature: string) -> string is
     if feature == "UseImport" is return "`use \"…\"` imports" end
     if feature == "UsingColon" is return "`using: <year>`" end
     if feature == "UsingString" is return "`using: <year>`" end
+    if feature == "SafetyAnnotation" is return "the `@safety` memory annotation" end
     return "`use \"workspace -> …\"` imports"
 end
 
@@ -324,6 +326,9 @@ pub fn violation_hint(v: FeatureViolation) -> string is
     end
     if v.feature == "UsingString" is
         return "write `using: {v.year}` instead, or use edition 2026 (`using \"2026\"`)"
+    end
+    if v.feature == "SafetyAnnotation" is
+        return "delete the `@safety` line: in edition \"{v.year}\" every function is checked by default (out-of-bounds, null and division faults panic with a backtrace, and a use after a move in the entry file is an error). `h# fix` removes it for you; declare `using \"2026\"` to keep `@safety`"
     end
     if v.feature == "UsingColon" is
         return "edition \"{v.year}\" is declared as `using \"{v.year}\"`; the `using: <year>` form starts with edition \"2027\""
@@ -401,6 +406,8 @@ fn gate_walk(n: ast::Node, year: int, out: [FeatureViolation], user: map::Set<st
         if !user.has("err") && !supports(year, "ErrType") is out.push(viol("ErrType", year, here, false)) end
     elsif t == "Import" is
         if is_posix_import(n) && !supports(year, "PosixImport") is out.push(viol("PosixImport", year, here, false)) end
+    elsif t == "Fn" && n.kids.len() > 6 && n.kids[6].text == "Safety" is
+        if !supports(year, "SafetyAnnotation") is out.push(viol("SafetyAnnotation", year, here, true)) end
     end
     for k in n.kids is gate_walk(k, year, out, user, here) end
 end
@@ -413,6 +420,10 @@ pub fn check_features(module: ast::Node, year: int) -> [FeatureViolation] is
     if ed.sp is decl = ast::sp_of(ed) end
     if module.kids[1].text.len() > 0 && !supports(year, "FileMemMode") is
         out.push(viol("FileMemMode", year, decl, false))
+    end
+    ;; the file-level `@: safety` is the same annotation applied to every function
+    if (module.kids[1].text == "Safety" || module.kids[1].text == "safety") && !supports(year, "SafetyAnnotation") is
+        out.push(viol("SafetyAnnotation", year, decl, true))
     end
     ;; which top-level imports were written as `get [...]` (the parser records their spans on the `Edition` node), and the
     ;; form of the `using` declaration: `using: 2027` (2027 and newer) / `using "2026"` (2026; removed in 2027)
