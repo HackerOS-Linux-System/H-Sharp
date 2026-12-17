@@ -1,0 +1,13 @@
+use "std -> tls" from "tls"
+fn main() is
+    let bad = tls::connect("localhost", 18085)
+    println("without CA: open=" + to_string(bad.open) + " err=" + tls::last_error())
+    __builtin_tls_set_ca("c.pem")
+    let s = tls::connect("localhost", 18085)
+    println("with CA: open=" + to_string(s.open))
+    s.write_text("ping")
+    println(s.read_text(100))
+    s.close()
+    let wrong = tls::connect("127.0.0.1", 18085)
+    println("wrong host name: open=" + to_string(wrong.open) + " err=" + tls::last_error())
+end
