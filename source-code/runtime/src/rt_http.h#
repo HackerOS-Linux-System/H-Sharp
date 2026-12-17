@@ -26,6 +26,9 @@ extern static [c] is
     fn strstr(h: int, n: int) -> int
     fn strncmp(a: int, b: int, n: int) -> int
     fn strtoll(p: int, endp: int, base: int) -> int
+    fn hsrt_https_request(method: string, url: string, body: string) -> int
+    fn hsrt_https_body() -> int
+    fn hsrt_https_body_len() -> int
 end
 
 fn cint(x: int) -> int is
@@ -99,7 +102,10 @@ pub fn http_request(method0: string, url: string, body0: string) -> int is
     if rt_str::starts_with_h(url, "http://") is
         rest = url[7..url.len()]
     elsif rt_str::starts_with_h(url, "https://") is
-        return http_fail("https:// is not supported — this runtime has no TLS backend, use http:// or a reverse proxy")
+        ;; TLS lives in hsharp_rt.hpp (OpenSSL loaded at run time; the certificate chain and the host name are always verified)
+        let st: int = hsrt_https_request(method, url, body)
+        if st == 0 is return http_fail(rt_mem::text_at(hsrt_https_body())) end
+        return http_make(st, hsrt_https_body(), hsrt_https_body_len())
     end
     let slash: int = rt_str::index_of(rest, "/")
     let mut host_port: string = rest
