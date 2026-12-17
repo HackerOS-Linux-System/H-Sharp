@@ -35,7 +35,7 @@ pub fn gen_fn(g: cg::Gen, f: ast::Node, gens: [string]) -> string is
         let c: string = cg::declare(g, p.text, p.kids[1])
     end
     let ret: string = cg::ret_ty(g, f.kids[3])
-    let mut body: string = "    using hs_ret_t = {ret};\n"
+    let mut body: string = "    using hs_ret_t = {ret};\n    HS_FRAME({cg::cpp_str_lit(f.text)}, {cg::cpp_str_lit(f.fl)});\n"
     if g.has_errdefer is body = body + "    bool __hs_err_exit = false;\n" end
     if g.cur_mode == "Arena" is body = body + "    hs::ArenaScope _fn_arena(0, 1048576);\n" end
     g.depth = 0
@@ -101,7 +101,15 @@ fn is_item_stmt(t: string) -> bool is
     return t == "Import" || t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "Extern" || t == "ModDecl"
 end
 
+;; every statement is preceded by HS_LINE(<its line>): in a debug build (-DHSH_TRACE) that keeps the current line of the running function in the
+;; frame stack, so a panic backtrace shows file:line of every call site; in a release build the macros are empty
 fn stmt(g: cg::Gen, s: ast::Node) -> string is
+    let r: string = stmt_inner(g, s)
+    if r == "" || s.sl <= 0 is return r end
+    return "    HS_LINE({s.sl});\n" + r
+end
+
+fn stmt_inner(g: cg::Gen, s: ast::Node) -> string is
     let t: string = s.tag
     if t == "Let" is return let_stmt(g, s) end
     if t == "Return" is return ret_stmt(g, s.kids[0]) end
