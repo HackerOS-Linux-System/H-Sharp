@@ -1,0 +1,26 @@
+using: 2027
+
+async fn hammer(p: any, n: int) -> int is
+    let mut i: int = 0
+    while i < n is
+        arc_retain(p)
+        arc_release(p)
+        i += 1
+    end
+    return n
+end
+
+fn main() is
+    let p: any = arc_alloc(64)
+    let t1 = hammer(p, 200000)
+    let t2 = hammer(p, 200000)
+    let t3 = hammer(p, 200000)
+    let t4 = hammer(p, 200000)
+    let a1 = await t1
+    let a2 = await t2
+    let a3 = await t3
+    let a4 = await t4
+    writeln("hammered " + to_string(a1 + a2 + a3 + a4) + " count=" + to_string(arc_count(p)))
+    arc_release(p)
+    writeln("freed")
+end
