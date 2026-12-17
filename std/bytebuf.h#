@@ -1,0 +1,114 @@
+struct ByteBuf is
+    pub _inner: any
+end
+
+pub fn new() -> ByteBuf is
+    return ByteBuf { _inner: __builtin_bb_new(64) }
+end
+
+pub fn with_capacity(n: int) -> ByteBuf is
+    return ByteBuf { _inner: __builtin_bb_new(n) }
+end
+
+pub fn from_string(s: string) -> ByteBuf is
+    let b = ByteBuf { _inner: __builtin_bb_new(s.len() + 1) }
+    __builtin_bb_append_str(b._inner, s)
+    return b
+end
+
+fn hexval(c: int) -> int is
+    if c >= 48 && c <= 57 is return c - 48 end
+    if c >= 97 && c <= 102 is return c - 87 end
+    if c >= 65 && c <= 70 is return c - 55 end
+    return -1
+end
+
+;; bytes from a hex string ("00ff10"); stops at the first non-hex pair
+pub fn from_hex(h: string) -> ByteBuf is
+    let b = ByteBuf { _inner: __builtin_bb_new(h.len() / 2 + 1) }
+    let mut i: int = 0
+    while i + 1 < h.len() is
+        let hi: int = hexval(byte_at(h, i))
+        let lo: int = hexval(byte_at(h, i + 1))
+        if hi < 0 || lo < 0 is return b end
+        __builtin_bb_push(b._inner, hi * 16 + lo)
+        i += 2
+    end
+    return b
+end
+
+impl ByteBuf is
+    fn to_hex(self) -> string is
+        let digits: string = "0123456789abcdef"
+        let mut out: string = ""
+        let n: int = __builtin_bb_len(self._inner)
+        let mut i: int = 0
+        while i < n is
+            let v: int = __builtin_bb_get(self._inner, i)
+            out = out + digits[v / 16..v / 16 + 1] + digits[v % 16..v % 16 + 1]
+            i += 1
+        end
+        return out
+    end
+    ;; standard base64 with padding (of the raw bytes, NULs included)
+    fn to_base64(self) -> string is
+        let al: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        let n: int = __builtin_bb_len(self._inner)
+        let mut out: string = ""
+        let mut i: int = 0
+        while i < n is
+            let b0: int = __builtin_bb_get(self._inner, i)
+            let mut b1: int = 0
+            let mut b2: int = 0
+            if i + 1 < n is b1 = __builtin_bb_get(self._inner, i + 1) end
+            if i + 2 < n is b2 = __builtin_bb_get(self._inner, i + 2) end
+            let v: int = b0 * 65536 + b1 * 256 + b2
+            out = out + al[(v / 262144) % 64..(v / 262144) % 64 + 1] + al[(v / 4096) % 64..(v / 4096) % 64 + 1]
+            if i + 1 < n is out = out + al[(v / 64) % 64..(v / 64) % 64 + 1] else out = out + "=" end
+            if i + 2 < n is out = out + al[v % 64..v % 64 + 1] else out = out + "=" end
+            i += 3
+        end
+        return out
+    end
+    fn len(self) -> int is return __builtin_bb_len(self._inner) end
+    fn is_empty(self) -> bool is return __builtin_bb_len(self._inner) == 0 end
+    fn push(self, v: int) is __builtin_bb_push(self._inner, v) end
+    fn get(self, i: int) -> int is return __builtin_bb_get(self._inner, i) end
+    fn set(self, i: int, v: int) -> bool is return __builtin_bb_set(self._inner, i, v) end
+    fn push_str(self, s: string) is __builtin_bb_append_str(self._inner, s) end
+    fn append(self, other: ByteBuf) is __builtin_bb_append(self._inner, other._inner) end
+    fn clear(self) is __builtin_bb_clear(self._inner) end
+    fn slice(self, from: int, to: int) -> ByteBuf is return ByteBuf { _inner: __builtin_bb_slice(self._inner, from, to) } end
+    ;; removes the first n bytes (the part of a stream buffer that has been consumed)
+    fn drop_front(self, n: int) is __builtin_bb_drop_front(self._inner, n) end
+    fn equals(self, other: ByteBuf) -> bool is return __builtin_bb_eq(self._inner, other._inner) end
+    ;; the bytes as a string; a C string ends at the first NUL byte, so use get() for binary data
+    fn to_string(self) -> string is return __builtin_bb_to_str(self._inner) end
+    ;; XOR the bytes from `off` on with a 32-bit key, cyclically (byte 0 of the key = lowest) - websocket masking
+    fn mask(self, off: int, key: int) is __builtin_bb_mask(self._inner, off, key) end
+    ;; append n random bytes
+    fn push_random(self, n: int) is __builtin_bb_random(self._inner, n) end
+    ;; big-endian integers (network order)
+    fn push_u16(self, v: int) is
+        __builtin_bb_push(self._inner, (v >> 8) & 255)
+        __builtin_bb_push(self._inner, v & 255)
+    end
+    fn push_u32(self, v: int) is
+        __builtin_bb_push(self._inner, (v >> 24) & 255)
+        __builtin_bb_push(self._inner, (v >> 16) & 255)
+        __builtin_bb_push(self._inner, (v >> 8) & 255)
+        __builtin_bb_push(self._inner, v & 255)
+    end
+    fn get_u16(self, i: int) -> int is return __builtin_bb_get(self._inner, i) * 256 + __builtin_bb_get(self._inner, i + 1) end
+    fn get_u32(self, i: int) -> int is
+        return ((__builtin_bb_get(self._inner, i) * 256 + __builtin_bb_get(self._inner, i + 1)) * 256 + __builtin_bb_get(self._inner, i + 2)) * 256 + __builtin_bb_get(self._inner, i + 3)
+    end
+    ;; sockets: `fd` is a tcp stream's handle
+    fn send_to(self, fd: int) -> int is return __builtin_bb_tcp_send(fd, self._inner) end
+    fn recv_from(self, fd: int, max: int) -> int is return __builtin_bb_tcp_recv(fd, self._inner, max) end
+    ;; for kernel-side I/O (std -> uring): the address of the first byte, and room for n more bytes whose address to write at, then commit(written)
+    fn data_addr(self) -> int is return __builtin_bb_data(self._inner) end
+    fn spare(self, n: int) -> int is return __builtin_bb_spare(self._inner, n) end
+    fn commit(self, n: int) is __builtin_bb_commit(self._inner, n) end
+    fn release(self) is __builtin_bb_free(self._inner) end
+end
