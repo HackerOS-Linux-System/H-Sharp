@@ -1,4 +1,4 @@
-;; H# `@` memory-mode annotations — @arena, @arc, @pointers, @safety.
+;; H# `@` memory-mode annotations — @arena, @arc, @pointers, @safety (@safety: edition 2026 only; edition 2027 removed it, see below).
 ;;
 ;; Precede a `fn` with one of these to change how *that function* manages
 ;; memory. No `@` at all is exactly `@default` (ordinary heap allocation,
