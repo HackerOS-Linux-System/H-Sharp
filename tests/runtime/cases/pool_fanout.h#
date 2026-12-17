@@ -1,0 +1,41 @@
+using: 2027
+
+async fn work(n: int) -> int is
+    let mut s: int = 0
+    let mut i: int = 0
+    while i < 2000 is
+        s += (i * n) % 7
+        i += 1
+    end
+    return s
+end
+
+;; fan-out: every inner node spawns two children and BLOCKS in await until both are done
+async fn fan(lo: int, hi: int) -> int is
+    if hi - lo == 1 is
+        let t = work(lo)
+        return await t
+    end
+    let mid: int = (lo + hi) / 2
+    let a = fan(lo, mid)
+    let b = fan(mid, hi)
+    let ra = await a
+    let rb = await b
+    return ra + rb
+end
+
+async fn chain(depth: int) -> int is
+    if depth == 0 is return 1 end
+    let next = chain(depth - 1)
+    let r = await next
+    return r + 1
+end
+
+fn main() is
+    let f = fan(0, 512)
+    let total = await f
+    writeln("fan total=" + to_string(total))
+    let c = chain(40)
+    let cr = await c
+    writeln("chain depth=" + to_string(cr))
+end
