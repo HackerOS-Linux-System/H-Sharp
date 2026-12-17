@@ -1,0 +1,34 @@
+use "std -> websocket" from "websocket"
+use "std -> bytebuf" from "bytebuf"
+use "std -> graphql" from "graphql"
+use "std -> grpc" from "grpc"
+fn main() is
+    let ws = websocket::connect("ws://127.0.0.1:18083/chat")
+    println("open=" + to_string(ws.open) + " err=" + websocket::last_error())
+    println("greeting=" + websocket::recv(ws))
+    websocket::send(ws, "hello websocket")
+    println("echo=" + websocket::recv(ws))
+    websocket::send(ws, "ping-me")
+    println("pingtest=" + websocket::recv(ws))
+    websocket::send(ws, "fragment")
+    println("fragments=" + websocket::recv(ws))
+    let big = bytebuf::new()
+    let mut i: int = 0
+    while i < 70000 is
+        big.push(i % 256)
+        i += 1
+    end
+    websocket::send_bytes(ws, big)
+    let op = bytebuf::new()
+    let back = websocket::recv_message(ws, op)
+    println("binary op=" + to_string(op.get(0)) + " len=" + to_string(back.len()) + " first=" + to_string(back.get(0)) + " last=" + to_string(back.get(69999)))
+    websocket::close(ws)
+    println("accept(dGhlIHNhbXBsZSBub25jZQ==)=" + websocket::accept_key("dGhlIHNhbXBsZSBub25jZQ=="))
+    println(graphql::query_gql("http://127.0.0.1:18084/graphql", "{ a(b: \"x\") }", "{\"n\": 1}"))
+    println("has_errors=" + to_string(graphql::has_errors("{\"errors\":[]}")))
+    let req = bytebuf::from_string("abc")
+    let c = grpc::new_client("http://127.0.0.1:18084/")
+    let rep = grpc::call(c, "pkg.Svc/Method", req)
+    println("grpc reply len=" + to_string(rep.len()) + " bytes=" + to_string(rep.get(0)) + "," + to_string(rep.get(1)) + "," + to_string(rep.get(2)) + "," + to_string(rep.get(3)) + "," + to_string(rep.get(4)))
+    println("status=" + grpc::last_status())
+end
