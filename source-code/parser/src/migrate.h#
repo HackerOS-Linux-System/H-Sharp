@@ -9,6 +9,7 @@ pub struct Report is
     pub using_changed: bool
     pub posix_added: bool
     pub n_imports: int       ;; `use "..."` imports rewritten to `get [...] from [...]`
+    pub n_safety: int        ;; `@safety` annotations deleted (edition 2027 checks every function by default)
 end
 
 struct Edit is
@@ -203,7 +204,7 @@ end
 ;; project_2027: files without `using` already read as 2027 (Bit.hk `[edition]`), so `write` must not be rewritten
 pub fn migrate(src: string, project_2027: bool) -> Report is
     let toks: [lexer::Token] = lexer::tokenize(src)
-    let mut r: Report = Report { out: src, changed: false, skipped: "", n_println: 0, n_write: 0, n_kill: 0, n_shell_left: 0, using_changed: false, posix_added: false, n_imports: 0 }
+    let mut r: Report = Report { out: src, changed: false, skipped: "", n_println: 0, n_write: 0, n_kill: 0, n_shell_left: 0, using_changed: false, posix_added: false, n_imports: 0, n_safety: 0 }
     let n: int = toks.len()
     ;; declared edition
     let mut using_kw: int = -1
@@ -244,6 +245,25 @@ pub fn migrate(src: string, project_2027: bool) -> Report is
     while i < n is
         let t: lexer::Token = toks[i]
         let mut handled: bool = false
+        ;; `@safety` (or the file-level `@: safety`) does not exist in edition 2027: delete it, and its line when nothing else is on it
+        if is_op(t, "@") is
+            let mut last: int = -1
+            if i + 1 < n && is_word(toks[i + 1], "safety") is last = i + 1 end
+            if i + 2 < n && is_op(toks[i + 1], ":") && is_word(toks[i + 2], "safety") is last = i + 2 end
+            if last > 0 is
+                let mut e: int = toks[last].be
+                if line_start(src, t.bs) is
+                    let mut q: int = e
+                    while q < src.len() && (byte_at(src, q) == 32 || byte_at(src, q) == 9 || byte_at(src, q) == 13) is q += 1 end
+                    if q >= src.len() || byte_at(src, q) == 10 is
+                        if q < src.len() is q += 1 end
+                        e = q
+                    end
+                end
+                edits.push(Edit { a: t.bs, b: e, text: "" })
+                r.n_safety += 1
+            end
+        end
         if (t.kind == "ident" || t.kind == "kw") && i + 1 < n && is_op(toks[i + 1], "(") is
             let after_dot: bool = i > 0 && (is_op(toks[i - 1], ".") || is_op(toks[i - 1], "::"))
             if !after_dot && !has_name(user, t.text) is
