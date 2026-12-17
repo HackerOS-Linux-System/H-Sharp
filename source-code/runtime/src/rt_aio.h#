@@ -1,0 +1,79 @@
+mod rt_ptr
+
+extern static [c] is
+    fn malloc(n: int) -> int
+    fn calloc(n: int, m: int) -> int
+    fn free(p: int) -> int
+    fn close(fd: int) -> int
+    fn epoll_create1(flags: int) -> int
+    fn epoll_ctl(ep: int, op: int, fd: int, ev: int) -> int
+    fn epoll_wait(ep: int, evs: int, max: int, timeout: int) -> int
+    fn __errno_location() -> int
+    fn hsrt_epoll_layout(which: int) -> int
+end
+
+fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
+fn wr(p: int, off: int, v: int) is rt_ptr::ptr_write_i64(p, off, v) end
+fn cint(x: int) -> int is
+    let v: int = x & 4294967295
+    if v >= 2147483648 is return v - 4294967296 end
+    return v
+end
+
+;; a new poller that reports up to `max` events per wait; 0 when epoll is not available
+pub fn aio_new(max0: int) -> int is
+    if hsrt_epoll_layout(2) == 0 is return 0 end
+    let mut max: int = max0
+    if max < 1 is max = 64 end
+    let ep: int = cint(epoll_create1(524288))                ;; EPOLL_CLOEXEC
+    if ep < 0 is return 0 end
+    let b: int = calloc(1, 32)
+    wr(b, 0, ep)
+    wr(b, 8, calloc(max, hsrt_epoll_layout(0)))
+    wr(b, 16, max)
+    return b
+end
+
+fn ctl(h: int, op: int, fd: int, events: int, token: int) -> int is
+    let ev: int = calloc(1, 32)
+    rt_ptr::ptr_write_i32(ev, 0, events & 4294967295)
+    wr(ev, hsrt_epoll_layout(1), token)
+    let rc: int = cint(epoll_ctl(rd(h, 0), op, fd, ev))
+    free(ev)
+    if rc < 0 is return -1 end
+    return 0
+end
+
+;; events: 1 readable, 4 writable, 8 error, 16 hangup, 8192 peer closed its write side, 2147483648 edge-triggered.  `token` comes back with the event.
+pub fn aio_add(h: int, fd: int, events: int, token: int) -> int is return ctl(h, 1, fd, events, token) end
+pub fn aio_mod(h: int, fd: int, events: int, token: int) -> int is return ctl(h, 3, fd, events, token) end
+pub fn aio_del(h: int, fd: int) -> int is return ctl(h, 2, fd, 0, 0) end
+
+;; waits up to timeout_ms (-1 = forever, 0 = poll): the number of ready events (0 on timeout or a signal), -1 on error
+pub fn aio_wait(h: int, timeout_ms: int) -> int is
+    let n: int = cint(epoll_wait(rd(h, 0), rd(h, 8), rd(h, 16), timeout_ms))
+    if n < 0 is
+        wr(h, 24, 0)
+        if rt_ptr::ptr_read_i32(__errno_location(), 0) == 4 is return 0 end
+        return -1
+    end
+    wr(h, 24, n)
+    return n
+end
+
+pub fn aio_token(h: int, i: int) -> int is
+    if i < 0 || i >= rd(h, 24) is return -1 end
+    return rd(rd(h, 8) + i * hsrt_epoll_layout(0), hsrt_epoll_layout(1))
+end
+
+pub fn aio_flags(h: int, i: int) -> int is
+    if i < 0 || i >= rd(h, 24) is return 0 end
+    return rt_ptr::ptr_read_i32(rd(h, 8) + i * hsrt_epoll_layout(0), 0) & 4294967295
+end
+
+pub fn aio_close(h: int) is
+    if h == 0 is return end
+    close(rd(h, 0))
+    free(rd(h, 8))
+    free(h)
+end
