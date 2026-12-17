@@ -1,0 +1,12 @@
+using: 2027
+
+fn at(a: [int], i: int) -> int is
+    return a[i]
+end
+
+fn main() is
+    writeln("before")
+    let a: [int] = [1, 2, 3]
+    writeln(to_string(at(a, 7)))
+    writeln("not reached")
+end
