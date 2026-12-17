@@ -1,0 +1,6 @@
+using: 2027
+
+fn main() is
+    let z: int = 0
+    writeln(to_string(10 / z))
+end
