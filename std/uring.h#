@@ -1,0 +1,53 @@
+use "std -> bytebuf" from "bytebuf"
+
+struct Ring is
+    pub _inner: any
+end
+
+;; a ring with `entries` submission slots; check ok()
+pub fn new(entries: int) -> Ring is return Ring { _inner: __builtin_uring_new(entries) } end
+
+pub fn op_nop() -> int is return 0 end
+pub fn op_read() -> int is return 22 end
+pub fn op_write() -> int is return 23 end
+pub fn op_send() -> int is return 26 end
+pub fn op_recv() -> int is return 27 end
+pub fn op_accept() -> int is return 13 end
+pub fn op_close() -> int is return 19 end
+
+impl Ring is
+    fn ok(self) -> bool is return self._inner != 0 end
+    ;; the generic form: op, fd, buffer address, length, offset, op flags, user_data.  1 queued, 0 when the ring is full (submit first).
+    fn queue(self, op: int, fd: int, addr: int, len: int, off: int, flags: int, ud: int) -> int is
+        return __builtin_uring_queue(self._inner, op, fd, addr, len, off, flags, ud)
+    end
+    fn queue_nop(self, ud: int) -> int is return __builtin_uring_queue(self._inner, 0, 0, 0, 0, 0, 0, ud) end
+    ;; read at most `max` bytes from a socket into the buffer's spare room (result = bytes; then buf.commit(result))
+    fn queue_recv(self, fd: int, buf: bytebuf::ByteBuf, max: int, ud: int) -> int is
+        return __builtin_uring_queue(self._inner, 27, fd, buf.spare(max), max, 0, 0, ud)
+    end
+    ;; send the buffer's whole content to a socket
+    fn queue_send(self, fd: int, buf: bytebuf::ByteBuf, ud: int) -> int is
+        return __builtin_uring_queue(self._inner, 26, fd, buf.data_addr(), buf.len(), 0, 0, ud)
+    end
+    ;; read from a file or pipe at file offset `off` (-1 = the current position)
+    fn queue_read(self, fd: int, buf: bytebuf::ByteBuf, max: int, off: int, ud: int) -> int is
+        return __builtin_uring_queue(self._inner, 22, fd, buf.spare(max), max, off, 0, ud)
+    end
+    fn queue_write(self, fd: int, buf: bytebuf::ByteBuf, off: int, ud: int) -> int is
+        return __builtin_uring_queue(self._inner, 23, fd, buf.data_addr(), buf.len(), off, 0, ud)
+    end
+    ;; accept one connection on a listening socket: the result is the new socket's fd
+    fn queue_accept(self, listener_fd: int, ud: int) -> int is return __builtin_uring_queue(self._inner, 13, listener_fd, 0, 0, 0, 0, ud) end
+    fn queue_close(self, fd: int, ud: int) -> int is return __builtin_uring_queue(self._inner, 19, fd, 0, 0, 0, 0, ud) end
+    fn queued(self) -> int is return __builtin_uring_queued(self._inner) end
+    ;; submits everything queued: entries taken by the kernel, or a negative errno
+    fn submit(self) -> int is return __builtin_uring_submit(self._inner, 0) end
+    ;; ... and waits until at least `n` completions are available
+    fn submit_and_wait(self, n: int) -> int is return __builtin_uring_submit(self._inner, n) end
+    ;; takes the next finished operation off the ring: true, and then result() / user_data() describe it; false when none is ready
+    fn next(self) -> bool is return __builtin_uring_next(self._inner) == 1 end
+    fn result(self) -> int is return __builtin_uring_res(self._inner) end
+    fn user_data(self) -> int is return __builtin_uring_ud(self._inner) end
+    fn close(self) is __builtin_uring_close(self._inner) end
+end
