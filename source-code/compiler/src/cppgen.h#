@@ -676,16 +676,16 @@ pub fn generate(module: ast::Node, test_mode: bool) -> GenOut is
         for fe in fns is
             if has_attr(fe.f, "test") is tests.push(fe.f.text) end
         end
-        tail = "int main(int argc, char** argv) {{\n    _hsh_argc = argc; _hsh_argv = argv;\n    hs::TestState& st = hs::tstate();\n"
+        tail = "int main(int argc, char** argv) {{\n    _hsh_argc = argc; _hsh_argv = argv;\n    setenv(\"HSH_HASH_SEED\", \"0\", 0);   // tests iterate maps in a reproducible order unless a seed is given\n    hs::TestState& st = hs::tstate();\n"
         for t in cg::sort_strs(tests) is
-            tail = tail + "    st.cur = {cg::cpp_str_lit(t)}; st.cur_failed = false; st.run++;\n    printf(\"test %s ... \", {cg::cpp_str_lit(t)}); fflush(stdout);\n    {cg::fname(t)}();\n    if (st.cur_failed) {{ st.failed++; printf(\"FAILED\\n\"); }} else printf(\"ok\\n\");\n    fflush(stdout);\n"
+            tail = tail + "    st.cur = {cg::cpp_str_lit(t)}; st.cur_failed = false; st.run++;\n    printf(\"test %s ... \", {cg::cpp_str_lit(t)}); fflush(stdout);\n    try {{ hs::PanicGuard pg_; {cg::fname(t)}(); }} catch (hs::Panic& pn_) {{ hs::panic_report(pn_); st.cur_failed = true; }}\n    if (st.cur_failed) {{ st.failed++; printf(\"FAILED\\n\"); }} else printf(\"ok\\n\");\n    fflush(stdout);\n"
         end
         tail = tail + "    printf(\"\\ntest result: %s. %d run; %d failed; %d skipped\\n\", st.failed ? \"FAILED\" : \"ok\", st.run, st.failed, st.skipped);\n    return st.failed ? 1 : 0;\n}}\n"
     elsif has_main is
         let msig: cg::FnSig = g.fns.get("main").unwrap_or(fns_empty())
         let ret_int: bool = !cg::is_none(msig.ret) && msig.ret.tag != "Void"
-        let mut call: string = "f_main(); fflush(stdout); return 0;"
-        if ret_int is call = "int rc = (int)f_main(); fflush(stdout); return rc;" end
+        let mut call: string = "hs::PanicGuard pg_; try {{ f_main(); fflush(stdout); return 0; }} catch (hs::Panic& pn_) {{ return hs::panic_exit(pn_); }}"
+        if ret_int is call = "hs::PanicGuard pg_; try {{ int rc = (int)f_main(); fflush(stdout); return rc; }} catch (hs::Panic& pn_) {{ return hs::panic_exit(pn_); }}" end
         tail = "int main(int argc, char** argv) {{\n    _hsh_argc = argc; _hsh_argv = argv;\n    {call}\n}}\n"
     end
 
