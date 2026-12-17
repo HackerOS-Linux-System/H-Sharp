@@ -1,0 +1,23 @@
+use "std -> bytebuf" from "bytebuf"
+fn main() is
+    let b = bytebuf::new()
+    let mut i: int = 0
+    while i < 300 is
+        b.push(i)
+        i += 1
+    end
+    b.push(0)
+    b.push_str("hi")
+    println("len=" + to_string(b.len()) + " b1=" + to_string(b.get(1)) + " b255=" + to_string(b.get(255)) + " b256=" + to_string(b.get(256)) + " b300=" + to_string(b.get(300)) + " oob=" + to_string(b.get(9999)))
+    let m = bytebuf::from_string("abcd")
+    m.mask(0, 16909060)
+    println("masked=" + to_string(m.get(0)) + "," + to_string(m.get(1)) + "," + to_string(m.get(2)) + "," + to_string(m.get(3)))
+    m.mask(0, 16909060)
+    println("unmasked=" + m.to_string())
+    let u = bytebuf::new()
+    u.push_u32(3405691582)
+    u.push_u16(513)
+    println("u32=" + to_string(u.get_u32(0)) + " u16=" + to_string(u.get_u16(4)))
+    let h = bytebuf::from_hex("00ff10")
+    println("hex=" + h.to_hex() + " b64=" + h.to_base64())
+end
