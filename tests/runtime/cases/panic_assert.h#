@@ -1,0 +1,6 @@
+using: 2027
+
+fn main() is
+    assert(1 + 1 == 3, "the answer")
+    writeln("not reached")
+end
