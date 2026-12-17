@@ -1,0 +1,255 @@
+mod rt_ptr
+mod rt_state
+mod rt_mem
+
+extern static [c] is
+    fn malloc(n: int) -> int
+    fn calloc(n: int, m: int) -> int
+    fn free(p: int) -> int
+    fn pthread_mutex_init(m: int, attr: int) -> int
+    fn pthread_mutex_lock(m: int) -> int
+    fn pthread_mutex_unlock(m: int) -> int
+    fn pthread_once(ctl: int, f: int) -> int
+    fn hsrt_dlopen(name: string) -> int
+    fn hsrt_dlsym(h: int, name: string) -> int
+    fn hsrt_exe_is_static() -> int
+    fn hsrt_is_ip(host: string) -> int
+end
+
+fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
+fn wr(p: int, off: int, v: int) is rt_ptr::ptr_write_i64(p, off, v) end
+fn cint(x: int) -> int is
+    let v: int = x & 4294967295
+    if v >= 2147483648 is return v - 4294967296 end
+    return v
+end
+
+;; a malloc'd NUL-terminated copy of s (the caller frees it)
+fn dup_str(s: string) -> int is
+    let n: int = s.len()
+    let p: int = malloc(n + 1)
+    let mut i: int = 0
+    while i < n is
+        rt_ptr::ptr_write_i8(p, i, byte_at(s, i))
+        i += 1
+    end
+    rt_ptr::ptr_write_i8(p, n, 0)
+    return p
+end
+
+fn sym_name(i: int) -> string is
+    if i == 0 is return "TLS_client_method" end
+    if i == 1 is return "SSL_CTX_new" end
+    if i == 2 is return "SSL_CTX_set_verify" end
+    if i == 3 is return "SSL_CTX_set_default_verify_paths" end
+    if i == 4 is return "SSL_CTX_load_verify_locations" end
+    if i == 5 is return "SSL_CTX_ctrl" end
+    if i == 6 is return "SSL_new" end
+    if i == 7 is return "SSL_free" end
+    if i == 8 is return "SSL_set_fd" end
+    if i == 9 is return "SSL_ctrl" end
+    if i == 10 is return "SSL_set1_host" end
+    if i == 11 is return "SSL_get0_param" end
+    if i == 12 is return "X509_VERIFY_PARAM_set1_ip_asc" end
+    if i == 13 is return "SSL_connect" end
+    if i == 14 is return "SSL_read" end
+    if i == 15 is return "SSL_write" end
+    if i == 16 is return "SSL_shutdown" end
+    if i == 17 is return "SSL_get_verify_result" end
+    if i == 18 is return "SSL_get_error" end
+    if i == 19 is return "ERR_get_error" end
+    if i == 20 is return "ERR_error_string_n" end
+    if i == 21 is return "X509_verify_cert_error_string" end
+    return ""
+end
+
+fn init_state() is
+    let s: int = calloc(1, 512)
+    pthread_mutex_init(s, 0)
+    wr(rt_state::hot_slot(5), 0, s)
+end
+
+fn st() -> int is
+    pthread_once(rt_state::hot_slot(1), fn_addr(init_state))
+    return rd(rt_state::hot_slot(5), 0)
+end
+
+fn fnp(s: int, i: int) -> int is return rd(s, 128 + i * 8) end
+
+;; loads libssl / libcrypto and resolves the 22 entry points; 1 ok, else a code: 2 static executable, 3 library not found, 4 symbol missing.  Caller holds the lock.
+fn load_locked(s: int) -> int is
+    if rd(s, 64) != 0 is return rd(s, 72) end
+    if hsrt_exe_is_static() != 0 is return 2 end                  ;; (not remembered: the message is the same every time)
+    wr(s, 64, 1)
+    let mut ssl: int = hsrt_dlopen("libssl.so.3")
+    if ssl == 0 is ssl = hsrt_dlopen("libssl.so.1.1") end
+    if ssl == 0 is ssl = hsrt_dlopen("libssl.so") end
+    if ssl == 0 is ssl = hsrt_dlopen("libssl.3.dylib") end
+    if ssl == 0 is ssl = hsrt_dlopen("libssl.dylib") end
+    let mut cr: int = hsrt_dlopen("libcrypto.so.3")
+    if cr == 0 is cr = hsrt_dlopen("libcrypto.so.1.1") end
+    if cr == 0 is cr = hsrt_dlopen("libcrypto.so") end
+    if cr == 0 is cr = hsrt_dlopen("libcrypto.3.dylib") end
+    if cr == 0 is cr = hsrt_dlopen("libcrypto.dylib") end
+    if ssl == 0 || cr == 0 is
+        wr(s, 72, 3)
+        return 3
+    end
+    let mut i: int = 0
+    while i < 22 is
+        let mut lib: int = ssl
+        if i == 12 || i == 19 || i == 20 || i == 21 is lib = cr end
+        let f: int = hsrt_dlsym(lib, sym_name(i))
+        if f == 0 is
+            wr(s, 72, 4)
+            return 4
+        end
+        wr(s, 128 + i * 8, f)
+        i += 1
+    end
+    wr(s, 72, 1)
+    return 1
+end
+
+fn load_msg(code: int) -> string is
+    if code == 2 is return "TLS needs a dynamically linked program (libssl is loaded at run time, which a static executable cannot do safely): build with `h# compile --dynamic`" end
+    if code == 3 is return "TLS is not available: libssl / libcrypto (OpenSSL 1.1 or 3) were not found on this system" end
+    return "TLS is not available: the installed OpenSSL does not export the expected API"
+end
+
+;; the text of the newest OpenSSL error
+fn last_error(s: int) -> string is
+    let e: int = call_ptr0(fnp(s, 19))
+    if e == 0 is return "unknown error" end
+    let b: int = malloc(256)
+    rt_ptr::ptr_write_i8(b, 0, 0)
+    call_ptr3(fnp(s, 20), e, b, 256)
+    let r: string = rt_mem::text_at(b)
+    free(b)
+    return r
+end
+
+;; the private CA bundle to trust instead of the system store ("" = system store); applies to connections made after the call
+pub fn tls_set_ca(path: string) is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    if rd(s, 96) != 0 is free(rd(s, 96)) end
+    wr(s, 96, dup_str(path))
+    wr(s, 80, 0)
+    pthread_mutex_unlock(s)
+end
+
+;; turns verification off (testing only)
+pub fn tls_set_insecure(on: int) is
+    let s: int = st()
+    pthread_mutex_lock(s)
+    wr(s, 88, on)
+    wr(s, 80, 0)
+    pthread_mutex_unlock(s)
+end
+
+;; TLS handshake on a connected socket: the SSL* or 0; on failure the reason is written (NUL-terminated) to errbuf[0..cap)
+pub fn tls_connect(fd: int, host: string, errbuf: int, cap: int) -> int is
+    let s: int = st()
+    let mut ctx: int = 0
+    let mut insecure: int = 0
+    pthread_mutex_lock(s)
+    let code: int = load_locked(s)
+    if code != 1 is
+        pthread_mutex_unlock(s)
+        put_err(errbuf, cap, load_msg(code))
+        return 0
+    end
+    if rd(s, 80) == 0 is
+        let c: int = call_ptr1(fnp(s, 1), call_ptr0(fnp(s, 0)))                 ;; SSL_CTX_new(TLS_client_method())
+        if c == 0 is
+            let m: string = "TLS: cannot create a context: " + last_error(s)
+            pthread_mutex_unlock(s)
+            put_err(errbuf, cap, m)
+            return 0
+        end
+        call_ptr4(fnp(s, 5), c, 123, 771, 0)                                    ;; SSL_CTX_ctrl(SET_MIN_PROTO_VERSION, TLS 1.2)
+        let mut mode: int = 1
+        if rd(s, 88) != 0 is mode = 0 end
+        call_ptr3(fnp(s, 2), c, mode, 0)                                        ;; SSL_CTX_set_verify(PEER / NONE)
+        call_ptr1(fnp(s, 3), c)                                                 ;; default verify paths
+        if rd(s, 96) != 0 is
+            if cint(call_ptr3(fnp(s, 4), c, rd(s, 96), 0)) == 0 is
+                let m2: string = "TLS: cannot load the CA file " + rt_mem::text_at(rd(s, 96))
+                pthread_mutex_unlock(s)
+                put_err(errbuf, cap, m2)
+                return 0
+            end
+        end
+        wr(s, 80, c)
+    end
+    ctx = rd(s, 80)
+    insecure = rd(s, 88)
+    pthread_mutex_unlock(s)
+    let ssl: int = call_ptr1(fnp(s, 6), ctx)                                    ;; SSL_new
+    if ssl == 0 is
+        put_err(errbuf, cap, "TLS: cannot create a session: " + last_error(s))
+        return 0
+    end
+    call_ptr2(fnp(s, 8), ssl, fd)                                               ;; SSL_set_fd
+    let hp: int = dup_str(host)
+    let ip: bool = hsrt_is_ip(host) != 0
+    if !ip is call_ptr4(fnp(s, 9), ssl, 55, 0, hp) end                          ;; SNI: SSL_CTRL_SET_TLSEXT_HOSTNAME
+    if insecure == 0 is
+        if ip is call_ptr2(fnp(s, 12), call_ptr1(fnp(s, 11), ssl), hp) else call_ptr2(fnp(s, 10), ssl, hp) end
+    end
+    let rc: int = cint(call_ptr1(fnp(s, 13), ssl))                              ;; SSL_connect
+    free(hp)
+    if rc != 1 is
+        let vr: int = call_ptr1(fnp(s, 17), ssl)                                ;; SSL_get_verify_result
+        if vr != 0 is
+            put_err(errbuf, cap, "TLS certificate verification failed: " + rt_mem::text_at(call_ptr1(fnp(s, 21), vr)))
+        else
+            put_err(errbuf, cap, "TLS handshake failed: " + last_error(s))
+        end
+        call_ptr1(fnp(s, 7), ssl)
+        return 0
+    end
+    return ssl
+end
+
+fn put_err(errbuf: int, cap: int, msg: string) is
+    if errbuf == 0 || cap < 2 is return end
+    let n: int = msg.len()
+    let mut m: int = n
+    if m > cap - 1 is m = cap - 1 end
+    let mut i: int = 0
+    while i < m is
+        rt_ptr::ptr_write_i8(errbuf, i, byte_at(msg, i))
+        i += 1
+    end
+    rt_ptr::ptr_write_i8(errbuf, m, 0)
+end
+
+;; bytes read, 0 at the end of the stream (close_notify, or the peer closed without one - common with Connection: close), -1 on error
+pub fn tls_read(ssl: int, buf: int, n: int) -> int is
+    let s: int = st()
+    let r: int = cint(call_ptr3(fnp(s, 14), ssl, buf, n))
+    if r > 0 is return r end
+    let e: int = cint(call_ptr2(fnp(s, 18), ssl, r))
+    if e == 6 is return 0 end                                                   ;; SSL_ERROR_ZERO_RETURN
+    if e == 5 && r == 0 is return 0 end                                         ;; SSL_ERROR_SYSCALL, EOF
+    if e == 1 is
+        let q: int = call_ptr0(fnp(s, 19))
+        if (q & 8388607) == 294 is return 0 end                                 ;; SSL_R_UNEXPECTED_EOF_WHILE_READING (OpenSSL 3)
+    end
+    return -1
+end
+
+pub fn tls_write(ssl: int, buf: int, n: int) -> int is
+    let s: int = st()
+    let r: int = cint(call_ptr3(fnp(s, 15), ssl, buf, n))
+    if r > 0 is return r end
+    return -1
+end
+
+pub fn tls_close(ssl: int) is
+    let s: int = st()
+    call_ptr1(fnp(s, 16), ssl)
+    call_ptr1(fnp(s, 7), ssl)
+end
