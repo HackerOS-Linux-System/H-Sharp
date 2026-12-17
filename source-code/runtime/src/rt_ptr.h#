@@ -153,11 +153,12 @@ pub fn ptr_write_ptr(p: int, off: int, val: int) is
 end
 
 ;; ── blocks from arc_alloc / rc_alloc: header { count: i64, weak: i64, size: u64 } = 24 bytes right before the pointer ──
-;; core.c hsh_rc_alloc(n): count = 1, weak = 0, size = n; the block itself is zeroed here (the C leaves it uninitialised)
+;; core.c hsh_rc_alloc(n): count = 1, weak = 1 (the strong references' implicit weak reference, see rt_mem::rc_release; the C had 0), size = n; the block itself is zeroed here (the C leaves it uninitialised)
 pub fn rc_alloc(n: int) -> int is
     let h: int = calloc(1, 24 + n)
     if h == 0 is return 0 end
     poke_le(h, 8, 1)
+    poke_le(h + 8, 8, 1)
     poke_le(h + 16, 8, n)
     return h + 24
 end
