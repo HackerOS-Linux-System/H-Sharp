@@ -1,0 +1,26 @@
+struct Poller is
+    pub _inner: any
+end
+
+pub fn readable() -> int is return 1 end
+pub fn writable() -> int is return 4 end
+pub fn error() -> int is return 8 end
+pub fn hangup() -> int is return 16 end
+pub fn peer_closed() -> int is return 8192 end
+pub fn edge_triggered() -> int is return 2147483648 end
+
+;; a poller reporting at most `max` events per wait (check `ok()`: epoll may be unavailable on this platform)
+pub fn new(max: int) -> Poller is return Poller { _inner: __builtin_aio_new(max) } end
+
+impl Poller is
+    fn ok(self) -> bool is return self._inner != 0 end
+    ;; 0 on success, -1 on error (bad fd, already registered ...)
+    fn add(self, fd: int, events: int, token: int) -> int is return __builtin_aio_add(self._inner, fd, events, token) end
+    fn modify(self, fd: int, events: int, token: int) -> int is return __builtin_aio_mod(self._inner, fd, events, token) end
+    fn remove(self, fd: int) -> int is return __builtin_aio_del(self._inner, fd) end
+    ;; waits up to timeout_ms (-1 = forever, 0 = just poll): the number of ready events, 0 on timeout, -1 on error
+    fn wait(self, timeout_ms: int) -> int is return __builtin_aio_wait(self._inner, timeout_ms) end
+    fn token(self, i: int) -> int is return __builtin_aio_token(self._inner, i) end
+    fn flags(self, i: int) -> int is return __builtin_aio_flags(self._inner, i) end
+    fn close(self) is __builtin_aio_close(self._inner) end
+end
