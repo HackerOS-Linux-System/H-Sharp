@@ -1,0 +1,10 @@
+use "std -> sync" from "sync"
+
+fn main() is
+    sync::atomic_new("n", 0)
+    println("cas1=" + to_string(sync::atomic_cas("n", 0, 5)))
+    println("cas2=" + to_string(sync::atomic_cas("n", 0, 7)))
+    println("swap=" + to_string(sync::atomic_swap("n", 9)))
+    println("val=" + to_string(sync::atomic_load_ord("n", sync::ord_acquire())))
+    println("add=" + to_string(sync::atomic_add_ord("n", 3, sync::ord_seq_cst())))
+end
