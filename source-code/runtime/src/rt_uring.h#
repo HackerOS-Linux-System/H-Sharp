@@ -1,0 +1,163 @@
+mod rt_ptr
+
+extern static [c] is
+    fn calloc(n: int, m: int) -> int
+    fn free(p: int) -> int
+    fn mmap(addr: int, len: int, prot: int, flags: int, fd: int, off: int) -> int
+    fn munmap(addr: int, len: int) -> int
+    fn close(fd: int) -> int
+    fn hsrt_syscall6(n: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int
+    fn hsrt_atomic_load32(addr: int, ord: int) -> int
+    fn hsrt_atomic_store32(addr: int, v: int, ord: int) -> int
+    fn hsrt_uring_layout(which: int) -> int
+end
+
+fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
+fn wr(p: int, off: int, v: int) is rt_ptr::ptr_write_i64(p, off, v) end
+fn u32at(p: int, off: int) -> int is return rt_ptr::ptr_read_i32(p, off) & 4294967295 end
+fn L(i: int) -> int is return hsrt_uring_layout(i) end
+fn cint(x: int) -> int is
+    let v: int = x & 4294967295
+    if v >= 2147483648 is return v - 4294967296 end
+    return v
+end
+
+;; a ring with `entries` submission slots (the kernel rounds up to a power of two); 0 when io_uring is unavailable (old kernel, seccomp, non-Linux)
+pub fn uring_new(entries: int) -> int is
+    if L(0) == 0 is return 0 end
+    let params: int = calloc(1, L(0))
+    let fd: int = hsrt_syscall6(425, entries, params, 0, 0, 0, 0)
+    if fd < 0 is
+        free(params)
+        return 0
+    end
+    let sq_entries: int = u32at(params, L(10))
+    let cq_entries: int = u32at(params, L(11))
+    let single: bool = (u32at(params, L(9)) & L(18)) != 0
+    let mut sq_size: int = u32at(params, L(4)) + sq_entries * 4
+    let mut cq_size: int = u32at(params, L(8)) + cq_entries * L(14)
+    if single is
+        if cq_size > sq_size is sq_size = cq_size end
+        cq_size = sq_size
+    end
+    ;; PROT_READ|PROT_WRITE = 3, MAP_SHARED|MAP_POPULATE = 0x8001
+    let sq: int = mmap(0, sq_size, 3, 32769, fd, L(15))
+    if sq == -1 is
+        close(fd)
+        free(params)
+        return 0
+    end
+    let mut cq: int = sq
+    if !single is
+        cq = mmap(0, cq_size, 3, 32769, fd, L(16))
+        if cq == -1 is
+            munmap(sq, sq_size)
+            close(fd)
+            free(params)
+            return 0
+        end
+    end
+    let sqes_size: int = sq_entries * L(13)
+    let sqes: int = mmap(0, sqes_size, 3, 32769, fd, L(17))
+    if sqes == -1 is
+        munmap(sq, sq_size)
+        if !single is munmap(cq, cq_size) end
+        close(fd)
+        free(params)
+        return 0
+    end
+    let b: int = calloc(1, 256)
+    wr(b, 0, fd)
+    wr(b, 8, sq)
+    wr(b, 16, cq)
+    wr(b, 24, sqes)
+    wr(b, 32, sq_entries)
+    wr(b, 40, cq_entries)
+    wr(b, 80, sq_size)
+    wr(b, 88, cq_size)
+    wr(b, 96, sqes_size)
+    if single is wr(b, 104, 1) end
+    wr(b, 120, u32at(params, L(1)))
+    wr(b, 128, u32at(params, L(2)))
+    wr(b, 136, u32at(params, L(3)))
+    wr(b, 144, u32at(params, L(4)))
+    wr(b, 152, u32at(params, L(5)))
+    wr(b, 160, u32at(params, L(6)))
+    wr(b, 168, u32at(params, L(7)))
+    wr(b, 176, u32at(params, L(8)))
+    wr(b, 48, hsrt_atomic_load32(sq + u32at(params, L(2)), 0))
+    free(params)
+    return b
+end
+
+;; Queue one operation: op = IORING_OP_*, fd, addr (a buffer address or 0), len, off (file offset / second argument), flags32 (rw / accept / msg flags),
+;; user_data (returned with the completion).  1 queued, 0 when the submission ring is full (submit first).
+pub fn uring_queue(h: int, op: int, fd: int, addr: int, len: int, off: int, flags32: int, user_data: int) -> int is
+    let sq: int = rd(h, 8)
+    let entries: int = rd(h, 32)
+    let head: int = hsrt_atomic_load32(sq + rd(h, 120), 1)
+    let tail: int = rd(h, 48)
+    if ((tail - head) & 4294967295) >= entries is return 0 end
+    let idx: int = tail & (entries - 1)
+    let sqe: int = rd(h, 24) + idx * L(13)
+    let mut i: int = 0
+    while i < L(13) is
+        wr(sqe, i, 0)
+        i += 8
+    end
+    rt_ptr::ptr_write_i8(sqe, 0, op)
+    rt_ptr::ptr_write_i32(sqe, 4, fd & 4294967295)
+    wr(sqe, 8, off)
+    wr(sqe, 16, addr)
+    rt_ptr::ptr_write_i32(sqe, 24, len & 4294967295)
+    rt_ptr::ptr_write_i32(sqe, 28, flags32 & 4294967295)
+    wr(sqe, 32, user_data)
+    rt_ptr::ptr_write_i32(sq + rd(h, 144) + idx * 4, 0, idx)          ;; slot -> SQE index (identity)
+    wr(h, 48, tail + 1)
+    wr(h, 112, rd(h, 112) + 1)
+    return 1
+end
+
+;; entries queued but not yet submitted
+pub fn uring_queued(h: int) -> int is return rd(h, 112) end
+
+;; Hand the queued entries to the kernel (one syscall).  wait_nr > 0 also waits until that many completions are available.
+;; Returns how many entries the kernel took, or a negative errno.
+pub fn uring_submit(h: int, wait_nr: int) -> int is
+    hsrt_atomic_store32(rd(h, 8) + rd(h, 128), rd(h, 48), 2)          ;; publish the new tail (release) before the kernel looks
+    let mut flags: int = 0
+    if wait_nr > 0 is flags = L(19) end
+    let r: int = hsrt_syscall6(426, rd(h, 0), rd(h, 112), wait_nr, flags, 0, 0)
+    if r >= 0 is wr(h, 112, rd(h, 112) - r) end
+    if r == -4 is return 0 end                                          ;; EINTR
+    return r
+end
+
+;; Take the next completion off the ring: 1 and its result / user_data / flags (uring_res / uring_ud / uring_cflags), or 0 when none is ready.
+;; result is the operation's return value (bytes, a new fd ...) or a negative errno.
+pub fn uring_next(h: int) -> int is
+    let cq: int = rd(h, 16)
+    let head: int = hsrt_atomic_load32(cq + rd(h, 152), 0)
+    let tail: int = hsrt_atomic_load32(cq + rd(h, 160), 1)
+    if head == tail is return 0 end
+    let mask: int = u32at(cq, rd(h, 168))
+    let cqe: int = cq + rd(h, 176) + (head & mask) * L(14)
+    wr(h, 64, rd(cqe, 0))
+    wr(h, 56, cint(rt_ptr::ptr_read_i32(cqe, 8)))
+    wr(h, 72, u32at(cqe, 12))
+    hsrt_atomic_store32(cq + rd(h, 152), head + 1, 2)                  ;; give the slot back (release)
+    return 1
+end
+
+pub fn uring_res(h: int) -> int is return rd(h, 56) end
+pub fn uring_ud(h: int) -> int is return rd(h, 64) end
+pub fn uring_cflags(h: int) -> int is return rd(h, 72) end
+
+pub fn uring_close(h: int) is
+    if h == 0 is return end
+    munmap(rd(h, 24), rd(h, 96))
+    if rd(h, 104) == 0 is munmap(rd(h, 16), rd(h, 88)) end
+    munmap(rd(h, 8), rd(h, 80))
+    close(rd(h, 0))
+    free(h)
+end
