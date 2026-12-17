@@ -1,0 +1,261 @@
+mod rt_ptr
+mod rt_state
+
+extern static [c] is
+    fn malloc(n: int) -> int
+    fn calloc(n: int, m: int) -> int
+    fn free(p: int) -> int
+    fn realloc(p: int, n: int) -> int
+    fn getenv(name: string) -> int
+    fn atol(p: int) -> int
+    fn sysconf(name: int) -> int
+    fn pthread_create(t: int, attr: int, f: int, arg: int) -> int
+    fn pthread_detach(t: int) -> int
+    fn pthread_mutex_init(m: int, attr: int) -> int
+    fn pthread_mutex_lock(m: int) -> int
+    fn pthread_mutex_unlock(m: int) -> int
+    fn pthread_cond_init(c: int, attr: int) -> int
+    fn pthread_cond_wait(c: int, m: int) -> int
+    fn pthread_cond_signal(c: int) -> int
+    fn pthread_key_create(key: int, dtor: int) -> int
+    fn pthread_getspecific(key: int) -> int
+    fn pthread_setspecific(key: int, val: int) -> int
+    fn pthread_once(ctl: int, f: int) -> int
+    fn sched_yield() -> int
+    fn hsrt_atomic_load64(addr: int, ord: int) -> int
+    fn hsrt_atomic_store64(addr: int, v: int, ord: int) -> int
+    fn hsrt_atomic_fetch_add64(addr: int, v: int, ord: int) -> int
+    fn hsrt_atomic_cas64(addr: int, expected: int, desired: int, ord: int) -> int
+end
+
+fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
+fn wr(p: int, off: int, v: int) is rt_ptr::ptr_write_i64(p, off, v) end
+
+;; ── deques: the lock-free Chase-Lev work-stealing deque (Chase & Lev 2005, with the C11 memory orders of Le et al. 2013) ──
+;; The owner pushes and pops at the BOTTOM, thieves take from the TOP with one compare-and-swap; nobody ever takes a lock.  `top` and
+;; `bottom` are seq_cst (order 4); the slots are relaxed atomics, published by the release store of `bottom`.  The ring grows by powers of two
+;; (owner only); a superseded ring is left in place - a thief may still be reading it - and chained through its header, so the memory of
+;; growth is bounded by 2x the final size.
+;;   deque { _ @0, _ @8, _ @16, _ @24, _ @32, _ @40, _ @48, _ @56, array* @64, top @72, bottom @80 }
+;;   array { capacity @0, previous array @8, slots @16.. }
+fn arr_new(cap: int) -> int is
+    let a: int = malloc(16 + cap * 8)
+    wr(a, 0, cap)
+    wr(a, 8, 0)
+    return a
+end
+
+fn dq_new(cap: int) -> int is
+    let d: int = calloc(1, 128)
+    wr(d, 64, arr_new(cap))
+    wr(d, 72, 0)
+    wr(d, 80, 0)
+    return d
+end
+
+fn slot_get(a: int, i: int) -> int is return hsrt_atomic_load64(a + 16 + (i & (rd(a, 0) - 1)) * 8, 0) end
+fn slot_put(a: int, i: int, v: int) is hsrt_atomic_store64(a + 16 + (i & (rd(a, 0) - 1)) * 8, v, 0) end
+
+;; owner only
+fn dq_push(d: int, v: int) is
+    let b: int = hsrt_atomic_load64(d + 80, 0)
+    let t: int = hsrt_atomic_load64(d + 72, 1)
+    let mut a: int = hsrt_atomic_load64(d + 64, 1)
+    if b - t >= rd(a, 0) - 1 is
+        let na: int = arr_new(rd(a, 0) * 2)
+        let mut i: int = t
+        while i < b is
+            slot_put(na, i, slot_get(a, i))
+            i += 1
+        end
+        wr(na, 8, a)                                   ;; keep the old ring reachable: a thief may be reading it
+        hsrt_atomic_store64(d + 64, na, 2)
+        a = na
+    end
+    slot_put(a, b, v)
+    hsrt_atomic_store64(d + 80, b + 1, 2)             ;; release: the slot is written before the new bottom is visible
+end
+
+;; owner only: the newest item, or 0 when empty
+fn dq_pop_bottom(d: int) -> int is
+    let b: int = hsrt_atomic_load64(d + 80, 0) - 1
+    let a: int = hsrt_atomic_load64(d + 64, 1)
+    hsrt_atomic_store64(d + 80, b, 4)
+    let t: int = hsrt_atomic_load64(d + 72, 4)
+    if t > b is
+        hsrt_atomic_store64(d + 80, b + 1, 0)         ;; it was empty: undo
+        return 0
+    end
+    let v: int = slot_get(a, b)
+    if t == b is
+        ;; the last item: race the thieves for it
+        let seen: int = hsrt_atomic_cas64(d + 72, t, t + 1, 4)
+        hsrt_atomic_store64(d + 80, b + 1, 0)
+        if seen != t is return 0 end
+    end
+    return v
+end
+
+;; any thread: the OLDEST item, or 0 when empty or when another thread won the race for it
+fn dq_steal_top(d: int) -> int is
+    let t: int = hsrt_atomic_load64(d + 72, 4)
+    let b: int = hsrt_atomic_load64(d + 80, 4)
+    if t >= b is return 0 end
+    let a: int = hsrt_atomic_load64(d + 64, 1)
+    let v: int = slot_get(a, t)
+    let seen: int = hsrt_atomic_cas64(d + 72, t, t + 1, 4)
+    if seen != t is return 0 end
+    return v
+end
+
+;; unlocked emptiness hint (only a hint: the answer may be stale by the time it is used)
+fn dq_nonempty(d: int) -> bool is return hsrt_atomic_load64(d + 80, 0) != hsrt_atomic_load64(d + 72, 0) end
+
+;; ── the pool ──
+fn pool_init() is
+    let p: int = calloc(1, 256)
+    pthread_mutex_init(p, 0)
+    pthread_cond_init(p + 64, 0)
+    wr(p, 152, calloc(4097, 8))
+    wr(p, 160, dq_new(64))
+    let mut cap: int = 0
+    let env: int = getenv("HSH_MAX_TASKS")
+    if env != 0 && rt_ptr::ptr_read_i8(env, 0) != 0 is cap = atol(env) end
+    if cap <= 0 is
+        let mut cores: int = sysconf(84)
+        if cores < 1 is cores = 1 end
+        cap = cores * 64
+    end
+    if cap < 64 is cap = 64 end
+    if cap > 4096 is cap = 4096 end
+    wr(p, 168, cap)
+    pthread_key_create(p + 176, 0)
+    wr(rt_state::hot_slot(6), 0, p)
+end
+
+fn pool() -> int is
+    pthread_once(rt_state::hot_slot(7), fn_addr(pool_init))
+    return rd(rt_state::hot_slot(6), 0)
+end
+
+;; HSH_POOL=0 -> a thread per task, as before
+pub fn enabled() -> bool is
+    let env: int = getenv("HSH_POOL")
+    if env != 0 && rt_ptr::ptr_read_i8(env, 0) == 48 && rt_ptr::ptr_read_i8(env, 1) == 0 is return false end
+    return true
+end
+
+fn key_of(p: int) -> int is return rt_ptr::ptr_read_i32(p, 176) & 4294967295 end
+
+;; the next piece of work for worker `me`, or 0: own deque, then the injector, then steal
+fn find_work(p: int, me: int) -> int is
+    let mut item: int = dq_pop_bottom(me)
+    if item != 0 is return item end
+    if hsrt_atomic_load64(p + 136, 1) <= 0 is return 0 end         ;; nothing queued anywhere: do not walk the other deques
+    let inj: int = rd(p, 160)
+    if dq_nonempty(inj) is
+        item = dq_steal_top(inj)
+        if item != 0 is return item end
+    end
+    let n: int = hsrt_atomic_load64(p + 144, 1)
+    if n > 1 is
+        let start: int = (me / 128) % n
+        let mut k: int = 0
+        while k < n is
+            let v: int = rd(rd(p, 152), ((start + k) % n) * 8)
+            if v != 0 && v != me && dq_nonempty(v) is      ;; unlocked emptiness hint first: most deques are empty
+                item = dq_steal_top(v)
+                if item != 0 is
+                    hsrt_atomic_fetch_add64(p + 184, 1, 0)
+                    return item
+                end
+            end
+            k += 1
+        end
+    end
+    return 0
+end
+
+fn worker_main(me: int) -> int is
+    let p: int = pool()
+    pthread_setspecific(key_of(p), me)
+    while true is
+        let item: int = find_work(p, me)
+        if item != 0 is
+            hsrt_atomic_fetch_add64(p + 136, -1, 3)
+            let f: int = rd(item, 0)
+            let a: int = rd(item, 8)
+            free(item)
+            call_ptr1(f, a)
+        else
+            pthread_mutex_lock(p)
+            if rd(p, 136) == 0 is
+                wr(p, 128, rd(p, 128) + 1)
+                pthread_cond_wait(p + 64, p)
+                wr(p, 128, rd(p, 128) - 1)
+                pthread_mutex_unlock(p)
+            else
+                pthread_mutex_unlock(p)
+                sched_yield()          ;; work is queued but another worker is taking it right now
+            end
+        end
+    end
+    return 0
+end
+
+;; run fn_ptr(arg) on a pool thread; 1 when queued, 0 when no worker could be started and none exists
+pub fn submit(fn_ptr: int, arg: int) -> int is
+    let p: int = pool()
+    let item: int = malloc(16)
+    if item == 0 is return 0 end
+    wr(item, 0, fn_ptr)
+    wr(item, 8, arg)
+    let me: int = pthread_getspecific(key_of(p))
+    if me != 0 is dq_push(me, item) end                    ;; a worker owns its deque: no lock
+    pthread_mutex_lock(p)
+    if me == 0 is dq_push(rd(p, 160), item) end            ;; the injector has many producers: they take turns under the pool lock
+    wr(p, 136, rd(p, 136) + 1)
+    let n: int = rd(p, 144)
+    if rd(p, 136) > rd(p, 128) && n < rd(p, 168) is
+        ;; more queued work than idle workers: another worker (elastic growth: queued work behind a blocked task must not wait for it)
+        let d: int = dq_new(64)
+        wr(rd(p, 152), n * 8, d)
+        let tid: int = calloc(1, 16)
+        let rc: int = pthread_create(tid, 0, fn_addr(worker_main), d) & 4294967295
+        if rc == 0 is
+            pthread_detach(rd(tid, 0))
+            hsrt_atomic_store64(p + 144, n + 1, 3)
+            wr(p, 192, rd(p, 192) + 1)
+        else
+            wr(rd(p, 152), n * 8, 0)
+            free(rd(d, 64))
+            free(d)
+            if n == 0 is
+                free(tid)
+                pthread_mutex_unlock(p)
+                ;; nobody can run it: take it back so the caller can report the failure
+                let back: int = dq_steal_top(rd(p, 160))
+                if back != 0 is free(back) end
+                hsrt_atomic_fetch_add64(p + 136, -1, 3)
+                return 0
+            end
+            pthread_cond_signal(p + 64)
+        end
+        free(tid)
+    else
+        pthread_cond_signal(p + 64)
+    end
+    pthread_mutex_unlock(p)
+    return 1
+end
+
+;; statistics for tests / diagnostics: 0 workers, 1 idle, 2 queued, 3 steals, 4 workers started
+pub fn stat(which: int) -> int is
+    let p: int = pool()
+    if which == 0 is return hsrt_atomic_load64(p + 144, 1) end
+    if which == 1 is return rd(p, 128) end
+    if which == 2 is return hsrt_atomic_load64(p + 136, 1) end
+    if which == 3 is return hsrt_atomic_load64(p + 184, 1) end
+    if which == 4 is return rd(p, 192) end
+    return 0
+end
