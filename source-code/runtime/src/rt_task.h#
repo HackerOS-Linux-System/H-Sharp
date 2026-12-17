@@ -1,6 +1,7 @@
 mod rt_ptr
 mod rt_state
 mod rt_io
+mod rt_pool
 
 extern static [c] is
     fn pthread_mutex_lock(m: int) -> int
@@ -30,9 +31,25 @@ extern static [c] is
     fn memmove(dst: int, src: int, n: int) -> int
     fn malloc(n: int) -> int
     fn strlen(p: int) -> int
+    fn hsrt_task_layout(which: int) -> int
 end
 
-fn magic() -> int is return 79522532966739 end
+;; The layout of the task descriptor comes from the C++ side, which is the only place that knows sizeof(pthread_mutex_t) /
+;; sizeof(pthread_cond_t) / sizeof(sem_t) of the target libc (compile-time constants in hsharp_rt.hpp, static_assert-ed there):
+;; 0 pthread_t offset, 1 fn, 2 args, 3 result, 4 done, 5 mutex, 6 cond, 7 descriptor size, 8 sizeof(sem_t), 9 pthread_once_t offset in the semaphore slot.
+;; (Hard-coded 48 / 88 / 136 were the x86_64 values; glibc aarch64 has a 48-byte mutex, so the mutex and the condvar overlapped there.)
+fn off_tid() -> int is return hsrt_task_layout(0) end
+fn off_fn() -> int is return hsrt_task_layout(1) end
+fn off_args() -> int is return hsrt_task_layout(2) end
+fn off_result() -> int is return hsrt_task_layout(3) end
+fn off_done() -> int is return hsrt_task_layout(4) end
+fn off_mutex() -> int is return hsrt_task_layout(5) end
+fn off_cond() -> int is return hsrt_task_layout(6) end
+fn desc_size() -> int is return hsrt_task_layout(7) end
+
+;; the word at offset 0 of a live descriptor: a constant XOR-ed with the descriptor's own address, so a stray integer that happens to
+;; point at some other 8 bytes holding the constant is not taken for a task
+fn magic_for(h: int) -> int is return 79522532966739 ^ h end
 
 ;; a C int returned in a 64-bit register: low 32 bits, sign-extended
 fn cint(x: int) -> int is
@@ -44,22 +61,25 @@ end
 ;; hsh_looks_like_task_ptr + the magic check: true when `h` points at a task descriptor
 fn is_task(h: int) -> bool is
     if h == 0 || h < 65536 is return false end
-    return rt_ptr::ptr_read_i64(h, 0) == magic()
+    if (h & 15) != 0 is return false end                 ;; descriptors come from calloc: 16-byte aligned
+    if h > 281474976710655 is return false end           ;; above the 48-bit user address space: not a pointer
+    return rt_ptr::ptr_read_i64(h, 0) == magic_for(h)
 end
 
 ;; core.c hsh_task_wait
 pub fn task_wait(handle: int) -> int is
     if handle == 0 is return 0 end
     if !is_task(handle) is return handle end
-    let mu: int = handle + 48
-    let cv: int = handle + 88
+    let mu: int = handle + off_mutex()
+    let cv: int = handle + off_cond()
     pthread_mutex_lock(mu)
-    while rt_ptr::ptr_read_i32(handle, 40) == 0 is
+    while rt_ptr::ptr_read_i32(handle, off_done()) == 0 is
         pthread_cond_wait(cv, mu)
     end
-    let result: int = rt_ptr::ptr_read_i64(handle, 32)
+    let result: int = rt_ptr::ptr_read_i64(handle, off_result())
     pthread_mutex_unlock(mu)
-    pthread_join(rt_ptr::ptr_read_i64(handle, 8), 0)
+    let tid: int = rt_ptr::ptr_read_i64(handle, off_tid())
+    if tid != 0 is pthread_join(tid, 0) end              ;; pooled tasks have no thread of their own to join
     pthread_mutex_destroy(mu)
     pthread_cond_destroy(cv)
     rt_ptr::buf_free(handle)
@@ -82,15 +102,15 @@ pub fn task_wait_timeout(handle: int, ms0: int) -> int is
     end
     rt_ptr::ptr_write_i64(ts, 0, sec)
     rt_ptr::ptr_write_i64(ts, 8, nsec)
-    let mu: int = handle + 48
-    let cv: int = handle + 88
+    let mu: int = handle + off_mutex()
+    let cv: int = handle + off_cond()
     pthread_mutex_lock(mu)
     let mut waiting: bool = true
-    while waiting && rt_ptr::ptr_read_i32(handle, 40) == 0 is
+    while waiting && rt_ptr::ptr_read_i32(handle, off_done()) == 0 is
         let rc: int = cint(pthread_cond_timedwait(cv, mu, ts))
         if rc != 0 is waiting = false end
     end
-    let ready: int = rt_ptr::ptr_read_i32(handle, 40)
+    let ready: int = rt_ptr::ptr_read_i32(handle, off_done())
     pthread_mutex_unlock(mu)
     rt_ptr::buf_free(ts)
     if ready != 0 is return 1 end
@@ -112,8 +132,8 @@ end
 
 ;; ── spawning (core.c / async_rt.c hsh_task_spawn, hsh_task_spawn_shell) ──
 ;; A thread entry point is an H# function whose address `fn_addr` hands to pthread_create; the task body is called through `call_ptr1`.
-;; The task descriptor is the 136-byte block task_wait / task_wait_timeout / task_join_all above read field by field
-;; (magic @0, pthread_t @8, fn @16, args @24, result @32, done @40, mutex @48, cond @88).  The bounded-concurrency semaphore
+;; The task descriptor is the block task_wait / task_wait_timeout / task_join_all above read field by field (layout: see off_*() at the top;
+;; on x86_64 glibc/musl: magic @0, pthread_t @8, fn @16, args @24, result @32, done @40, mutex @48, cond @88, 136 bytes).  The bounded-concurrency semaphore
 ;; (HSH_MAX_TASKS, else 64 per core clamped to 64..4096) lives in a process-global slot (sem_t @0, pthread_once_t @40), initialised once.
 fn sem_slot() -> int is return rt_state::hot_slot(4) end
 
@@ -133,35 +153,41 @@ end
 
 ;; the pthread start routine: run the task body, publish the result under the task's mutex, free the concurrency slot
 fn task_trampoline(t: int) -> int is
-    let r: int = call_ptr1(rt_ptr::ptr_read_i64(t, 16), rt_ptr::ptr_read_i64(t, 24))
-    pthread_mutex_lock(t + 48)
-    rt_ptr::ptr_write_i64(t, 32, r)
-    rt_ptr::ptr_write_i32(t, 40, 1)
-    pthread_cond_broadcast(t + 88)
-    pthread_mutex_unlock(t + 48)
+    let r: int = call_ptr1(rt_ptr::ptr_read_i64(t, off_fn()), rt_ptr::ptr_read_i64(t, off_args()))
+    pthread_mutex_lock(t + off_mutex())
+    rt_ptr::ptr_write_i64(t, off_result(), r)
+    rt_ptr::ptr_write_i32(t, off_done(), 1)
+    pthread_cond_broadcast(t + off_cond())
+    pthread_mutex_unlock(t + off_mutex())
     sem_post(sem_slot())
     return 0
 end
 
 ;; core.c hsh_task_spawn(fn_ptr, args): a joinable thread running fn_ptr(args); blocks while HSH_MAX_TASKS tasks are in flight; 0 on failure
 pub fn task_spawn(fn_ptr: int, args: int) -> int is
-    pthread_once(sem_slot() + 40, fn_addr(sem_init_once))
+    pthread_once(sem_slot() + hsrt_task_layout(9), fn_addr(sem_init_once))
     sem_wait(sem_slot())
-    let t: int = rt_ptr::buf_new(136)
+    let t: int = rt_ptr::buf_new(desc_size())
     if t == 0 is
         sem_post(sem_slot())
         return 0
     end
-    rt_ptr::ptr_write_i64(t, 0, magic())
-    rt_ptr::ptr_write_i64(t, 16, fn_ptr)
-    rt_ptr::ptr_write_i64(t, 24, args)
-    pthread_mutex_init(t + 48, 0)
-    pthread_cond_init(t + 88, 0)
-    let rc: int = cint(pthread_create(t + 8, 0, fn_addr(task_trampoline), t))
+    rt_ptr::ptr_write_i64(t, 0, magic_for(t))
+    rt_ptr::ptr_write_i64(t, off_fn(), fn_ptr)
+    rt_ptr::ptr_write_i64(t, off_args(), args)
+    pthread_mutex_init(t + off_mutex(), 0)
+    pthread_cond_init(t + off_cond(), 0)
+    let mut rc: int = 0
+    if rt_pool::enabled() is
+        ;; a pool worker runs it (see rt_pool.h#); tid stays 0: nothing to join
+        if rt_pool::submit(fn_addr(task_trampoline), t) == 0 is rc = 11 end
+    else
+        rc = cint(pthread_create(t + off_tid(), 0, fn_addr(task_trampoline), t))
+    end
     if rc != 0 is
         rt_io::eprint_s("hsh_task_spawn: pthread_create failed (errno=" + to_string(rc) + ")\n")
-        pthread_mutex_destroy(t + 48)
-        pthread_cond_destroy(t + 88)
+        pthread_mutex_destroy(t + off_mutex())
+        pthread_cond_destroy(t + off_cond())
         rt_ptr::buf_free(t)
         sem_post(sem_slot())
         return 0
