@@ -1,5 +1,57 @@
-;; H# Standard Library — std -> tls
-pub fn connect(host: string, port: int) -> string is return "" end
-pub fn read(stream: string, n: int) -> string is return "" end
-pub fn write_tls(stream: string, data: string) -> int is return 0 end
-pub fn close(stream: string) is end
+use "std -> bytebuf" from "bytebuf"
+
+struct TlsStream is
+    pub handle: any
+    pub fd: int
+    pub host: string
+    pub open: bool
+end
+
+;; the reason the last connect failed (per thread)
+pub fn last_error() -> string is return __builtin_tls_error() end
+
+pub fn connect(host: string, port: int) -> TlsStream is
+    let fd: int = __builtin_tcp_connect(host, port)
+    if fd < 0 is
+        return TlsStream { handle: 0, fd: -1, host: host, open: false }
+    end
+    let h: any = __builtin_tls_open(fd, host)
+    if h == 0 is
+        __builtin_tcp_close(fd)
+        return TlsStream { handle: 0, fd: -1, host: host, open: false }
+    end
+    return TlsStream { handle: h, fd: fd, host: host, open: true }
+end
+
+;; wraps a TCP connection that is already open (e.g. after a STARTTLS-style exchange); `host` is the name the certificate must match
+pub fn upgrade(fd: int, host: string) -> TlsStream is
+    let h: any = __builtin_tls_open(fd, host)
+    if h == 0 is return TlsStream { handle: 0, fd: fd, host: host, open: false } end
+    return TlsStream { handle: h, fd: fd, host: host, open: true }
+end
+
+impl TlsStream is
+    ;; sends the whole buffer: its length, or -1
+    fn send(self, buf: bytebuf::ByteBuf) -> int is return __builtin_tls_send(self.handle, buf._inner) end
+    ;; one read of at most `max` bytes (<= 16384) appended to `buf`: bytes read, 0 at end of stream, -1 on error
+    fn recv(self, buf: bytebuf::ByteBuf, max: int) -> int is return __builtin_tls_recv(self.handle, buf._inner, max) end
+    fn write_text(self, s: string) -> int is
+        let b = bytebuf::ByteBuf { _inner: __builtin_bb_new(s.len() + 1) }
+        __builtin_bb_append_str(b._inner, s)
+        let n: int = __builtin_tls_send(self.handle, b._inner)
+        __builtin_bb_free(b._inner)
+        return n
+    end
+    fn read_text(self, max: int) -> string is
+        let b = bytebuf::ByteBuf { _inner: __builtin_bb_new(max + 1) }
+        let n: int = __builtin_tls_recv(self.handle, b._inner, max)
+        let mut out: string = ""
+        if n > 0 is out = __builtin_bb_to_str(b._inner) end
+        __builtin_bb_free(b._inner)
+        return out
+    end
+    fn close(self) is
+        if self.handle != 0 is __builtin_tls_close(self.handle) end
+        if self.fd >= 0 is __builtin_tcp_close(self.fd) end
+    end
+end
