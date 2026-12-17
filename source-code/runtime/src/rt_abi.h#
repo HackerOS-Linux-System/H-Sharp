@@ -1,4 +1,11 @@
 mod rt_argon2
+mod rt_textprim
+mod rt_bytebuf
+mod rt_pool
+mod rt_aio
+mod rt_uring
+mod rt_dns
+mod rt_tls
 mod rt_bytes
 mod rt_codec
 mod rt_ext
@@ -1291,3 +1298,71 @@ pub fn hsh_tcp_peer(p0: int) -> string is return rt_posix::tcp_peer(p0) end
 pub fn hsh_tcp_set_timeout(p0: int, p1: int) -> int is return rt_posix::tcp_set_timeout(p0, p1) end
 pub fn hsh_tcp_recv_ex(p0: int, p1: int) -> string is return rt_posix::tcp_recv_ex(p0, p1) end
 pub fn hsh_tcp_status() -> int is return rt_posix::tcp_status() end
+
+;; ── text primitives moved from C++ (rt_textprim.h#) ──
+pub fn hsh_str_reverse(p0: string) -> string is return rt_textprim::str_reverse(p0) end
+pub fn hsh_str_is_numeric(p0: string) -> int is
+    if rt_textprim::str_is_numeric(p0) is return 1 end
+    return 0
+end
+pub fn hsh_hash_str(p0: string) -> int is return rt_textprim::hash_str(p0) end
+pub fn hsh_sb_new() -> int is return rt_textprim::sb_new() end
+pub fn hsh_sb_push(p0: int, p1: string) is rt_textprim::sb_push(p0, p1) end
+pub fn hsh_sb_len(p0: int) -> int is return rt_textprim::sb_len(p0) end
+pub fn hsh_sb_build(p0: int) -> string is return rt_textprim::sb_build(p0) end
+pub fn hsh_sb_clear(p0: int) is rt_textprim::sb_clear(p0) end
+pub fn hsh_sb_finish(p0: int) -> int is return rt_textprim::sb_finish(p0) end
+
+;; ── packed byte buffer (rt_bytebuf.h#) ──
+pub fn hsh_bb_new(p0: int) -> int is return rt_bytebuf::bb_new(p0) end
+pub fn hsh_bb_free(p0: int) is rt_bytebuf::bb_free(p0) end
+pub fn hsh_bb_len(p0: int) -> int is return rt_bytebuf::bb_len(p0) end
+pub fn hsh_bb_push(p0: int, p1: int) is rt_bytebuf::bb_push(p0, p1) end
+pub fn hsh_bb_get(p0: int, p1: int) -> int is return rt_bytebuf::bb_get(p0, p1) end
+pub fn hsh_bb_set(p0: int, p1: int, p2: int) -> int is
+    if rt_bytebuf::bb_set(p0, p1, p2) is return 1 end
+    return 0
+end
+pub fn hsh_bb_append_str(p0: int, p1: string) is rt_bytebuf::bb_append_str(p0, p1) end
+pub fn hsh_bb_append(p0: int, p1: int) is rt_bytebuf::bb_append(p0, p1) end
+pub fn hsh_bb_to_str(p0: int) -> string is return rt_bytebuf::bb_to_str(p0) end
+pub fn hsh_bb_clear(p0: int) is rt_bytebuf::bb_clear(p0) end
+pub fn hsh_bb_slice(p0: int, p1: int, p2: int) -> int is return rt_bytebuf::bb_slice(p0, p1, p2) end
+pub fn hsh_bb_drop_front(p0: int, p1: int) is rt_bytebuf::bb_drop_front(p0, p1) end
+pub fn hsh_bb_eq(p0: int, p1: int) -> int is
+    if rt_bytebuf::bb_eq(p0, p1) is return 1 end
+    return 0
+end
+pub fn hsh_bb_mask(p0: int, p1: int, p2: int) is rt_bytebuf::bb_mask(p0, p1, p2) end
+pub fn hsh_bb_random(p0: int, p1: int) is rt_bytebuf::bb_random(p0, p1) end
+pub fn hsh_bb_tcp_send(p0: int, p1: int) -> int is return rt_bytebuf::bb_tcp_send(p0, p1) end
+pub fn hsh_bb_tcp_recv(p0: int, p1: int, p2: int) -> int is return rt_bytebuf::bb_tcp_recv(p0, p1, p2) end
+pub fn hsh_bb_data(p0: int) -> int is return rt_bytebuf::bb_data(p0) end
+pub fn hsh_bb_append_mem(p0: int, p1: int, p2: int) is rt_bytebuf::bb_append_mem(p0, p1, p2) end
+pub fn hsh_pool_stat(p0: int) -> int is return rt_pool::stat(p0) end
+pub fn hsh_aio_new(p0: int) -> int is return rt_aio::aio_new(p0) end
+pub fn hsh_aio_add(p0: int, p1: int, p2: int, p3: int) -> int is return rt_aio::aio_add(p0, p1, p2, p3) end
+pub fn hsh_aio_mod(p0: int, p1: int, p2: int, p3: int) -> int is return rt_aio::aio_mod(p0, p1, p2, p3) end
+pub fn hsh_aio_del(p0: int, p1: int) -> int is return rt_aio::aio_del(p0, p1) end
+pub fn hsh_aio_wait(p0: int, p1: int) -> int is return rt_aio::aio_wait(p0, p1) end
+pub fn hsh_aio_token(p0: int, p1: int) -> int is return rt_aio::aio_token(p0, p1) end
+pub fn hsh_aio_flags(p0: int, p1: int) -> int is return rt_aio::aio_flags(p0, p1) end
+pub fn hsh_aio_close(p0: int) is rt_aio::aio_close(p0) end
+pub fn hsh_uring_new(p0: int) -> int is return rt_uring::uring_new(p0) end
+pub fn hsh_uring_queue(p0: int, p1: int, p2: int, p3: int, p4: int, p5: int, p6: int, p7: int) -> int is return rt_uring::uring_queue(p0, p1, p2, p3, p4, p5, p6, p7) end
+pub fn hsh_uring_queued(p0: int) -> int is return rt_uring::uring_queued(p0) end
+pub fn hsh_uring_submit(p0: int, p1: int) -> int is return rt_uring::uring_submit(p0, p1) end
+pub fn hsh_uring_next(p0: int) -> int is return rt_uring::uring_next(p0) end
+pub fn hsh_uring_res(p0: int) -> int is return rt_uring::uring_res(p0) end
+pub fn hsh_uring_ud(p0: int) -> int is return rt_uring::uring_ud(p0) end
+pub fn hsh_uring_cflags(p0: int) -> int is return rt_uring::uring_cflags(p0) end
+pub fn hsh_uring_close(p0: int) is rt_uring::uring_close(p0) end
+pub fn hsh_bb_spare(p0: int, p1: int) -> int is return rt_bytebuf::bb_spare(p0, p1) end
+pub fn hsh_bb_commit(p0: int, p1: int) is rt_bytebuf::bb_commit(p0, p1) end
+pub fn hsh_dns_query(p0: string, p1: string, p2: int, p3: int) -> string is return rt_dns::dns_query(p0, p1, p2, p3) end
+pub fn hsh_tls_connect(p0: int, p1: string, p2: int, p3: int) -> int is return rt_tls::tls_connect(p0, p1, p2, p3) end
+pub fn hsh_tls_read(p0: int, p1: int, p2: int) -> int is return rt_tls::tls_read(p0, p1, p2) end
+pub fn hsh_tls_write(p0: int, p1: int, p2: int) -> int is return rt_tls::tls_write(p0, p1, p2) end
+pub fn hsh_tls_close(p0: int) is rt_tls::tls_close(p0) end
+pub fn hsh_tls_set_ca(p0: string) is rt_tls::tls_set_ca(p0) end
+pub fn hsh_tls_set_insecure(p0: int) is rt_tls::tls_set_insecure(p0) end
