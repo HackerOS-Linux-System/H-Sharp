@@ -1,0 +1,361 @@
+mod rt_ptr
+mod rt_bytebuf
+mod rt_mem
+
+extern static [c] is
+    fn malloc(n: int) -> int
+    fn free(p: int) -> int
+    fn socket(domain: int, kind: int, proto: int) -> int
+    fn connect(fd: int, addr: int, len: int) -> int
+    fn close(fd: int) -> int
+    fn __errno_location() -> int
+    fn hsrt_getaddr(host: string, port: string, tcp: int, out: int, cap: int, fam: int) -> int
+    fn hsrt_set_timeouts(fd: int, ms: int) -> int
+    fn hsrt_ip_str(v6: int, src: int, out: int, cap: int) -> int
+end
+
+fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
+fn wr(p: int, off: int, v: int) is rt_ptr::ptr_write_i64(p, off, v) end
+fn cint(x: int) -> int is
+    let v: int = x & 4294967295
+    if v >= 2147483648 is return v - 4294967296 end
+    return v
+end
+fn u16at(b: int, i: int) -> int is return rt_bytebuf::bb_get(b, i) * 256 + rt_bytebuf::bb_get(b, i + 1) end
+fn u32at(b: int, i: int) -> int is return u16at(b, i) * 65536 + u16at(b, i + 2) end
+
+;; the text of the bytes [from, to) of b
+fn text_of(b: int, from: int, to: int) -> string is
+    let s: int = rt_bytebuf::bb_slice(b, from, to)
+    let r: string = rt_bytebuf::bb_to_str(s)
+    rt_bytebuf::bb_free(s)
+    return r
+end
+
+;; the domain name at cell[0] (following compression pointers); cell[0] is moved past it, or set to -1 when the packet is malformed
+fn read_name(b: int, cell: int) -> string is
+    let len: int = rt_bytebuf::bb_len(b)
+    let mut p: int = rd(cell, 0)
+    let mut out: string = ""
+    let mut jumped: bool = false
+    let mut after: int = 0
+    let mut guard: int = 0
+    let mut done: bool = false
+    while !done is
+        guard += 1
+        if p >= len || guard > 128 is
+            wr(cell, 0, -1)
+            return ""
+        end
+        let c: int = rt_bytebuf::bb_get(b, p)
+        if c == 0 is
+            p += 1
+            done = true
+        elsif (c & 192) == 192 is
+            if p + 1 >= len is
+                wr(cell, 0, -1)
+                return ""
+            end
+            if !jumped is after = p + 2 end
+            jumped = true
+            p = (c & 63) * 256 + rt_bytebuf::bb_get(b, p + 1)
+        else
+            if c > 63 || p + 1 + c > len is
+                wr(cell, 0, -1)
+                return ""
+            end
+            out = out + text_of(b, p + 1, p + 1 + c) + "."
+            p += 1 + c
+        end
+    end
+    if !jumped is after = p end
+    wr(cell, 0, after)
+    if out == "" is out = "." end
+    return out
+end
+
+;; one request / reply with the server (UDP, or TCP with the 2-byte length framing); the reply bytes, or "" with *errcell set
+fn exchange(server: string, q: int, timeout_ms: int, tcp: bool, errmsg: int) -> int is
+    let sa: int = malloc(128)
+    let famcell: int = malloc(8)
+    let mut t: int = 0
+    if tcp is t = 1 end
+    let salen: int = hsrt_getaddr(server, "53", t, sa, 128, famcell)
+    if salen <= 0 is
+        free(sa)
+        free(famcell)
+        wr(errmsg, 0, 1)                               ;; 1: cannot resolve the DNS server address
+        return 0
+    end
+    let fam: int = cint(rt_ptr::ptr_read_i32(famcell, 0))
+    let mut kind: int = 2
+    if tcp is kind = 1 end
+    let fd: int = cint(socket(fam, kind, 0))
+    if fd < 0 is
+        free(sa)
+        free(famcell)
+        wr(errmsg, 0, 2)                               ;; 2: socket() failed
+        return 0
+    end
+    hsrt_set_timeouts(fd, timeout_ms)
+    let rc: int = cint(connect(fd, sa, salen))
+    free(sa)
+    free(famcell)
+    if rc != 0 is
+        close(fd)
+        wr(errmsg, 0, 3)                               ;; 3: connect failed
+        return 0
+    end
+    let reply: int = rt_bytebuf::bb_new(512)
+    if !tcp is
+        if rt_bytebuf::bb_tcp_send(fd, q) < 0 is
+            close(fd)
+            rt_bytebuf::bb_free(reply)
+            wr(errmsg, 0, 4)                           ;; 4: send failed
+            return 0
+        end
+        let n: int = rt_bytebuf::bb_tcp_recv(fd, reply, 4096)
+        close(fd)
+        if n < 0 is
+            rt_bytebuf::bb_free(reply)
+            if rt_ptr::ptr_read_i32(__errno_location(), 0) == 11 is wr(errmsg, 0, 5) else wr(errmsg, 0, 6) end   ;; 5: timeout, 6: read failed
+            return 0
+        end
+        return reply
+    end
+    let framed: int = rt_bytebuf::bb_new(q_len(q) + 2)
+    rt_bytebuf::bb_push(framed, q_len(q) / 256)
+    rt_bytebuf::bb_push(framed, q_len(q) % 256)
+    rt_bytebuf::bb_append(framed, q)
+    let sent: int = rt_bytebuf::bb_tcp_send(fd, framed)
+    rt_bytebuf::bb_free(framed)
+    if sent < 0 is
+        close(fd)
+        rt_bytebuf::bb_free(reply)
+        wr(errmsg, 0, 4)
+        return 0
+    end
+    ;; the 2-byte length, then that many bytes
+    while rt_bytebuf::bb_len(reply) < 2 is
+        if rt_bytebuf::bb_tcp_recv(fd, reply, 2 - rt_bytebuf::bb_len(reply)) <= 0 is
+            close(fd)
+            rt_bytebuf::bb_free(reply)
+            wr(errmsg, 0, 7)                           ;; 7: tcp read failed
+            return 0
+        end
+    end
+    let want: int = u16at(reply, 0)
+    rt_bytebuf::bb_drop_front(reply, 2)
+    while rt_bytebuf::bb_len(reply) < want is
+        if rt_bytebuf::bb_tcp_recv(fd, reply, want - rt_bytebuf::bb_len(reply)) <= 0 is
+            close(fd)
+            rt_bytebuf::bb_free(reply)
+            wr(errmsg, 0, 7)
+            return 0
+        end
+    end
+    close(fd)
+    return reply
+end
+
+fn q_len(q: int) -> int is return rt_bytebuf::bb_len(q) end
+
+fn err_text(code: int) -> string is
+    if code == 1 is return "!cannot resolve DNS server address" end
+    if code == 2 is return "!socket failed" end
+    if code == 3 is return "!connect failed" end
+    if code == 4 is return "!send failed" end
+    if code == 5 is return "!timeout" end
+    if code == 7 is return "!tcp read failed" end
+    return "!read failed"
+end
+
+fn ip_text(v6: bool, b: int, at: int) -> string is
+    let out: int = malloc(64)
+    let mut f: int = 0
+    if v6 is f = 1 end
+    rt_ptr::ptr_write_i8(out, 0, 0)
+    ;; hsrt_ip_str reads the 4 / 16 address bytes at `src`: point it into the packet
+    hsrt_ip_str(f, rt_bytebuf::bb_data(b) + at, out, 64)
+    let s: string = rt_mem::text_at(out)
+    free(out)
+    return s
+end
+
+pub fn dns_query(server: string, name0: string, qtype: int, timeout_ms0: int) -> string is
+    let mut timeout_ms: int = timeout_ms0
+    if timeout_ms <= 0 is timeout_ms = 3000 end
+    ;; the question: header (random id, RD set, 1 question) + labels + qtype + class IN
+    let q: int = rt_bytebuf::bb_new(64)
+    rt_bytebuf::bb_random(q, 2)
+    let id: int = u16at(q, 0)
+    rt_bytebuf::bb_push(q, 1)
+    rt_bytebuf::bb_push(q, 0)
+    rt_bytebuf::bb_push(q, 0)
+    rt_bytebuf::bb_push(q, 1)
+    let mut z: int = 0
+    while z < 6 is
+        rt_bytebuf::bb_push(q, 0)
+        z += 1
+    end
+    let mut n: string = name0
+    while n.len() > 0 && byte_at(n, n.len() - 1) == 46 is n = n[0..n.len() - 1] end
+    if n.len() == 0 is
+        rt_bytebuf::bb_free(q)
+        return "!empty name"
+    end
+    let mut i: int = 0
+    while i <= n.len() is
+        let mut e: int = i
+        while e < n.len() && byte_at(n, e) != 46 is e += 1 end
+        let l: int = e - i
+        if l == 0 || l > 63 is
+            rt_bytebuf::bb_free(q)
+            return "!invalid domain name"
+        end
+        rt_bytebuf::bb_push(q, l)
+        let mut k: int = i
+        while k < e is
+            rt_bytebuf::bb_push(q, byte_at(n, k))
+            k += 1
+        end
+        i = e + 1
+    end
+    rt_bytebuf::bb_push(q, 0)
+    rt_bytebuf::bb_push(q, qtype / 256)
+    rt_bytebuf::bb_push(q, qtype % 256)
+    rt_bytebuf::bb_push(q, 0)
+    rt_bytebuf::bb_push(q, 1)
+    let errmsg: int = malloc(8)
+    wr(errmsg, 0, 0)
+    let mut r: int = exchange(server, q, timeout_ms, false, errmsg)
+    if r == 0 is
+        let code: int = rd(errmsg, 0)
+        free(errmsg)
+        rt_bytebuf::bb_free(q)
+        return err_text(code)
+    end
+    ;; truncated (TC bit): ask again over TCP
+    if rt_bytebuf::bb_len(r) >= 12 && (rt_bytebuf::bb_get(r, 2) & 2) != 0 is
+        rt_bytebuf::bb_free(r)
+        r = exchange(server, q, timeout_ms, true, errmsg)
+        if r == 0 is
+            let code: int = rd(errmsg, 0)
+            free(errmsg)
+            rt_bytebuf::bb_free(q)
+            if code == 0 is return "!empty reply" end
+            return err_text(code)
+        end
+    end
+    free(errmsg)
+    rt_bytebuf::bb_free(q)
+    let len: int = rt_bytebuf::bb_len(r)
+    if len < 12 || u16at(r, 0) != id is
+        rt_bytebuf::bb_free(r)
+        return "!malformed or mismatched DNS reply"
+    end
+    let rcode: int = rt_bytebuf::bb_get(r, 3) & 15
+    let qd: int = u16at(r, 4)
+    let an: int = u16at(r, 6)
+    if rcode == 3 is
+        rt_bytebuf::bb_free(r)
+        return "!NXDOMAIN"
+    end
+    if rcode == 2 is
+        rt_bytebuf::bb_free(r)
+        return "!SERVFAIL"
+    end
+    if rcode == 5 is
+        rt_bytebuf::bb_free(r)
+        return "!REFUSED"
+    end
+    if rcode != 0 is
+        rt_bytebuf::bb_free(r)
+        return "!DNS error rcode " + to_string(rcode)
+    end
+    let cell: int = malloc(8)
+    wr(cell, 0, 12)
+    let mut k: int = 0
+    while k < qd is
+        read_name(r, cell)
+        if rd(cell, 0) < 0 || rd(cell, 0) + 4 > len is
+            free(cell)
+            rt_bytebuf::bb_free(r)
+            return "!malformed question"
+        end
+        wr(cell, 0, rd(cell, 0) + 4)
+        k += 1
+    end
+    let mut out: string = ""
+    let mut a: int = 0
+    let mut stop: bool = false
+    while a < an && !stop is
+        let nm: string = read_name(r, cell)
+        let pos: int = rd(cell, 0)
+        if pos < 0 || pos + 10 > len is
+            free(cell)
+            rt_bytebuf::bb_free(r)
+            if out == "" is return "!malformed answer" end
+            return out
+        end
+        let t: int = u16at(r, pos)
+        let rl: int = u16at(r, pos + 8)
+        let rdp: int = pos + 10
+        if rdp + rl > len is
+            stop = true
+        else
+            if t == 1 && rl == 4 is
+                out = out + "A\t" + ip_text(false, r, rdp) + "\n"
+            elsif t == 28 && rl == 16 is
+                out = out + "AAAA\t" + ip_text(true, r, rdp) + "\n"
+            elsif t == 2 || t == 5 || t == 12 is
+                wr(cell, 0, rdp)
+                let v: string = read_name(r, cell)
+                if rd(cell, 0) >= 0 is
+                    let mut tn: string = "PTR"
+                    if t == 2 is tn = "NS" end
+                    if t == 5 is tn = "CNAME" end
+                    out = out + tn + "\t" + v + "\n"
+                end
+            elsif t == 15 && rl >= 3 is
+                wr(cell, 0, rdp + 2)
+                let v: string = read_name(r, cell)
+                if rd(cell, 0) >= 0 is out = out + "MX\t" + to_string(u16at(r, rdp)) + " " + v + "\n" end
+            elsif t == 33 && rl >= 7 is
+                wr(cell, 0, rdp + 6)
+                let v: string = read_name(r, cell)
+                if rd(cell, 0) >= 0 is
+                    out = out + "SRV\t" + to_string(u16at(r, rdp)) + " " + to_string(u16at(r, rdp + 2)) + " " + to_string(u16at(r, rdp + 4)) + " " + v + "\n"
+                end
+            elsif t == 16 is
+                let mut p2: int = rdp
+                let mut txt: string = ""
+                let mut tdone: bool = false
+                while p2 < rdp + rl && !tdone is
+                    let l: int = rt_bytebuf::bb_get(r, p2)
+                    p2 += 1
+                    if p2 + l > rdp + rl is
+                        tdone = true
+                    else
+                        txt = txt + text_of(r, p2, p2 + l)
+                        p2 += l
+                    end
+                end
+                out = out + "TXT\t" + txt + "\n"
+            elsif t == 6 is
+                wr(cell, 0, rdp)
+                let m1: string = read_name(r, cell)
+                if rd(cell, 0) >= 0 is
+                    let m2: string = read_name(r, cell)
+                    let p3: int = rd(cell, 0)
+                    if p3 >= 0 && p3 + 20 <= len is out = out + "SOA\t" + m1 + " " + m2 + " " + to_string(u32at(r, p3)) + "\n" end
+                end
+            end
+            wr(cell, 0, rdp + rl)
+        end
+        a += 1
+    end
+    free(cell)
+    rt_bytebuf::bb_free(r)
+    return out
+end
