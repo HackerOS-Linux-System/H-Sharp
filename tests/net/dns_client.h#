@@ -1,0 +1,17 @@
+fn show(name: string, t: int) is
+    println(to_string(t) + " " + name + " => " + __builtin_dns_query("127.0.0.1", name, t, 2000))
+end
+fn main() is
+    show("example.test", 1)
+    show("example.test", 28)
+    show("example.test", 15)
+    show("example.test", 16)
+    show("example.test", 33)
+    show("example.test", 5)
+    show("example.test", 2)
+    show("example.test", 6)
+    show("nx.test", 1)
+    show("trunc.test", 1)
+    show("a..b", 1)
+    println("nonexistent server: " + __builtin_dns_query("192.0.2.1", "x.test", 1, 300))
+end
