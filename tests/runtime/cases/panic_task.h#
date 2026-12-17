@@ -1,0 +1,13 @@
+using: 2027
+
+async fn boom(i: int) -> int is
+    let a: [int] = [1]
+    return a[i]
+end
+
+fn main() is
+    let t = boom(5)
+    writeln("awaiting")
+    let r = await t
+    writeln("not reached " + to_string(r))
+end
