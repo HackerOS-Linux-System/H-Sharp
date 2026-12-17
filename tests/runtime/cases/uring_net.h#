@@ -1,0 +1,43 @@
+use "std -> uring" from "uring"
+use "std -> bytebuf" from "bytebuf"
+use "std -> tcp" from "tcp"
+fn main() is
+    let r = uring::new(16)
+    println("ring=" + to_string(r.ok()))
+    r.queue_nop(42)
+    r.submit_and_wait(1)
+    if r.next() is println("nop ud=" + to_string(r.user_data()) + " res=" + to_string(r.result())) end
+    ;; one syscall for three operations: accept, then (after the client connected and wrote) recv and send
+    let l = tcp::listen("127.0.0.1", 18091)
+    r.queue_accept(l.handle, 1)
+    let c = tcp::connect("127.0.0.1", 18091)
+    let sub = r.submit_and_wait(1)
+    let mut fd: int = -1
+    if r.next() is
+        fd = r.result()
+        println("accept ud=" + to_string(r.user_data()) + " new_fd_ok=" + to_string(fd > 0))
+    end
+    tcp::send(c, "hello")
+    let rb = bytebuf::new()
+    r.queue_recv(fd, rb, 64, 2)
+    r.submit_and_wait(1)
+    if r.next() is
+        rb.commit(r.result())
+        println("recv ud=" + to_string(r.user_data()) + " bytes=" + to_string(r.result()) + " text=" + rb.to_string())
+    end
+    let sb = bytebuf::from_string("pong")
+    r.queue_send(fd, sb, 3)
+    r.queue_nop(4)
+    r.queue_nop(5)
+    println("batched=" + to_string(r.queued()))
+    r.submit_and_wait(3)
+    let mut got: int = 0
+    let mut sent: int = 0
+    while r.next() is
+        if r.user_data() == 3 is sent = r.result() end
+        got += 1
+    end
+    println("send ud=3 bytes=" + to_string(sent))
+    println("client got=" + tcp::recv(c, 16))
+    r.close()
+end
