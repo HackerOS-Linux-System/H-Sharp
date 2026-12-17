@@ -1,0 +1,9 @@
+using: 2027
+
+fn main() is
+    let a: [int] = [1]
+    let z: int = 0
+    writeln(to_string(a[5]))
+    writeln(to_string(7 / z))
+    writeln("done")
+end
