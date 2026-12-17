@@ -7,6 +7,7 @@ extern static [c] is
     fn exit(code: int) -> int
     fn fflush(f: int) -> int
     fn strdup(p: int) -> string
+    fn hsrt_panic_raise(kind: string, msg: string)
 end
 
 ;; core.c hsh_print: printf("%s", s)
@@ -34,18 +35,17 @@ pub fn eprint_s(msg: string) is
     dprintf(2, "%s", msg)
 end
 
-;; core.c hsh_assert: "assertion failed: <msg>" on stderr and exit(1) when the condition is false
+;; core.c hsh_assert: a failed assertion is a panic ("assertion failed: <msg>", backtrace, unwinding, exit code 101 when nothing catches it)
 pub fn assert_s(cond: bool, msg: string) is
     if !cond is
-        err("assertion failed: " + msg + "\n")
-        exit(1)
+        hsrt_panic_raise("assertion failed", msg)
     end
 end
 
-;; core.c hsh_panic
+;; core.c hsh_panic: raises hs::Panic (see hsharp_rt.hpp, "diagnostics"): the destructors of the frames in between run, the
+;; generated main / a task thread / a #[test] catches it, a thread with no catching frame reports it and exits with 101
 pub fn panic_s(msg: string) is
-    err("panic: " + msg + "\n")
-    exit(1)
+    hsrt_panic_raise("panic", msg)
 end
 
 ;; core.c hsh_test_fail: flush stdout first, "test failed: <msg>" on stderr, exit(1)
