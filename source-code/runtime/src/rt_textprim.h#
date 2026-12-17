@@ -1,0 +1,101 @@
+mod rt_ptr
+mod rt_mem
+
+;; rt_textprim - text primitives that used to be C++ in hsharp_rt.hpp (hs_b___builtin_str_reverse / str_is_numeric, hs_b_hash_str and the
+;; StringBuilder behind sb_new / sb_push / sb_len / sb_build / sb_clear / sb_finish).  The C++ builtins are now one-line calls of the
+;; hsh_* symbols rt_abi.h# exports for these.
+
+extern static [c] is
+    fn malloc(n: int) -> int
+    fn realloc(p: int, n: int) -> int
+    fn free(p: int) -> int
+    fn memcpy(dst: int, src: string, n: int) -> int
+end
+
+;; the bytes of `s` in reverse order (bytes, not code points: the same as the std::string iterator version it replaces)
+pub fn str_reverse(s: string) -> string is
+    let n: int = s.len()
+    let b: int = malloc(n + 1)
+    let mut i: int = 0
+    while i < n is
+        rt_ptr::ptr_write_i8(b, i, byte_at(s, n - 1 - i))
+        i += 1
+    end
+    rt_ptr::ptr_write_i8(b, n, 0)
+    let r: string = rt_mem::text_at(b)
+    free(b)
+    return r
+end
+
+;; non-empty, digits only, with one optional leading '-' or '+' that must be followed by a digit
+pub fn str_is_numeric(s: string) -> bool is
+    let n: int = s.len()
+    if n == 0 is return false end
+    let mut i: int = 0
+    while i < n is
+        let c: int = byte_at(s, i)
+        if !(c >= 48 && c <= 57) is
+            if !(i == 0 && (c == 45 || c == 43) && n > 1) is return false end
+        end
+        i += 1
+    end
+    return true
+end
+
+;; FNV-1a 64 of the bytes, masked to 63 bits (the compiler's `hash_str`; deterministic on purpose - it is not the keyed map hash)
+pub fn hash_str(s: string) -> int is
+    let mut h: int = 1469598103934665603
+    let n: int = s.len()
+    let mut i: int = 0
+    while i < n is
+        h = h ^ byte_at(s, i)
+        h = h * 1099511628211
+        i += 1
+    end
+    return h & 9223372036854775807
+end
+
+;; ── string builder: block { data* @0, len @8, cap @16 }, data always NUL-terminated ──
+pub fn sb_new() -> int is
+    let b: int = malloc(24)
+    let d: int = malloc(64)
+    rt_ptr::ptr_write_i8(d, 0, 0)
+    rt_ptr::ptr_write_i64(b, 0, d)
+    rt_ptr::ptr_write_i64(b, 8, 0)
+    rt_ptr::ptr_write_i64(b, 16, 64)
+    return b
+end
+
+pub fn sb_push(b: int, s: string) is
+    let n: int = s.len()
+    let len: int = rt_ptr::ptr_read_i64(b, 8)
+    let cap: int = rt_ptr::ptr_read_i64(b, 16)
+    let need: int = len + n + 1
+    if need > cap is
+        let mut nc: int = cap * 2
+        while nc < need is nc = nc * 2 end
+        rt_ptr::ptr_write_i64(b, 0, realloc(rt_ptr::ptr_read_i64(b, 0), nc))
+        rt_ptr::ptr_write_i64(b, 16, nc)
+    end
+    let d: int = rt_ptr::ptr_read_i64(b, 0)
+    memcpy(d + len, s, n)
+    rt_ptr::ptr_write_i8(d, len + n, 0)
+    rt_ptr::ptr_write_i64(b, 8, len + n)
+end
+
+pub fn sb_len(b: int) -> int is return rt_ptr::ptr_read_i64(b, 8) end
+
+;; a copy of the contents (the builder stays usable)
+pub fn sb_build(b: int) -> string is return rt_mem::text_at(rt_ptr::ptr_read_i64(b, 0)) end
+
+pub fn sb_clear(b: int) is
+    rt_ptr::ptr_write_i64(b, 8, 0)
+    rt_ptr::ptr_write_i8(rt_ptr::ptr_read_i64(b, 0), 0, 0)
+end
+
+;; hands the buffer over as the result (no copy) and frees the builder
+pub fn sb_finish(b: int) -> int is
+    let d: int = rt_ptr::ptr_read_i64(b, 0)
+    free(b)
+    return d
+end
