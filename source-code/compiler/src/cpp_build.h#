@@ -567,7 +567,10 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
     if stem == "" is stem = "program" end
     let asan: bool = env::get_or("HSHARP_ASAN", "") == "1" && o.target.os == "linux" && !target::is_wasm(o.target)
     let mstats: bool = !asan && env::get_or("HSHARP_MEM_STATS", "") == "1" && o.target.os == "linux" && !target::is_wasm(o.target)
-    let use_static: bool = o.static_link && !asan
+    ;; TLS loads libssl with dlopen, which a statically linked executable cannot do safely (glibc brings in a second copy of libc: random
+    ;; crashes, found with the https/websocket tests): a program that uses TLS is linked dynamically instead
+    let uses_tls: bool = contains(inp.cpp, "https://") || contains(inp.cpp, "wss://") || contains(inp.cpp, "hs_b___builtin_tls_open")
+    let use_static: bool = o.static_link && !asan && !uses_tls
     let hpp: string = rt_hpp()
     let work: string = cache_root() + "/" + stem + "-" + hex8(hash_str([inp.cpp, hpp, o.target.llvm_triple]))
     write_headers(work)
@@ -595,6 +598,7 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
         cargs.push("-g")
     end
     if inp.strict_memory is cargs.push("-DHSH_STRICT_MEMORY") end
+    if !o.optimize is cargs.push("-DHSH_TRACE") end         ;; debug builds keep a frame stack for call-site lines in panic backtraces (HS_FRAME / HS_LINE)
     cargs.push(cpp_path)
     cargs.push("-o")
     cargs.push(main_o)
