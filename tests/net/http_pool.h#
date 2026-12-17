@@ -1,0 +1,15 @@
+use "std -> http" from "http"
+fn main() is
+    let mut i: int = 0
+    let mut total: int = 0
+    while i < 20 is
+        total += http::get("http://127.0.0.1:18081/data").len()
+        i += 1
+    end
+    println("bytes=" + to_string(total))
+    println("chunked=" + http::get("http://127.0.0.1:18081/chunked"))
+    println("post=" + http::post("http://127.0.0.1:18081/p", "abc"))
+    println("close=" + http::get("http://127.0.0.1:18081/close"))
+    println("after-close=" + to_string(http::get("http://127.0.0.1:18081/data").len()))
+    println("server-connections=" + http::get("http://127.0.0.1:18081/count"))
+end
