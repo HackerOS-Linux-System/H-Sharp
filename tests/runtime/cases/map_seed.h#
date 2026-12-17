@@ -1,0 +1,17 @@
+using: 2027
+
+fn main() is
+    let m = map_new(1)
+    let mut i: int = 0
+    while i < 5000 is
+        map_set(m, "key" + to_string(i), i)
+        i += 1
+    end
+    let mut bad: int = 0
+    i = 0
+    while i < 5000 is
+        if map_get(m, "key" + to_string(i)) != i is bad += 1 end
+        i += 1
+    end
+    writeln("len=" + to_string(map_len(m)) + " bad=" + to_string(bad))
+end
