@@ -15,6 +15,11 @@ extern static [c] is
     fn memcpy(dst: int, src: string, n: int) -> int
     fn pthread_mutex_lock(m: int) -> int
     fn pthread_mutex_unlock(m: int) -> int
+    fn memcmp(a: int, b: int, n: int) -> int
+    fn hsrt_hash_seed(which: int) -> int
+    fn hsrt_atomic_load64(addr: int, ord: int) -> int
+    fn hsrt_atomic_fetch_add64(addr: int, v: int, ord: int) -> int
+    fn hsrt_atomic_cas64(addr: int, expected: int, desired: int, ord: int) -> int
 end
 
 ;; the hottest accessors of the runtime: the compiler builtins directly (rt_prim shows how: they need @pointers), NULL stays 0 / no-op
@@ -341,9 +346,116 @@ fn fnv1a(p: int) -> int is
     return h
 end
 
+fn rotl64(x: int, b: int) -> int is return (x << b) | lsr64(x, 64 - b) end
+
+;; SipHash-1-3 (64-bit) of the n bytes at p, keyed with (k0, k1): the hash of every map key.  A keyed PRF, so an attacker who controls the
+;; keys (HTTP headers, JSON object keys, query parameters ...) cannot precompute colliding ones - unlike the unkeyed FNV-1a it replaces.
+fn siphash13(p: int, n: int, k0: int, k1: int) -> int is
+    let mut v0: int = k0 ^ 8317987319222330741
+    let mut v1: int = k1 ^ 7237128888997146477
+    let mut v2: int = k0 ^ 7816392313619706465
+    let mut v3: int = k1 ^ 8387220255154660723
+    let full: int = n - n % 8
+    let mut i: int = 0
+    while i < full is
+        let m: int = rd(p, i)
+        v3 = v3 ^ m
+        v0 = v0 + v1
+        v1 = rotl64(v1, 13)
+        v1 = v1 ^ v0
+        v0 = rotl64(v0, 32)
+        v2 = v2 + v3
+        v3 = rotl64(v3, 16)
+        v3 = v3 ^ v2
+        v0 = v0 + v3
+        v3 = rotl64(v3, 21)
+        v3 = v3 ^ v0
+        v2 = v2 + v1
+        v1 = rotl64(v1, 17)
+        v1 = v1 ^ v2
+        v2 = rotl64(v2, 32)
+        v0 = v0 ^ m
+        i += 8
+    end
+    let mut b: int = (n & 255) << 56
+    let mut j: int = 0
+    while full + j < n is
+        b = b | (rt_ptr::peek_byte(p + full + j) << (8 * j))
+        j += 1
+    end
+    v3 = v3 ^ b
+    v0 = v0 + v1
+    v1 = rotl64(v1, 13)
+    v1 = v1 ^ v0
+    v0 = rotl64(v0, 32)
+    v2 = v2 + v3
+    v3 = rotl64(v3, 16)
+    v3 = v3 ^ v2
+    v0 = v0 + v3
+    v3 = rotl64(v3, 21)
+    v3 = v3 ^ v0
+    v2 = v2 + v1
+    v1 = rotl64(v1, 17)
+    v1 = v1 ^ v2
+    v2 = rotl64(v2, 32)
+    v0 = v0 ^ b
+    v2 = v2 ^ 255
+    v0 = v0 + v1
+    v1 = rotl64(v1, 13)
+    v1 = v1 ^ v0
+    v0 = rotl64(v0, 32)
+    v2 = v2 + v3
+    v3 = rotl64(v3, 16)
+    v3 = v3 ^ v2
+    v0 = v0 + v3
+    v3 = rotl64(v3, 21)
+    v3 = v3 ^ v0
+    v2 = v2 + v1
+    v1 = rotl64(v1, 17)
+    v1 = v1 ^ v2
+    v2 = rotl64(v2, 32)
+    v0 = v0 + v1
+    v1 = rotl64(v1, 13)
+    v1 = v1 ^ v0
+    v0 = rotl64(v0, 32)
+    v2 = v2 + v3
+    v3 = rotl64(v3, 16)
+    v3 = v3 ^ v2
+    v0 = v0 + v3
+    v3 = rotl64(v3, 21)
+    v3 = v3 ^ v0
+    v2 = v2 + v1
+    v1 = rotl64(v1, 17)
+    v1 = v1 ^ v2
+    v2 = rotl64(v2, 32)
+    v0 = v0 + v1
+    v1 = rotl64(v1, 13)
+    v1 = v1 ^ v0
+    v0 = rotl64(v0, 32)
+    v2 = v2 + v3
+    v3 = rotl64(v3, 16)
+    v3 = v3 ^ v2
+    v0 = v0 + v3
+    v3 = rotl64(v3, 21)
+    v3 = v3 ^ v0
+    v2 = v2 + v1
+    v1 = rotl64(v1, 17)
+    v1 = v1 ^ v2
+    v2 = rotl64(v2, 32)
+    return v0 ^ v1 ^ v2 ^ v3
+end
+
+;; The hash of a map key.  String keys: SipHash-1-3 keyed with the per-process seed (random, or pinned with HSH_HASH_SEED=<n> for reproducible
+;; iteration order, e.g. in tests; the seed lives in C++ - hsrt_hash_seed - because the hot slots are zeroed in a forked child and a map created
+;; before the fork would then hash differently).  Integer keys: the murmur3 finaliser over (key ^ seed).
 fn map_hash(m: int, key: int) -> int is
-    if rt_ptr::ptr_read_i32(m, 16) != 0 is return fnv1a(key) end
-    let mut k: int = key
+    let k0: int = hsrt_hash_seed(0)
+    let k1: int = hsrt_hash_seed(1)
+    if rt_ptr::ptr_read_i32(m, 16) != 0 is
+        if key == 0 is return siphash13(0, 0, k0, k1) end
+        return siphash13(key, strlen(key), k0, k1)
+    end
+    let mut k: int = key ^ k0
     k = k ^ lsr64(k, 33)
     k = k * -49064778989728563
     k = k ^ lsr64(k, 33)
@@ -359,7 +471,8 @@ end
 fn keys_eq(m: int, a: int, b: int) -> bool is
     if rt_ptr::ptr_read_i32(m, 16) != 0 is
         if a == 0 || b == 0 is return a == b end
-        return text_at(a) == text_at(b)
+        if a == b is return true end
+        return (memcmp(a, b, strlen(a) + 1) & 4294967295) == 0      ;; compares up to and including a's NUL: a shorter b differs at its own NUL, so nothing past b is read; no copies (text_at made two)
     end
     return a == b
 end
@@ -511,75 +624,59 @@ end
 pub fn map_keys(m: int) -> int is return map_collect(m, 0) end
 pub fn map_values(m: int) -> int is return map_collect(m, 8) end
 
-;; ───────────────────── reference counts (guarded by one mutex) ─────────────────────
-fn rc_lock() -> int is
-    let mu: int = rt_state::hot_slot(1)
-    pthread_mutex_lock(mu)
-    return mu
-end
-
-;; core.c hsh_rc_retain / rc_count / rc_release (the block is freed when the last strong ref goes and no weak ref is left)
+;; ───────────────────── reference counts (lock-free) ─────────────────────
+;; Block header { strong: i64 @0, weak: i64 @8, size: u64 @16 } right before the pointer (rt_ptr::rc_alloc).  All strong references together
+;; own ONE implicit weak reference (the weak field starts at 1): the block is freed by whoever drops the weak count to 0 - exactly one thread,
+;; whatever the interleaving (it used to be one global mutex shared by every Rc in the process).  Every update is a single atomic
+;; instruction through hsrt_atomic_* (hsharp_rt.hpp); orders: 0 relaxed, 1 acquire, 2 release, 3 acq_rel, 4 seq_cst.
+;; core.c hsh_rc_retain / rc_count / rc_release
 pub fn rc_retain(p: int) is
     if p == 0 is return end
-    let mu: int = rc_lock()
-    wr(p - 24, 0, rd(p - 24, 0) + 1)
-    pthread_mutex_unlock(mu)
+    hsrt_atomic_fetch_add64(p - 24, 1, 0)
 end
 pub fn rc_count(p: int) -> int is
     if p == 0 is return 0 end
-    let mu: int = rc_lock()
-    let c: int = rd(p - 24, 0)
-    pthread_mutex_unlock(mu)
-    return c
+    return hsrt_atomic_load64(p - 24, 1)
+end
+;; drops one weak reference; the thread that drops the last one frees the block (the acq_rel decrement orders all earlier uses before the free)
+fn weak_drop(p: int) is
+    let old: int = hsrt_atomic_fetch_add64(p - 24 + 8, -1, 3)
+    if old == 1 is free(p - 24) end
 end
 pub fn rc_release(p: int) is
     if p == 0 is return end
-    let mu: int = rc_lock()
-    let old: int = rd(p - 24, 0)
-    wr(p - 24, 0, old - 1)
-    let mut dead: bool = false
-    if old == 1 && rd(p - 24, 8) == 0 is dead = true end
-    pthread_mutex_unlock(mu)
-    if dead is free(p - 24) end
+    let old: int = hsrt_atomic_fetch_add64(p - 24, -1, 3)
+    if old == 1 is weak_drop(p) end                ;; the last strong reference gives up the implicit weak one
 end
 
 ;; core.c hsh_arc_downgrade (weak + 1, returns p) / arc_upgrade (strong + 1 unless it already reached 0, else NULL)
 ;; / arc_weak_count / arc_weak_release (frees when the last weak ref goes and no strong ref is left)
 pub fn arc_downgrade(p: int) -> int is
     if p == 0 is return 0 end
-    let mu: int = rc_lock()
-    wr(p - 24, 8, rd(p - 24, 8) + 1)
-    pthread_mutex_unlock(mu)
+    hsrt_atomic_fetch_add64(p - 24 + 8, 1, 0)
     return p
 end
 pub fn arc_upgrade(p: int) -> int is
     if p == 0 is return 0 end
-    let mu: int = rc_lock()
-    let cur: int = rd(p - 24, 0)
-    let mut out: int = 0
-    if cur > 0 is
-        wr(p - 24, 0, cur + 1)
-        out = p
+    let mut cur: int = hsrt_atomic_load64(p - 24, 1)
+    while cur > 0 is
+        let seen: int = hsrt_atomic_cas64(p - 24, cur, cur + 1, 3)
+        if seen == cur is return p end
+        cur = seen
     end
-    pthread_mutex_unlock(mu)
-    return out
+    return 0
 end
+;; the number of Weak handles (the strong references' implicit one is not counted while any strong reference is alive)
 pub fn arc_weak_count(p: int) -> int is
     if p == 0 is return 0 end
-    let mu: int = rc_lock()
-    let w: int = rd(p - 24, 8)
-    pthread_mutex_unlock(mu)
+    let w: int = hsrt_atomic_load64(p - 24 + 8, 1)
+    let st: int = hsrt_atomic_load64(p - 24, 1)
+    if st > 0 is return w - 1 end
     return w
 end
 pub fn arc_weak_release(p: int) is
     if p == 0 is return end
-    let mu: int = rc_lock()
-    let old: int = rd(p - 24, 8)
-    wr(p - 24, 8, old - 1)
-    let mut dead: bool = false
-    if old == 1 && rd(p - 24, 0) == 0 is dead = true end
-    pthread_mutex_unlock(mu)
-    if dead is free(p - 24) end
+    weak_drop(p)
 end
 
 ;; ───────────────────────────── small helpers ─────────────────────────────
