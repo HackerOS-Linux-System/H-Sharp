@@ -1,0 +1,17 @@
+using: 2027
+;; H# Standard Library — std -> recover   (edition 2027: it returns the `err` type)
+;; Faults (index out of bounds, division by zero, null access, `panic(...)`, a failed `assert`) are panics: they unwind the stack - running every
+;; `defer` / `errdefer` and destructor on the way - up to the nearest catching frame.  `recover` is such a frame: it runs a closure and returns
+;; "" when it finished, or the panic text ("panic: array index out of bounds (at file.h#:12)") as an `err`, so a panic can be handled like any other error:
+;;
+;;   get [std::recover] from [*]
+;;   fn parse_all(items: [string]) -> err is
+;;       let e = recover::run(|| is risky(items) end)?        ;; `?` hands the panic text to the caller as an error
+;;       return ""
+;;   end
+;;
+;; Use it at boundaries (a request handler, a plugin call, a test harness), not to hide bugs.  A panic that is not recovered still ends the
+;; process with exit code 101 and a backtrace.
+pub fn run(f: fn()) -> err is
+    return __builtin_recover(f)
+end
