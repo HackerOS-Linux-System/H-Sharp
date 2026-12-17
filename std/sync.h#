@@ -79,8 +79,39 @@ pub fn atomic_store(name: string, val: int) is
     __builtin_atomic_store(name, val)
 end
 
+;; one atomic exchange (it used to be a separate load and store, which is not atomic): returns the previous value
 pub fn atomic_swap(name: string, val: int) -> int is
-    let old = __builtin_atomic_load(name)
-    __builtin_atomic_store(name, val)
-    return old
+    return __builtin_atomic_swap(name, val)
+end
+
+;; compare-and-swap: stores `desired` and returns true only if the counter still holds `expected`
+pub fn atomic_cas(name: string, expected: int, desired: int) -> bool is
+    return __builtin_atomic_cas(name, expected, desired)
+end
+
+;; memory orderings for the *_ord functions
+pub fn ord_relaxed() -> int is return 0 end
+pub fn ord_acquire() -> int is return 1 end
+pub fn ord_release() -> int is return 2 end
+pub fn ord_acq_rel() -> int is return 3 end
+pub fn ord_seq_cst() -> int is return 4 end
+
+pub fn atomic_add_ord(name: string, val: int, order: int) -> int is
+    return __builtin_atomic_add_ord(name, val, order)
+end
+
+pub fn atomic_load_ord(name: string, order: int) -> int is
+    return __builtin_atomic_load_ord(name, order)
+end
+
+pub fn atomic_store_ord(name: string, val: int, order: int) is
+    __builtin_atomic_store_ord(name, val, order)
+end
+
+pub fn atomic_cas_ord(name: string, expected: int, desired: int, order: int) -> bool is
+    return __builtin_atomic_cas_ord(name, expected, desired, order)
+end
+
+pub fn atomic_fence(order: int) is
+    __builtin_atomic_fence(order)
 end
