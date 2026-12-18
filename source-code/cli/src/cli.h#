@@ -438,6 +438,11 @@ fn cmd_fix(paths: [string], target: string, dry: bool, check: bool) -> int is
     let mut n_write: int = 0
     let mut n_kill: int = 0
     let mut n_shell: int = 0
+    let mut n_eprint: int = 0
+    let mut n_get: int = 0
+    let mut n_index: int = 0
+    let mut n_index_files: int = 0
+    let mut reviews: [string] = []
     for path in files is
         let src: string = fs::read(path)
         let r: migrate::Report = migrate::migrate(src, p27)
@@ -451,6 +456,15 @@ fn cmd_fix(paths: [string], target: string, dry: bool, check: bool) -> int is
         n_write += r.n_write
         n_kill += r.n_kill
         n_shell += r.n_shell_left
+        n_eprint += r.n_eprint
+        n_get += r.n_get
+        if r.n_index > 0 is
+            n_index += r.n_index
+            n_index_files += 1
+        end
+        for rv in r.review is
+            if reviews.len() < 40 is reviews.push(path + ":" + rv) end
+        end
         let mut what: [string] = []
         if r.using_changed is what.push("using: 2027") end
         if r.n_imports > 0 is what.push("use→get ×" + to_string(r.n_imports)) end
@@ -458,6 +472,8 @@ fn cmd_fix(paths: [string], target: string, dry: bool, check: bool) -> int is
         if r.n_write > 0 is what.push("write→writeln ×" + to_string(r.n_write)) end
         if r.n_kill > 0 is what.push("proc::shell kill→posix::kill ×" + to_string(r.n_kill)) end
         if r.n_safety > 0 is what.push("@safety removed ×" + to_string(r.n_safety)) end
+        if r.n_eprint > 0 is what.push("eprint→ewrite ×" + to_string(r.n_eprint)) end
+        if r.n_get > 0 is what.push(".get(i)→.get(i).unwrap_or(zero) ×" + to_string(r.n_get)) end
         let verb: string = if dry || check is "would fix:" else "fixed:" end
         out_line(green_b(verb) + " " + path + "  " + cli_join(what, ", "))
         if !dry && !check is fs::write(path, r.out) end
@@ -478,6 +494,16 @@ fn cmd_fix(paths: [string], target: string, dry: bool, check: bool) -> int is
     end
     if n_shell > 0 is
         out_line(dim("note: " + to_string(n_shell) + " other `proc::shell(...)` call(s) were not rewritten; see `get [std::posix]` for native replacements."))
+    end
+    if n_get > 0 is
+        out_line(dim("note: in edition 2027 `arr.get(i)` returns `T?` (nil when out of range; 2026 gave the zero value). The " + to_string(n_get) + " call(s) on arrays of scalars got `.unwrap_or(<zero>)` so the result stays the same - drop it where you would rather handle nil."))
+    end
+    if reviews.len() > 0 is
+        out_line(yellow_b("review:") + " `.get(..)` whose receiver type is not known from the file (an array of structs, a map, a field ...) now returns `T?`:")
+        for rv in reviews is out_line("  " + rv) end
+    end
+    if n_index > 0 is
+        out_line(dim("note: in edition 2027 a fault (out-of-bounds index, division by zero, null access, a failed assert) is a panic that unwinds the stack and ends the process with exit code 101; 2026 printed a warning and carried on with a zero value. " + to_string(n_index) + " `arr[i]` with a computed index in " + to_string(n_index_files) + " file(s). To handle a panic instead of dying, run the risky part under `get [std::recover] from [*]` / `recover::run(|| is ... end)?` (it returns the panic text as an `err`)."))
     end
     if changed > 0 && !dry && !check is out_line(dim("next: run `h# check` to confirm the project builds under edition 2027.")) end
     if check && changed > 0 is return 1 end
