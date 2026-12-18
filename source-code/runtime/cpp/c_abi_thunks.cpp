@@ -162,6 +162,7 @@ extern "C" hsh_string hsh_hostname() { return (hsh_string)f_rt_abi_hsh_hostname(
 extern "C" hsh_string hsh_http_get(hsh_string a0) { return (hsh_string)f_rt_abi_hsh_http_get(hs::Str(a0)).p; }
 extern "C" hsh_string hsh_http_post(hsh_string a0, hsh_string a1) { return (hsh_string)f_rt_abi_hsh_http_post(hs::Str(a0), hs::Str(a1)).p; }
 extern "C" int64_t* hsh_http_request(hsh_string a0, hsh_string a1, hsh_string a2) { return (int64_t*)(intptr_t)f_rt_abi_hsh_http_request(hs::Str(a0), hs::Str(a1), hs::Str(a2)); }
+extern "C" int64_t* hsh_http_run(hsh_string a0, hsh_string a1, hsh_string a2, hsh_string a3, hsh_int a4, hsh_int a5) { return (int64_t*)(intptr_t)f_rt_abi_hsh_http_run(hs::Str(a0), hs::Str(a1), hs::Str(a2), hs::Str(a3), (int64_t)a4, (int64_t)a5); }
 extern "C" hsh_string hsh_int_to_str(int64_t a0) { return (hsh_string)f_rt_abi_hsh_int_to_str((int64_t)a0).p; }
 extern "C" char* hsh_int_to_string(int64_t a0) { return (char*)f_rt_abi_hsh_int_to_string((int64_t)a0).p; }
 extern "C" hsh_string hsh_io_read_char() { return (hsh_string)f_rt_abi_hsh_io_read_char().p; }
@@ -436,6 +437,7 @@ extern "C" void hsh_aio_close(int64_t a0) { f_rt_abi_hsh_aio_close((int64_t)a0);
 extern "C" int64_t hsh_uring_new(int64_t a0) { return (int64_t)f_rt_abi_hsh_uring_new((int64_t)a0); }
 extern "C" int64_t hsh_uring_queue(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t a7) { return (int64_t)f_rt_abi_hsh_uring_queue((int64_t)a0, (int64_t)a1, (int64_t)a2, (int64_t)a3, (int64_t)a4, (int64_t)a5, (int64_t)a6, (int64_t)a7); }
 extern "C" int64_t hsh_uring_queued(int64_t a0) { return (int64_t)f_rt_abi_hsh_uring_queued((int64_t)a0); }
+extern "C" int64_t hsh_uring_ctl(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6) { return (int64_t)f_rt_abi_hsh_uring_ctl((int64_t)a0, (int64_t)a1, (int64_t)a2, (int64_t)a3, (int64_t)a4, (int64_t)a5, (int64_t)a6); }
 extern "C" int64_t hsh_uring_submit(int64_t a0, int64_t a1) { return (int64_t)f_rt_abi_hsh_uring_submit((int64_t)a0, (int64_t)a1); }
 extern "C" int64_t hsh_uring_next(int64_t a0) { return (int64_t)f_rt_abi_hsh_uring_next((int64_t)a0); }
 extern "C" int64_t hsh_uring_res(int64_t a0) { return (int64_t)f_rt_abi_hsh_uring_res((int64_t)a0); }
