@@ -64,12 +64,13 @@ impl HashMap is
         return HashMap { _inner: new_map() }
     end
 
-    fn insert(self, key: string, val: string) is
+    ;; values are any: ints, strings, structs ... (a map slot is one machine word); keys are strings
+    fn insert(self, key: string, val: any) is
         map_set(self._inner, key, val)
     end
 
-    fn get(self, key: string) -> string is
-        return map_get_str(self._inner, key)
+    fn get(self, key: string) -> any is
+        return map_get(self._inner, key)
     end
 
     fn contains_key(self, key: string) -> bool is
@@ -108,16 +109,17 @@ impl HashSet is
         return HashSet { _inner: map_new(1) }
     end
 
-    fn insert(self, val: string) is
-        map_set(self._inner, val, "1")
+    ;; members of any type, kept by their string form (1 and "1" are the same member)
+    fn insert(self, val: any) is
+        map_set(self._inner, to_string(val), 1)
     end
 
-    fn contains(self, val: string) -> bool is
-        return map_has(self._inner, val)
+    fn contains(self, val: any) -> bool is
+        return map_has(self._inner, to_string(val))
     end
 
-    fn remove(self, val: string) is
-        map_remove(self._inner, val)
+    fn remove(self, val: any) is
+        map_remove(self._inner, to_string(val))
     end
 
     fn len(self) -> int is
