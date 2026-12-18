@@ -63,7 +63,7 @@
 #endif
 namespace hs {
 struct RtCells {
-    alignas(16) unsigned char b[8][256];
+    alignas(16) unsigned char b[16][256];
     static void reset() { std::memset(cells().b, 0, sizeof(cells().b)); }
     static RtCells& cells() { static RtCells c; return c; }
     RtCells() { std::memset(b, 0, sizeof b);
@@ -74,22 +74,24 @@ struct RtCells {
 };
 }
 // `used`: the H# side calls it through an asm-label alias, so the compiler never sees a use and would not emit the inline function
-extern "C" __attribute__((used)) inline int64_t hsrt_cell(int64_t i) { return (int64_t)hs::RtCells::cells().b[i & 7]; }
+extern "C" __attribute__((used)) inline int64_t hsrt_cell(int64_t i) { return (int64_t)hs::RtCells::cells().b[i & 15]; }
 
 namespace hs {
 
 // ── call-site frames (debug builds, -DHSH_TRACE) ─────────────────────────────────────────────────────────────────────────
 // The generated code puts HS_FRAME(name, file) at the top of every H# function and HS_LINE(n) before each statement; a panic backtrace then lists
-// the H# call chain with the line each call is on. A release build compiles both macros to nothing (zero cost). Closures update the frame of their
-// caller's thread top, so a line inside a closure body may be attributed to the enclosing frame.
+// the H# call chain with the line each call is on. A release build compiles both macros to nothing (zero cost). A closure body pushes a frame of its own
+// (HS_CLOSURE_FRAME, named `fn::{closure}`), so its lines never overwrite the line of the frame it happens to run in.
 #if defined(HSH_TRACE)
 struct HFrame;
 inline HFrame*& tl_top() { static thread_local HFrame* t = nullptr; return t; }
 struct HFrame { const char* fn; const char* file; int line; HFrame* prev; HFrame(const char* f, const char* fl) : fn(f), file(fl), line(0), prev(tl_top()) { tl_top() = this; } ~HFrame() { tl_top() = prev; } };
 #define HS_FRAME(fn, file) hs::HFrame _hs_frame(fn, file)
+#define HS_CLOSURE_FRAME(fn, file) hs::HFrame _hs_cframe(fn, file)
 #define HS_LINE(n) do { if (hs::HFrame* _t = hs::tl_top()) _t->line = (n); } while (0)
 #else
 #define HS_FRAME(fn, file)
+#define HS_CLOSURE_FRAME(fn, file)
 #define HS_LINE(n)
 #endif
 
@@ -1269,6 +1271,7 @@ inline void hs_b___builtin_aio_close(Any h) { hsh_aio_close(h.v); }
 inline Any hs_b___builtin_uring_new(int64_t entries) { return Any(hsh_uring_new(entries)); }
 inline int64_t hs_b___builtin_uring_queue(Any h, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t a7) { return hsh_uring_queue(h.v, a1, a2, a3, a4, a5, a6, a7); }
 inline int64_t hs_b___builtin_uring_queued(Any h) { return hsh_uring_queued(h.v); }
+inline int64_t hs_b___builtin_uring_ctl(Any h, int64_t cmd, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e) { return hsh_uring_ctl(h.v, cmd, a, b, c, d, e); }
 inline int64_t hs_b___builtin_uring_submit(Any h, int64_t a1) { return hsh_uring_submit(h.v, a1); }
 inline int64_t hs_b___builtin_uring_next(Any h) { return hsh_uring_next(h.v); }
 inline int64_t hs_b___builtin_uring_res(Any h) { return hsh_uring_res(h.v); }
@@ -1443,207 +1446,18 @@ namespace hs {
 struct HttpResult { int status = 0; std::string body, headers, error; };
 inline HttpResult& http_last() { static thread_local HttpResult r; return r; }   // per thread: tasks issue requests concurrently
 inline std::string lower_s(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
-inline bool http_header_ok(const std::string& line) {
-    size_t c = line.find(':'); if (c == std::string::npos || c == 0) return false;
-    for (size_t i = 0; i < line.size(); i++) { unsigned char ch = (unsigned char)line[i]; if (ch == '\r' || ch == '\n' || ch == 0) return false; }
-    for (size_t i = 0; i < c; i++) { unsigned char ch = (unsigned char)line[i]; if (ch <= 32 || ch == 127) return false; }
-    return true;
-}
-inline std::string http_dechunk(const std::string& in) {
-    std::string out; size_t i = 0;
-    while (i < in.size()) {
-        size_t e = in.find("\r\n", i); if (e == std::string::npos) break;
-        unsigned long n = strtoul(in.substr(i, e - i).c_str(), nullptr, 16);
-        i = e + 2; if (n == 0) break;
-        if (i + n > in.size()) { out.append(in, i, std::string::npos); break; }
-        out.append(in, i, n); i += n + 2;
-    }
-    return out;
-}
-// ── connection pool (HTTP/1.1 keep-alive) ────────────────────────────────────────────────────────────────────────────────
-// Finished connections whose response was fully framed (Content-Length / chunked / no body) and not marked `Connection: close` are parked per
-// scheme://host:port and reused by the next request, from any thread: a task that fetches many URLs of one server pays the TCP + TLS handshake once.
-// At most 4 idle connections per origin and 32 in all, dropped after 30 s idle or when the peer closed them. A reused connection that turns out
-// dead before a single response byte arrived is retried once on a fresh one (idempotent methods only). HSH_HTTP_POOL=0 turns pooling off.
-struct HttpConn { int fd = -1; void* ssl = nullptr; std::chrono::steady_clock::time_point idle; };
-inline void http_conn_close(HttpConn& c) { if (c.ssl) tls_close(c.ssl); if (c.fd >= 0) close(c.fd); c.ssl = nullptr; c.fd = -1; }
-inline std::mutex& http_pool_mu() { static std::mutex m; return m; }
-inline std::map<std::string, std::vector<HttpConn>>& http_pool() { static std::map<std::string, std::vector<HttpConn>> p; return p; }
-inline bool http_pool_enabled() { static const bool v = [] { const char* e = getenv("HSH_HTTP_POOL"); return !(e && e[0] == '0' && !e[1]); }(); return v; }
-// an idle connection must be silent: readable means EOF (peer closed) or stray bytes, either way unusable
-inline bool http_conn_usable(const HttpConn& c) { struct pollfd pf = { c.fd, POLLIN, 0 }; return poll(&pf, 1, 0) == 0; }
-inline bool http_pool_take(const std::string& key, HttpConn& out) {
-    std::lock_guard<std::mutex> g(http_pool_mu());
-    auto it = http_pool().find(key); if (it == http_pool().end()) return false;
-    auto now = std::chrono::steady_clock::now();
-    while (!it->second.empty()) {
-        HttpConn c = it->second.back(); it->second.pop_back();
-        if (now - c.idle > std::chrono::seconds(30) || !http_conn_usable(c)) { http_conn_close(c); continue; }
-        out = c; return true;
-    }
-    return false;
-}
-inline void http_pool_put(const std::string& key, HttpConn c) {
-    std::lock_guard<std::mutex> g(http_pool_mu());
-    size_t total = 0; for (auto& kv : http_pool()) total += kv.second.size();
-    auto& v = http_pool()[key];
-    if (v.size() >= 4 || total >= 32) { http_conn_close(c); return; }
-    c.idle = std::chrono::steady_clock::now(); v.push_back(c);
-}
-// is the chunked body in `b` complete (final 0-chunk and trailers received)? `used` = bytes the chunked body occupies
-inline bool http_chunked_done(const std::string& b, size_t& used) {
-    size_t i = 0;
-    for (;;) {
-        size_t e = b.find("\r\n", i); if (e == std::string::npos) return false;
-        unsigned long n = strtoul(b.substr(i, e - i).c_str(), nullptr, 16);
-        i = e + 2;
-        if (n == 0) { if (b.compare(i, 2, "\r\n") == 0) { used = i + 2; return true; } size_t t = b.find("\r\n\r\n", i); if (t == std::string::npos) return false; used = t + 4; return true; }
-        if (i + n + 2 > b.size()) return false;
-        i += n + 2;
-    }
-}
-inline bool http_idempotent(const std::string& m) { return m == "GET" || m == "HEAD" || m == "PUT" || m == "DELETE" || m == "OPTIONS"; }
-inline bool http_open(const std::string& host, const std::string& port, bool use_tls, int timeout_ms, HttpConn& c, std::string& err) {
-    struct addrinfo hints; memset(&hints, 0, sizeof hints); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = nullptr;
-    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) { err = "DNS resolution failed"; return false; }
-    int fd = -1, saved = 0;
-    for (struct addrinfo* a = res; a; a = a->ai_next) {
-        fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol); if (fd < 0) { saved = errno; continue; }
-        int fl = fcntl(fd, F_GETFL, 0); fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-        int rc = connect(fd, a->ai_addr, a->ai_addrlen);
-        if (rc < 0 && errno == EINPROGRESS) {
-            struct pollfd pf = { fd, POLLOUT, 0 };
-            if (poll(&pf, 1, timeout_ms) == 1) { int er = 0; socklen_t el = sizeof er; getsockopt(fd, SOL_SOCKET, SO_ERROR, &er, &el); if (er == 0) rc = 0; else errno = er; } else errno = ETIMEDOUT;
-        }
-        if (rc == 0) { fcntl(fd, F_SETFL, fl); break; }
-        saved = errno; close(fd); fd = -1;
-    }
-    freeaddrinfo(res);
-    if (fd < 0) { err = std::string("connection failed: ") + strerror(saved); return false; }
-    struct timeval tv; tv.tv_sec = timeout_ms / 1000; tv.tv_usec = (timeout_ms % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    void* ssl = nullptr;
-    if (use_tls) { std::string terr; ssl = tls_connect(fd, host, terr); if (!ssl) { err = terr; close(fd); return false; } }
-    c.fd = fd; c.ssl = ssl; return true;
-}
-// one request/response on `c`. Returns false on failure (R.error set; `got_bytes` tells whether any response byte arrived). `reusable` = the
-// connection may go back to the pool.
-inline bool http_exchange(HttpConn& c, const std::string& method, const std::string& req, int timeout_ms, HttpResult& R, std::string& location, bool& reusable, bool& got_bytes) {
-    reusable = false; got_bytes = false;
-    size_t sent = 0;
-    while (sent < req.size()) {
-        ssize_t w = c.ssl ? tls_write(c.ssl, req.data() + sent, req.size() - sent) : send(c.fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
-        if (w < 0) { if (!c.ssl && errno == EINTR) continue; R.error = std::string("write failed: ") + (c.ssl ? "TLS error" : strerror(errno)); return false; }
-        sent += (size_t)w;
-    }
-    // HSH_HTTP_MAX_BODY (bytes, default 64 MiB) caps what one response may take in memory; the whole request also has a deadline of
-    // 4 x timeout_ms (the socket timeouts only bound each single read, so a server dribbling one byte at a time could hold it forever)
-    static const size_t max_raw = [] { const char* e = getenv("HSH_HTTP_MAX_BODY"); long long v = e ? atoll(e) : 0; return v > 0 ? (size_t)v : (size_t)64 << 20; }();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds((long long)timeout_ms * 4);
-    std::string raw; char buf[8192];
-    size_t sep = std::string::npos; long long clen = -1; bool chunked = false, no_body = false, conn_close = false, http10 = false;
-    size_t body_used = 0; bool complete = false, eof = false;
-    for (;;) {
-        if (raw.size() > max_raw) { R.error = "response too large (limit " + std::to_string(max_raw) + " bytes, HSH_HTTP_MAX_BODY)"; return false; }
-        if (std::chrono::steady_clock::now() > deadline) { R.error = "request timed out (total deadline)"; return false; }
-        if (sep == std::string::npos && (sep = raw.find("\r\n\r\n")) != std::string::npos) {
-            std::string head = raw.substr(0, sep);
-            if (head.compare(0, 5, "HTTP/") != 0) { R.error = "malformed HTTP response"; return false; }
-            http10 = head.compare(0, 8, "HTTP/1.0") == 0;
-            size_t sp1 = head.find(' '); int st = sp1 == std::string::npos ? 0 : atoi(head.c_str() + sp1 + 1);
-            std::string lh = lower_s(head);
-            size_t te = lh.find("\r\ntransfer-encoding:");
-            if (te != std::string::npos && lh.find("chunked", te) != std::string::npos && lh.find("chunked", te) < lh.find("\r\n", te + 2)) chunked = true;
-            size_t cl = lh.find("\r\ncontent-length:"); if (cl != std::string::npos) clen = atoll(head.c_str() + cl + 17);
-            size_t cn = lh.find("\r\nconnection:"); if (cn != std::string::npos) { size_t ce = lh.find("\r\n", cn + 2); if (lh.find("close", cn) < ce) conn_close = true; }
-            no_body = method == "HEAD" || (st >= 100 && st < 200) || st == 204 || st == 304;
-            if (no_body) { complete = true; body_used = 0; }
-        }
-        if (sep != std::string::npos && !complete) {
-            std::string body = raw.substr(sep + 4);
-            if (chunked) { size_t u = 0; if (http_chunked_done(body, u)) { complete = true; body_used = u; } }
-            else if (clen >= 0) { if ((long long)body.size() >= clen) { complete = true; body_used = (size_t)clen; } }
-        }
-        if (complete) break;
-        ssize_t n = c.ssl ? tls_read(c.ssl, buf, sizeof buf) : recv(c.fd, buf, sizeof buf, 0);
-        if (n < 0) { if (!c.ssl && errno == EINTR) continue; R.error = std::string("read failed: ") + (c.ssl ? "TLS error" : strerror(errno)); return false; }
-        if (n == 0) { eof = true; break; }
-        got_bytes = true; raw.append(buf, (size_t)n);
-    }
-    sep = raw.find("\r\n\r\n");
-    if (raw.compare(0, 5, "HTTP/") != 0 || sep == std::string::npos) { R.error = eof && raw.empty() ? "connection closed before a response" : "malformed HTTP response"; return false; }
-    R.headers = raw.substr(0, sep); R.body = raw.substr(sep + 4);
-    size_t sp1 = R.headers.find(' '); R.status = sp1 == std::string::npos ? 0 : atoi(R.headers.c_str() + sp1 + 1);
-    // framed response, nothing extra on the wire, HTTP/1.1 and not `Connection: close` -> the connection can be reused
-    reusable = complete && !eof && !conn_close && !http10 && R.body.size() == body_used;
-    if (complete && R.body.size() > body_used) R.body.resize(body_used);
-    if (chunked) R.body = http_dechunk(R.body);
-    std::string lh = lower_s(R.headers);
-    size_t lp = lh.find("\r\nlocation:");
-    if (lp != std::string::npos) { size_t s = lp + 11, e = R.headers.find("\r\n", s); location = R.headers.substr(s, e == std::string::npos ? std::string::npos : e - s); while (!location.empty() && location[0] == ' ') location.erase(0, 1); }
-    return true;
-}
-inline HttpResult http_once(const std::string& method, const std::string& url, const std::vector<std::string>& hdrs, const std::string& body, int timeout_ms, std::string& location) {
-    HttpResult R; location.clear();
-    bool use_tls = url.compare(0, 8, "https://") == 0;
-    if (!use_tls && url.compare(0, 7, "http://") != 0) { R.error = "unsupported URL scheme (expected http:// or https://)"; return R; }
-    std::string rest = url.substr(use_tls ? 8 : 7); size_t sl = rest.find('/');
-    std::string hp = sl == std::string::npos ? rest : rest.substr(0, sl);
-    std::string path = sl == std::string::npos ? "/" : rest.substr(sl);
-    std::string host = hp, port = use_tls ? "443" : "80";
-    if (!hp.empty() && hp[0] == '[') { size_t rb = hp.find(']'); host = hp.substr(1, rb == std::string::npos ? std::string::npos : rb - 1); if (rb != std::string::npos && rb + 1 < hp.size() && hp[rb + 1] == ':') port = hp.substr(rb + 2); }
-    else { size_t c = hp.rfind(':'); if (c != std::string::npos) { host = hp.substr(0, c); port = hp.substr(c + 1); } }
-    if (host.empty()) { R.error = "empty host"; return R; }
-    const bool pooling = http_pool_enabled();
-    bool has_host = false, has_ua = false;
-    std::string req = method + " " + path + " HTTP/1.1\r\n", extra;
-    for (auto& h : hdrs) {
-        std::string nm = lower_s(h.substr(0, h.find(':')));
-        if (nm == "host") has_host = true; else if (nm == "user-agent") has_ua = true;
-        if (nm == "connection" || nm == "content-length" || nm == "transfer-encoding") continue;
-        extra += h + "\r\n";
-    }
-    if (!has_host) req += "Host: " + hp + "\r\n";
-    if (!has_ua) req += "User-Agent: hsharp/1.0\r\n";
-    req += extra + (pooling ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
-    if (!body.empty() || method == "POST" || method == "PUT" || method == "PATCH") req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-    req += "\r\n"; req += body;
-    const std::string key = std::string(use_tls ? "https://" : "http://") + host + ":" + port;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        HttpConn c; bool pooled = false;
-        if (pooling && attempt == 0 && http_pool_take(key, c)) pooled = true;
-        if (!pooled) { std::string err; if (!http_open(host, port, use_tls, timeout_ms, c, err)) { R.error = err; return R; } }
-        HttpResult r; bool reusable = false, got = false;
-        bool ok = http_exchange(c, method, req, timeout_ms, r, location, reusable, got);
-        if (!ok) {
-            http_conn_close(c);
-            if (pooled && !got && http_idempotent(method)) { location.clear(); continue; }     // the pooled connection had died: once more on a fresh one
-            R.error = r.error; return R;
-        }
-        if (reusable && pooling) http_pool_put(key, c); else http_conn_close(c);
-        return r;
-    }
-    R.error = "connection failed"; return R;
-}
+// The HTTP/1.1 client (http:// and https://, keep-alive pool, chunked bodies, redirects) is written in H#: src/rt_http_client.h# (hsh_http_run).
+// This is only the std::string <-> result-block marshalling for the builtins below.
 inline HttpResult http_run(const std::string& method, std::string url, const std::string& headers, std::string body, int timeout_ms, int max_redirects) {
-    std::vector<std::string> hd; size_t i = 0;
-    while (i <= headers.size()) {
-        size_t e = headers.find('\n', i); if (e == std::string::npos) e = headers.size();
-        std::string line = headers.substr(i, e - i); while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        if (!line.empty()) { if (!http_header_ok(line)) { HttpResult r; r.error = "invalid header line (need `Name: value`, no control characters): " + line; return r; } hd.push_back(line); }
-        i = e + 1;
-    }
-    std::string m = method;
-    for (int hop = 0;; hop++) {
-        std::string loc; HttpResult r = http_once(m, url, hd, body, timeout_ms, loc);
-        bool redir = r.error.empty() && (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) && !loc.empty() && hop < max_redirects;
-        if (!redir) return r;
-        if (loc.compare(0, 7, "http://") == 0 || loc.compare(0, 8, "https://") == 0) url = loc;
-        else if (loc[0] == '/') { size_t sl = url.find('/', url.compare(0, 8, "https://") == 0 ? 8 : 7); url = (sl == std::string::npos ? url : url.substr(0, sl)) + loc; }
-        else return r;
-        if (r.status == 303 || ((r.status == 301 || r.status == 302) && m == "POST")) { m = "GET"; body.clear(); }
-    }
+    HttpResult r;
+    int64_t* p = hsh_http_run(method.c_str(), url.c_str(), headers.c_str(), body.c_str(), timeout_ms, max_redirects);
+    if (!p) { r.error = "http client failed"; return r; }
+    r.status = (int)p[0];
+    if (p[1]) { r.error = (const char*)(intptr_t)p[1]; free((void*)(intptr_t)p[1]); }
+    if (p[2]) { r.headers = (const char*)(intptr_t)p[2]; free((void*)(intptr_t)p[2]); }
+    if (p[3]) { r.body.assign((const char*)(intptr_t)p[3], (size_t)p[4]); free((void*)(intptr_t)p[3]); }
+    free(p);
+    return r;
 }
 }
 // do(method, url, headers("Name: v\n..."), body, timeout_ms, max_redirects) -> status; 0 = the request itself failed (http_body() = reason)
