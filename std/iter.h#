@@ -87,7 +87,8 @@ pub fn drop_while(arr: [any], f: fn(any) -> bool) -> [any] is
 end
 
 ;; Check if any element satisfies predicate.
-pub fn any(arr: [any], f: fn(any) -> bool) -> bool is
+;; (named any_of: `any` is a type keyword and cannot name a function)
+pub fn any_of(arr: [any], f: fn(any) -> bool) -> bool is
     for x in arr is
         if f(x) is return true end
     end
