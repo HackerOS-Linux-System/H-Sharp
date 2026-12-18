@@ -1,0 +1,92 @@
+using: 2027
+get [std::uring] from [*]
+get [std::bytebuf] from [*]
+get [std::tcp] from [*]
+
+;; io_uring: timeouts, linked entries (link timeout), cancel, timeout removal, a wait with a deadline, registered buffers and files.
+;; Completions of one batch arrive in kernel order, so they are collected by user_data.
+
+fn collect(r: uring::Ring, n: int, out: [int]) is
+    let mut got: int = 0
+    while got < n is
+        if r.next() is
+            out[r.user_data()] = r.result()
+            got += 1
+        else
+            r.submit_and_wait(1)
+        end
+    end
+end
+
+fn main() is
+    let r = uring::new(16)
+    writeln("ring=" + to_string(r.ok()))
+    let res: [int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    r.queue_timeout(30, 1)
+    r.submit_and_wait(1)
+    collect(r, 1, res)
+    writeln("timeout res=" + to_string(res[1]))
+
+    ;; a read that can never finish, limited by a link timeout
+    let l = tcp::listen("127.0.0.1", 18093)
+    let c = tcp::connect("127.0.0.1", 18093)
+    let s = tcp::accept(l)
+    let rb = bytebuf::new()
+    r.queue_recv(s.handle, rb, 16, 2)
+    r.link()
+    r.queue_link_timeout(40, 3)
+    r.submit_and_wait(2)
+    collect(r, 2, res)
+    writeln("link: op=" + to_string(res[2]) + " timeout=" + to_string(res[3]))
+
+    r.queue_recv(s.handle, rb, 16, 4)
+    r.submit()
+    r.cancel(4, 5)
+    r.submit_and_wait(2)
+    collect(r, 2, res)
+    writeln("cancel: target=" + to_string(res[4]) + " cancel=" + to_string(res[5]))
+
+    r.queue_timeout(5000, 6)
+    r.submit()
+    r.remove_timeout(6, 7)
+    r.submit_and_wait(2)
+    collect(r, 2, res)
+    writeln("remove: timeout=" + to_string(res[6]) + " remove=" + to_string(res[7]))
+
+    writeln("wait=" + to_string(r.wait(1, 50)))
+
+    ;; registered buffer: READ_FIXED from the connected socket
+    let fb = bytebuf::new()
+    let regs = [fb]
+    r.register_buffers(regs, 64)
+    tcp::send(c, "hi")
+    r.queue_read_fixed(s.handle, 0, fb, 64, -1, 8)
+    r.submit_and_wait(1)
+    collect(r, 1, res)
+    fb.commit(res[8])
+    writeln("fixed buffer: res=" + to_string(res[8]) + " text=" + fb.to_string())
+    r.unregister_buffers()
+
+    ;; registered file: the fd field is the index into the registered table
+    tcp::send(c, "hi")
+    let fds = [s.handle]
+    r.register_files(fds)
+    let fb2 = bytebuf::new()
+    r.queue_read(0, fb2, 64, -1, 9)
+    r.fixed_file()
+    r.submit_and_wait(1)
+    collect(r, 1, res)
+    fb2.commit(res[9])
+    writeln("fixed file: res=" + to_string(res[9]) + " text=" + fb2.to_string())
+    r.unregister_files()
+
+    ;; the convenience form: recv with a deadline (nothing is sent, so the deadline wins)
+    let rb2 = bytebuf::new()
+    r.queue_recv_timeout(s.handle, rb2, 16, 30, 10)
+    r.submit_and_wait(2)
+    let res2: [int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    collect(r, 2, res2)
+    writeln("recv_timeout: " + to_string(res2[10]) + "/" + to_string(res2[11]))
+    r.close()
+end
