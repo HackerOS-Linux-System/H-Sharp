@@ -1,0 +1,101 @@
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+use "std -> strings" from "str"
+
+;; ThreadSanitizer run of the concurrency cases: the work-stealing deques (rt_pool.h#), the task slots (rt_task.h#), atomics, Rc/Arc.
+;;
+;;   h# run tests/runtime/run_tsan.h# -- [h# binary] [case ...]
+;;   (default binary: h#; default cases: pool_fanout pool_fanout_cap64 rc_atomic atomics_named)
+;;
+;; Run it on a machine with SEVERAL cores: on one core threads only interleave at preemption points and races stay hidden.
+;; Needs libtsan (it ships with g++).  The compiler must know HSHARP_TSAN=1 (cpp_build.h#): it instruments the program AND the H# runtime
+;; object.  An older compiler ignores the variable, so the script first checks that the produced binary really links libtsan.
+
+fn q(s: string) -> string is return "'" + s + "'" end
+
+fn run_sh(cmd: string, secs: int) -> int is return run_cmd_exec(cmd, secs) end
+
+;; the first line of a case file: `;; EXPECT ... env=NAME=value ...`  ->  "NAME=value" or ""
+fn case_env(first: string) -> string is
+    let i: int = str::index_of(first, "env=")
+    if i < 0 is return "" end
+    let rest: string = first[i + 4..first.len()]
+    let sp: int = str::index_of(rest, " ")
+    if sp < 0 is return rest end
+    return rest[0..sp]
+end
+
+fn first_line(text: string) -> string is
+    let nl: int = str::index_of(text, "\n")
+    if nl < 0 is return text end
+    return text[0..nl]
+end
+
+fn main() is
+    let a: [string] = env::args()
+    let mut hbin: string = "h#"
+    let mut cases: [string] = []
+    let mut i: int = 1
+    while i < a.len() is
+        if a[i] == "--" is
+            i += 1
+        elsif hbin == "h#" && cases.len() == 0 && !str::ends_with(a[i], ".h#") && str::contains(a[i], "/") is
+            hbin = a[i]
+            i += 1
+        else
+            cases.push(a[i])
+            i += 1
+        end
+    end
+    if cases.len() == 0 is cases = ["pool_fanout", "pool_fanout_cap64", "rc_atomic", "atomics_named"] end
+
+    let dir: string = "tests/runtime"
+    if !fs::is_dir(dir + "/cases") is
+        write("run from the repository root (tests/runtime/cases not found)")
+        exit(2)
+    end
+    let tmp: string = "/tmp/hsharp_tsan_" + to_string(pid())
+    fs::mkdir(tmp)
+    run_sh("nproc", 10)
+    write("cores: " + str::trim(run_cmd_last_stdout()))
+    let mut failed: int = 0
+    for name in cases is
+        let src: string = dir + "/cases/" + name + ".h#"
+        let bin: string = tmp + "/" + name
+        let build: int = run_sh("HSHARP_TSAN=1 " + q(hbin) + " compile " + q(src) + " -o " + q(bin) + " > " + q(bin + ".build") + " 2>&1", 280)
+        if build != 0 is
+            write("FAIL " + name + ": does not compile with HSHARP_TSAN=1")
+            failed += 1
+        elsif run_sh("ldd " + q(bin) + " 2>/dev/null | grep -q libtsan", 20) != 0 is
+            write("FAIL " + name + ": the binary is not built with ThreadSanitizer (this h# ignores HSHARP_TSAN: rebuild the compiler)")
+            failed += 1
+        else
+            let envp: string = case_env(first_line(fs::read(src)))
+            let mut prefix: string = ""
+            if envp != "" is prefix = envp + " " end
+            let mut clean: bool = true
+            let mut round: int = 1
+            while clean && round <= 3 is
+                let rc: int = run_sh(prefix + "TSAN_OPTIONS='halt_on_error=1 exitcode=66 second_deadlock_stack=1' " + q(bin) + " > " + q(bin + ".out") + " 2> " + q(bin + ".err"), 280)
+                let err: string = fs::read(bin + ".err")
+                if rc == 66 || str::contains(err, "WARNING: ThreadSanitizer") is
+                    write("FAIL " + name + " (round " + to_string(round) + "): ThreadSanitizer report")
+                    write(err[0..min(err.len(), 3000)])
+                    failed += 1
+                    clean = false
+                elsif rc != 0 is
+                    write("FAIL " + name + " (round " + to_string(round) + "): exit " + to_string(rc))
+                    failed += 1
+                    clean = false
+                end
+                round += 1
+            end
+            if clean is write("ok   " + name + " (3 rounds, no race reported)") end
+        end
+    end
+    run_sh("rm -rf " + q(tmp), 30)
+    if failed > 0 is
+        write(to_string(failed) + " case(s) failed")
+        exit(1)
+    end
+end
