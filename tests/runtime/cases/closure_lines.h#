@@ -1,0 +1,21 @@
+using: 2027
+
+;; A closure body is a frame of its own in the backtrace (`outer::{closure}`): the line of the statement that panicked is the closure's,
+;; and the frame of `runit`, which only CALLED the closure, keeps the line of that call.
+
+fn runit(f: fn()) is
+    writeln("calling closure")
+    f()
+    writeln("after")
+end
+
+fn outer(a: [int]) is
+    runit(|| is
+        writeln("in closure")
+        writeln(to_string(a[7]))
+    end)
+end
+
+fn main() is
+    outer([1, 2, 3])
+end
