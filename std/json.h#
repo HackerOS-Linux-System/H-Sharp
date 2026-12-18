@@ -12,8 +12,14 @@ pub fn stringify_pretty(val: string, indent: int) -> string is
 end
 
 ;; Create an empty JSON object: "{}"
-pub fn object() -> string is
-    return json_empty_object()
+;; Build an object from (key, value) pairs: json::object([("lang", "H#"), ("version", "0.6")]).  For `{}` use empty_object().
+pub fn object(pairs: [(string, string)]) -> string is
+    let mut o: string = json_empty_object()
+    for kv in pairs is
+        let (k, v) = kv
+        o = json_set_str(o, k, v)
+    end
+    return o
 end
 
 pub fn empty_object() -> string is
@@ -91,4 +97,134 @@ pub fn get_str_array(obj: string, key: string) -> [string] is
     let raw: string = get_str(obj, key)
     if raw == "" is return [] end
     return str_split(raw, ",")
+end
+
+;; ── arrays ──
+;; Split a JSON array into the raw JSON text of its elements: `[{"id":1},{"id":2}]` -> [`{"id":1}`, `{"id":2}`].
+;; Commas inside strings, objects and nested arrays do not split.  Not an array (or empty) -> [].
+pub fn parse_array(raw: string) -> [string] is
+    let mut out: [string] = []
+    let s: string = raw.trim()
+    if s.len() < 2 || byte_at(s, 0) != 91 is return out end
+    let mut depth: int = 0
+    let mut in_str: bool = false
+    let mut esc: bool = false
+    let mut start: int = 1
+    let mut i: int = 1
+    let mut done: bool = false
+    while i < s.len() && !done is
+        let b: int = byte_at(s, i)
+        if in_str is
+            if esc is esc = false
+            elsif b == 92 is esc = true
+            elsif b == 34 is in_str = false end
+        elsif b == 34 is
+            in_str = true
+        elsif b == 123 || b == 91 is
+            depth += 1
+        elsif (b == 125 || b == 93) && depth > 0 is
+            depth -= 1
+        elsif b == 44 && depth == 0 is
+            out.push(s[start..i].trim())
+            start = i + 1
+        elsif b == 93 && depth == 0 is
+            let last: string = s[start..i].trim()
+            if last.len() > 0 is out.push(last) end
+            done = true
+        end
+        i += 1
+    end
+    return out
+end
+
+;; The i-th element of a parsed array (see parse_array); "" when out of range.
+pub fn obj_at(arr: [string], i: int) -> string is
+    if i < 0 || i >= arr.len() is return "" end
+    return arr[i]
+end
+
+pub fn array_len(raw: string) -> int is
+    return parse_array(raw).len()
+end
+
+;; ── raw values ──
+;; json_get_str stops at the first `,` or `}` it meets, so nested objects and arrays come back truncated.  These scan properly.
+
+;; index just past the JSON value that starts at s[i] (a string, object, array or a bare literal/number)
+fn value_end(s: string, i: int) -> int is
+    let n: int = s.len()
+    if i >= n is return n end
+    let c: int = byte_at(s, i)
+    let mut j: int = i
+    if c == 34 is
+        j = i + 1
+        while j < n && byte_at(s, j) != 34 is
+            if byte_at(s, j) == 92 is j += 1 end
+            j += 1
+        end
+        return j + 1
+    end
+    if c == 123 || c == 91 is
+        let mut depth: int = 0
+        let mut in_str: bool = false
+        while j < n is
+            let b: int = byte_at(s, j)
+            if in_str is
+                if b == 92 is j += 1 elsif b == 34 is in_str = false end
+            elsif b == 34 is
+                in_str = true
+            elsif b == 123 || b == 91 is
+                depth += 1
+            elsif b == 125 || b == 93 is
+                depth -= 1
+                if depth == 0 is return j + 1 end
+            end
+            j += 1
+        end
+        return n
+    end
+    while j < n && byte_at(s, j) != 44 && byte_at(s, j) != 125 && byte_at(s, j) != 93 is j += 1 end
+    return j
+end
+
+;; The raw JSON text of the top-level member `key` of the object `obj` ("" when absent).  Strings keep their quotes.
+pub fn get_raw(obj: string, key: string) -> string is
+    let s: string = obj.trim()
+    let n: int = s.len()
+    if n < 2 || byte_at(s, 0) != 123 is return "" end
+    let mut i: int = 1
+    while i < n is
+        let b: int = byte_at(s, i)
+        if b == 34 is
+            let ke: int = value_end(s, i)
+            let name: string = s[i + 1..ke - 1]
+            let mut k: int = ke
+            while k < n && (byte_at(s, k) == 32 || byte_at(s, k) == 9 || byte_at(s, k) == 10 || byte_at(s, k) == 13) is k += 1 end
+            if k < n && byte_at(s, k) == 58 is
+                k += 1
+                while k < n && (byte_at(s, k) == 32 || byte_at(s, k) == 9 || byte_at(s, k) == 10 || byte_at(s, k) == 13) is k += 1 end
+                let ve: int = value_end(s, k)
+                if name == key is return s[k..ve].trim() end
+                i = ve
+            else
+                i = ke
+            end
+        else
+            i += 1
+        end
+    end
+    return ""
+end
+
+;; A nested object / array member as its own JSON text.
+pub fn get_obj(obj: string, key: string) -> string is
+    return get_raw(obj, key)
+end
+
+pub fn is_null(obj: string, key: string) -> bool is
+    return get_raw(obj, key) == "null"
+end
+
+pub fn int_at(arr: [string], i: int) -> int is
+    return str_to_int(obj_at(arr, i))
 end
