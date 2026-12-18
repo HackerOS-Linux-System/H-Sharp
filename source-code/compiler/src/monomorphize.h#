@@ -160,6 +160,45 @@ fn qualified_key(m: Mono, callee: ast::Node) -> string is
     return ""
 end
 
+;; ── the type of `let x = generic_call(..)` ──
+;; checker::infer_expr gives the declared result type of a generic function with its parameters still in it (`Chan<T>` for
+;; `conc::chan(8, 0)`), so a later `conc::send(x, 1)` - above all inside a closure - inferred T := `T` and produced `send_mono_T`
+;; (C++: `Chan<long>*` cannot convert to `Chan<hs::Any>*`).  Substitute the arguments inferred at the call into that result type.
+fn subst_ht(h: htype::HType, names: [string], args: [htype::HType]) -> htype::HType is
+    if h.k == "Named" && h.kids.len() == 0 is
+        let mut i: int = 0
+        while i < names.len() && i < args.len() is
+            if names[i] == h.name is return args[i] end
+            i += 1
+        end
+        return h
+    end
+    if h.kids.len() == 0 is return h end
+    let mut ks: [htype::HType] = []
+    for k in h.kids is ks.push(subst_ht(k, names, args)) end
+    return htype::HType { k: h.k, name: h.name, kids: ks }
+end
+
+fn let_value_type(m: Mono, value: ast::Node, locals: map::Map<string, htype::HType>) -> htype::HType is
+    let base: htype::HType = checker::infer_expr(m.tc, value)
+    if value.tag != "Call" is return base end
+    let callee: ast::Node = value.kids[0]
+    let mut name: string = ""
+    if callee.tag == "Path" is
+        name = qualified_key(m, callee)
+    elsif callee.tag == "Ident" && m.generic_fns.has(callee.text) is
+        name = callee.text
+    end
+    if name == "" is return base end
+    let f: ast::Node = m.generic_fns.get(name).unwrap_or(ast::nn())
+    if cg::is_none(f) || cg::is_none(f.kids[3]) is return base end
+    let inf: Inferred = infer_type_args(m, f, value.kids[1].kids, locals, any_t(), false)
+    if !inf.ok || inf.args.len() == 0 is return base end
+    let mut names: [string] = []
+    for tp in f.kids[1].kids is names.push(tp.text) end
+    return subst_ht(htype::from_type(f.kids[3]), names, inf.args)
+end
+
 ;; ── collection ────────────────────────────────────────────────────────────────
 fn push_use(m: Mono, name: string, f: ast::Node, e: ast::Node, locals: map::Map<string, htype::HType>, expected: htype::HType, has_expected: bool) is
     let inf: Inferred = infer_type_args(m, f, e.kids[1].kids, locals, expected, has_expected)
@@ -198,7 +237,7 @@ fn collect_in_block(m: Mono, stmts: [ast::Node], locals: map::Map<string, htype:
             if !cg::is_none(ty) is
                 locals.put(s.text, htype::from_type(ty))
             elsif !cg::is_none(value) is
-                locals.put(s.text, checker::infer_expr(m.tc, value))
+                locals.put(s.text, let_value_type(m, value, locals))
             end
             let mut expected: htype::HType = any_t()
             let mut has_expected: bool = false
@@ -554,7 +593,7 @@ fn ex_block(ex: Expander, stmts: [ast::Node], locals: map::Map<string, htype::HT
             if !cg::is_none(ty) is
                 locals.put(s.text, htype::from_type(ty))
             elsif !cg::is_none(value) is
-                locals.put(s.text, checker::infer_expr(ex.m.tc, value))
+                locals.put(s.text, let_value_type(ex.m, value, locals))
             end
             let mut expected: htype::HType = any_t()
             let mut has_expected: bool = false
