@@ -41,3 +41,49 @@ fn test_migrated_source_is_valid_2027_and_idempotent() is
     test::assert_true(!parser::has_errors(r))
     test::assert_true(fixed(once) == once)
 end
+
+;; ── `get()` as `T?`, eprint, faults (edition 2027 behaviour changes) ──
+
+#[test]
+fn test_array_get_keeps_the_2026_value() is
+    let r: migrate::Report = migrate::migrate("fn f(a: [int], s: [string], b: [bool], x: [f64]) is\n    let v = a.get(1)\n    let w = s.get(i)\n    let q = b.get(0)\n    let z = x.get(2)\nend\n", false)
+    test::assert_eq(r.n_get, 4)
+    test::assert_true(r.out.contains("a.get(1).unwrap_or(0)"))
+    test::assert_true(r.out.contains("s.get(i).unwrap_or(\"\")"))
+    test::assert_true(r.out.contains("b.get(0).unwrap_or(false)"))
+    test::assert_true(r.out.contains("x.get(2).unwrap_or(0.0)"))
+    test::assert_eq(r.review.len(), 0)
+end
+
+#[test]
+fn test_get_with_known_intent_or_unknown_receiver_is_not_rewritten() is
+    let r: migrate::Report = migrate::migrate("fn f(a: [int], m: [Item]) is\n    let v = a.get(1).unwrap_or(5)\n    let n = a.get(2) != nil\n    let o = m.get(1)\n    let p = self.items.get(1)\n    let t = \"a.get(1)\"\nend\n", false)
+    test::assert_eq(r.n_get, 0)
+    test::assert_true(r.out.contains("a.get(1).unwrap_or(5)"))
+    test::assert_true(!r.out.contains("unwrap_or(5).unwrap_or"))
+    test::assert_eq(r.review.len(), 2)
+end
+
+#[test]
+fn test_get_migration_is_idempotent_and_only_for_2026() is
+    let once: migrate::Report = migrate::migrate("fn f(a: [int]) is\n    let v = a.get(1)\nend\n", false)
+    let twice: migrate::Report = migrate::migrate(once.out, false)
+    test::assert_eq(twice.out, once.out)
+    test::assert_eq(twice.n_get, 0)
+    let r27: migrate::Report = migrate::migrate("using: 2027\nfn f(a: [int]) is\n    let v = a.get(1)\nend\n", false)
+    test::assert_eq(r27.n_get, 0)
+end
+
+#[test]
+fn test_eprint_becomes_ewrite() is
+    let r: migrate::Report = migrate::migrate("fn main() is\n    eprint(\"x\")\n    eprintln(\"y\")\nend\n", false)
+    test::assert_eq(r.n_eprint, 2)
+    test::assert_true(r.out.contains("ewrite(\"x\")"))
+    test::assert_true(!r.out.contains("eprint"))
+end
+
+#[test]
+fn test_indexing_is_counted_for_the_panic_note() is
+    let r: migrate::Report = migrate::migrate("fn f(a: [int], i: int) is\n    let k = a[i + 1]\n    let c = a[0]\nend\n", false)
+    test::assert_eq(r.n_index, 1)
+end
