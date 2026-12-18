@@ -14,6 +14,16 @@ pub fn op_send() -> int is return 26 end
 pub fn op_recv() -> int is return 27 end
 pub fn op_accept() -> int is return 13 end
 pub fn op_close() -> int is return 19 end
+pub fn op_timeout() -> int is return 11 end
+pub fn op_timeout_remove() -> int is return 12 end
+pub fn op_cancel() -> int is return 14 end
+pub fn op_link_timeout() -> int is return 15 end
+pub fn op_read_fixed() -> int is return 4 end
+pub fn op_write_fixed() -> int is return 5 end
+
+;; result of a timeout entry that ran out / of an operation that a link timeout or a cancel stopped
+pub fn etime() -> int is return -62 end
+pub fn ecanceled() -> int is return -125 end
 
 impl Ring is
     fn ok(self) -> bool is return self._inner != 0 end
@@ -50,4 +60,101 @@ impl Ring is
     fn result(self) -> int is return __builtin_uring_res(self._inner) end
     fn user_data(self) -> int is return __builtin_uring_ud(self._inner) end
     fn close(self) is __builtin_uring_close(self._inner) end
+
+    ;; ── timeouts ──
+    ;; completes after `ms` milliseconds with etime(); `count` > 0: completes earlier (with 0) once that many other entries have completed
+    fn queue_timeout(self, ms: int, ud: int) -> int is return __builtin_uring_ctl(self._inner, 1, ms, 0, 0, ud, 0) end
+    fn queue_timeout_count(self, ms: int, count: int, ud: int) -> int is return __builtin_uring_ctl(self._inner, 1, ms, count, 0, ud, 0) end
+    ;; ... at the absolute CLOCK_MONOTONIC time `ms`
+    fn queue_timeout_abs(self, ms: int, ud: int) -> int is return __builtin_uring_ctl(self._inner, 1, ms, 0, 1, ud, 0) end
+    ;; takes a pending timeout back (it completes with ecanceled(); this entry with 0, or -ENOENT when it was already gone)
+    fn remove_timeout(self, target_ud: int, ud: int) -> int is return __builtin_uring_ctl(self._inner, 5, target_ud, 0, 0, ud, 0) end
+    ;; stops a pending operation (it completes with ecanceled())
+    fn cancel(self, target_ud: int, ud: int) -> int is return __builtin_uring_ctl(self._inner, 4, target_ud, 0, 0, ud, 0) end
+
+    ;; ── linked entries ──
+    ;; marks the entry queued LAST as linked to the next one: the next entry starts only when this one succeeded; when it fails
+    ;; (a short read counts) the rest of the chain completes with ecanceled().  hard_link() keeps the chain going after a failure.
+    fn link(self) -> int is return __builtin_uring_ctl(self._inner, 3, 4, 0, 0, 0, 0) end
+    fn hard_link(self) -> int is return __builtin_uring_ctl(self._inner, 3, 8, 0, 0, 0, 0) end
+    ;; the entry queued last waits until everything queued before it has completed
+    fn drain(self) -> int is return __builtin_uring_ctl(self._inner, 3, 2, 0, 0, 0, 0) end
+    ;; the entry queued last goes to a worker thread right away instead of being tried inline
+    fn force_async(self) -> int is return __builtin_uring_ctl(self._inner, 3, 16, 0, 0, 0, 0) end
+    ;; limits the entry queued last (it must have been marked with link()): after `ms` milliseconds it completes with ecanceled() and this one with etime()
+    fn queue_link_timeout(self, ms: int, ud: int) -> int is return __builtin_uring_ctl(self._inner, 2, ms, 0, 0, ud, 0) end
+    ;; true when `n` more entries fit into the submission ring
+    fn has_room(self, n: int) -> bool is return __builtin_uring_ctl(self._inner, 18, n, 0, 0, 0, 0) == 1 end
+    ;; recv / read / accept with a deadline: two entries (the operation and its link timeout); false when they do not both fit
+    fn queue_recv_timeout(self, fd: int, buf: bytebuf::ByteBuf, max: int, ms: int, ud: int) -> bool is
+        if !self.has_room(2) is return false end
+        self.queue_recv(fd, buf, max, ud)
+        self.link()
+        self.queue_link_timeout(ms, ud + 1)
+        return true
+    end
+    fn queue_accept_timeout(self, listener_fd: int, ms: int, ud: int) -> bool is
+        if !self.has_room(2) is return false end
+        self.queue_accept(listener_fd, ud)
+        self.link()
+        self.queue_link_timeout(ms, ud + 1)
+        return true
+    end
+
+    ;; ── waiting with a deadline ──
+    ;; submits what is queued and waits until `min` completions are there or `ms` milliseconds passed; the entries taken by the kernel (0 on a
+    ;; timeout), a negative errno, or -95 on a kernel older than 5.11 (use queue_timeout + submit_and_wait there)
+    fn wait(self, min: int, ms: int) -> int is return __builtin_uring_ctl(self._inner, 6, min, ms, 0, 0, 0) end
+
+    ;; ── registered buffers (IORING_OP_READ_FIXED / WRITE_FIXED: the kernel maps the memory once) ──
+    ;; Register EMPTY ByteBufs, each with the room it will need; they must not grow afterwards (the memory would move).  The index of a
+    ;; buffer in `bufs` is its buffer index.  0 on success, a negative errno otherwise.
+    fn register_buffers(self, bufs: [bytebuf::ByteBuf], size: int) -> int is
+        let n: int = bufs.len()
+        let tbl: int = __builtin_uring_ctl(self._inner, 7, n, 0, 0, 0, 0)
+        if tbl == 0 is return -12 end
+        let mut i: int = 0
+        while i < n is
+            __builtin_uring_ctl(self._inner, 8, tbl, i, bufs[i].spare(size), size, 0)
+            i += 1
+        end
+        let r: int = __builtin_uring_ctl(self._inner, 9, tbl, n, 0, 0, 0)
+        __builtin_uring_ctl(self._inner, 16, tbl, 0, 0, 0, 0)
+        return r
+    end
+    fn unregister_buffers(self) -> int is return __builtin_uring_ctl(self._inner, 10, 0, 0, 0, 0, 0) end
+    ;; read into registered buffer `index` (the buffer is `buf`, registered at that index); then buf.commit(result)
+    fn queue_read_fixed(self, fd: int, index: int, buf: bytebuf::ByteBuf, max: int, off: int, ud: int) -> int is
+        let q: int = __builtin_uring_queue(self._inner, 4, fd, buf.spare(max), max, off, 0, ud)
+        if q == 1 is __builtin_uring_ctl(self._inner, 15, index, 0, 0, 0, 0) end
+        return q
+    end
+    ;; write the content of registered buffer `index`
+    fn queue_write_fixed(self, fd: int, index: int, buf: bytebuf::ByteBuf, off: int, ud: int) -> int is
+        let q: int = __builtin_uring_queue(self._inner, 5, fd, buf.data_addr(), buf.len(), off, 0, ud)
+        if q == 1 is __builtin_uring_ctl(self._inner, 15, index, 0, 0, 0, 0) end
+        return q
+    end
+
+    ;; ── registered files ──
+    ;; the kernel keeps the descriptors referenced; an entry then names a file by its INDEX in `fds` and is marked with fixed_file()
+    fn register_files(self, fds: [int]) -> int is
+        let n: int = fds.len()
+        let tbl: int = __builtin_uring_ctl(self._inner, 11, n, 0, 0, 0, 0)
+        if tbl == 0 is return -12 end
+        let mut i: int = 0
+        while i < n is
+            __builtin_uring_ctl(self._inner, 12, tbl, i, fds[i], 0, 0)
+            i += 1
+        end
+        let r: int = __builtin_uring_ctl(self._inner, 13, tbl, n, 0, 0, 0)
+        __builtin_uring_ctl(self._inner, 16, tbl, 0, 0, 0, 0)
+        return r
+    end
+    fn unregister_files(self) -> int is return __builtin_uring_ctl(self._inner, 14, 0, 0, 0, 0, 0) end
+    ;; the entry queued last names a registered file (its fd field is the index)
+    fn fixed_file(self) -> int is return __builtin_uring_ctl(self._inner, 3, 1, 0, 0, 0, 0) end
+
+    ;; IORING_FEAT_* bits the kernel reported for this ring
+    fn features(self) -> int is return __builtin_uring_ctl(self._inner, 17, 0, 0, 0, 0, 0) end
 end
