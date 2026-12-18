@@ -1,0 +1,51 @@
+use "std -> tcp" from "tcp"
+
+;; the server half of http_pool.h#: 127.0.0.1:18081, keep-alive, counts the TCP connections it accepted.
+;;   /data -> 100 bytes   /chunked -> chunked "hello world"   /p -> "got:" + body   /close -> answers `Connection: close`
+;;   /count -> number of connections so far   /stop -> ends the server
+fn reply(c: tcp::TcpStream, status: string, extra: string, body: string) is
+    tcp::send(c, "HTTP/1.1 " + status + "\r\nContent-Length: " + to_string(body.len()) + "\r\n" + extra + "\r\n" + body)
+end
+
+fn main() is
+    let srv: tcp::TcpStream = tcp::listen("127.0.0.1", 18081)
+    let mut conns: int = 0
+    let mut running: bool = true
+    while running is
+        let c: tcp::TcpStream = tcp::accept(srv)
+        conns += 1
+        let mut open: bool = true
+        while open && running is
+            let req: string = tcp::recv(c, 4096)
+            if req.len() == 0 is
+                open = false
+            else
+                let sp: int = req.index_of(" ")
+                let rest: string = req[sp + 1..req.len()]
+                let path: string = rest[0..rest.index_of(" ")]
+                let hb: int = req.index_of("\r\n\r\n")
+                let mut body: string = ""
+                if hb >= 0 is body = req[hb + 4..req.len()] end
+                if path == "/data" is
+                    reply(c, "200 OK", "", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+                elsif path == "/chunked" is
+                    tcp::send(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+                elsif path == "/p" is
+                    reply(c, "200 OK", "", "got:" + body)
+                elsif path == "/close" is
+                    reply(c, "200 OK", "Connection: close\r\n", "bye")
+                    open = false
+                elsif path == "/count" is
+                    reply(c, "200 OK", "", to_string(conns))
+                elsif path == "/stop" is
+                    reply(c, "200 OK", "Connection: close\r\n", "stopping")
+                    running = false
+                else
+                    reply(c, "404 Not Found", "", "no")
+                end
+            end
+        end
+        tcp::close(c)
+    end
+    tcp::close(srv)
+end
