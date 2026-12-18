@@ -350,6 +350,16 @@ został ten sam — w 2027 `write` nie dopisuje nowej linii), `proc::shell("kill
 `using "2027"` i `[edition]` w `Bit.hk`. Działa na tokenach (nie rusza napisów, komentarzy ani Twoich funkcji o tych nazwach),
 jest idempotentne; `--dry-run` pokazuje zmiany, `--check` zwraca kod 1, gdy coś by się zmieniło.
 
+Dodatkowe reguły `h# fix --edition 2027` (zachowują wynik programu):
+
+- `eprint(` / `eprintln(` → `ewrite(`.
+- `tab.get(i)` na tablicy skalarów (`[int]`, `[string]`, `[bool]`, `[f64]`, ...) zadeklarowanej w tym samym pliku: w 2027 `get` zwraca `T?`
+  (nil poza zakresem), w 2026 dawało wartość zerową, więc dostaje `.unwrap_or(<zero>)`. Pozostałe `.get(..)` (tablica struktur, mapa, pole)
+  trafiają na listę `review:` do decyzji człowieka.
+- Błędy wykonania (indeks poza tablicą, dzielenie przez zero, null, nieudany `assert`) w 2027 to panika (kod wyjścia 101), a w 2026 ostrzeżenie
+  i wartość zerowa. Tego nie da się przepisać automatycznie: `h# fix` zlicza `tab[i]` z wyliczanym indeksem i przypomina o
+  `get [std::recover] from [*]` / `recover::run(|| is ... end)?`, który zamienia panikę w wartość `err`.
+
 ```bash
 h# fix --edition 2027 --dry-run
 h# fix --edition 2027
