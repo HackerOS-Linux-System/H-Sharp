@@ -1,0 +1,713 @@
+mod rt_ptr
+mod rt_state
+mod rt_mem
+mod rt_str
+mod rt_conv
+mod rt_tls
+
+;; The HTTP/1.1 client of the runtime (was hs::http_run in hsharp_rt.hpp): http:// and https://, keep-alive connection pool, chunked and
+;; Content-Length bodies, redirects, a total deadline of 4 x timeout, a cap on the response size.
+;;
+;;   hsh_http_run(method, url, headers "Name: v\n...", body, timeout_ms, max_redirects) -> result block (rt_abi.h#), malloc'd, the caller frees
+;;   result: status @0, error C string @8 (0 = none), headers C string @16, body @24 (NUL-terminated copy), body length @32
+;;
+;; Environment: HSH_HTTP_POOL=0 turns pooling off, HSH_HTTP_MAX_BODY (bytes, default 64 MiB) caps one response.
+;; Pool: global block in hot cell 9 (once: cell 8): mutex @0, count @64, 32 entries of 48 bytes from @128 -
+;;   entry { key C string @0, fd @8, ssl @16, idle-since ms @24, in use @32 }.  At most 4 idle connections per origin, 32 in all, 30 s idle.
+
+extern static [c] is
+    fn getaddrinfo(host: string, service: int, hints: int, res: int) -> int
+    fn freeaddrinfo(res: int) -> int
+    fn socket(domain: int, kind: int, proto: int) -> int
+    fn fcntl(fd: int, cmd: int, arg: int) -> int
+    fn connect(fd: int, addr: int, len: int) -> int
+    fn poll(fds: int, nfds: int, timeout: int) -> int
+    fn getsockopt(fd: int, level: int, name: int, val: int, len: int) -> int
+    fn setsockopt(fd: int, level: int, name: int, val: int, len: int) -> int
+    fn send(fd: int, buf: int, n: int, flags: int) -> int
+    fn recv(fd: int, buf: int, n: int, flags: int) -> int
+    fn close(fd: int) -> int
+    fn strerror(errnum: int) -> string
+    fn __errno_location() -> int
+    fn malloc(n: int) -> int
+    fn calloc(n: int, m: int) -> int
+    fn realloc(p: int, n: int) -> int
+    fn free(p: int) -> int
+    fn getenv(name: string) -> int
+    fn atol(p: int) -> int
+    fn clock_gettime(clk: int, ts: int) -> int
+    fn pthread_mutex_lock(m: int) -> int
+    fn pthread_mutex_unlock(m: int) -> int
+    fn pthread_once(ctl: int, f: int) -> int
+end
+
+fn cint(x: int) -> int is
+    let v: int = x & 4294967295
+    if v >= 2147483648 is return v - 4294967296 end
+    return v
+end
+
+fn errno_get() -> int is return rt_ptr::ptr_read_i32(__errno_location(), 0) end
+fn errno_set(e: int) is rt_ptr::ptr_write_i32(__errno_location(), 0, e) end
+fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
+fn wr(p: int, off: int, v: int) is rt_ptr::ptr_write_i64(p, off, v) end
+
+fn now_ms() -> int is
+    let ts: int = rt_ptr::buf_new(16)
+    clock_gettime(1, ts)
+    let r: int = rd(ts, 0) * 1000 + rd(ts, 8) / 1000000
+    free(ts)
+    return r
+end
+
+;; a NUL-terminated copy of the bytes [off, off+n) of the buffer p, as a string
+fn str_of(p: int, off: int, n: int) -> string is
+    let b: int = malloc(n + 1)
+    rt_ptr::ptr_copy(b, p + off, n)
+    rt_ptr::ptr_write_i8(b, n, 0)
+    let s: string = rt_mem::text_at(b)
+    free(b)
+    return s
+end
+
+fn put_bytes(dst: int, s: string) is
+    let n: int = s.len()
+    let mut i: int = 0
+    while i < n is
+        rt_ptr::ptr_write_i8(dst, i, byte_at(s, i))
+        i += 1
+    end
+end
+
+;; ── the connection pool ──
+fn pool_init() is
+    let p: int = rt_state::hot_slot(9)
+    wr(p, 0, 0)
+end
+
+fn pool() -> int is
+    pthread_once(rt_state::hot_slot(8), fn_addr(pool_init))
+    return rt_state::hot_slot(9)
+end
+
+fn pool_enabled() -> bool is
+    let e: int = getenv("HSH_HTTP_POOL")
+    if e != 0 && rt_ptr::peek_byte(e) == 48 && rt_ptr::peek_byte(e + 1) == 0 is return false end
+    return true
+end
+
+fn conn_close(fd: int, ssl: int) is
+    if ssl != 0 is rt_tls::tls_close(ssl) end
+    if fd >= 0 is close(fd) end
+end
+
+;; an idle connection must be silent: readable means EOF (the peer closed) or stray bytes - either way unusable
+fn conn_usable(fd: int) -> bool is
+    let pf: int = rt_ptr::buf_new(8)
+    rt_ptr::ptr_write_i32(pf, 0, fd)
+    rt_ptr::ptr_write_i16(pf, 4, 1)
+    let r: int = cint(poll(pf, 1, 0))
+    free(pf)
+    return r == 0
+end
+
+fn entry(p: int, i: int) -> int is return p + 128 + i * 48 end
+
+;; a pooled connection for `key` -> fd (and the SSL* at out[0]), or -1
+fn pool_take(key: string, out: int) -> int is
+    let p: int = pool()
+    let now: int = now_ms()
+    let mut found: int = -1
+    pthread_mutex_lock(p)
+    let mut i: int = 0
+    while i < 32 && found < 0 is
+        let e: int = entry(p, i)
+        if rd(e, 32) != 0 && rt_mem::text_at(rd(e, 0)) == key is
+            wr(e, 32, 0)
+            free(rd(e, 0))
+            let fd: int = rd(e, 8)
+            let ssl: int = rd(e, 16)
+            if now - rd(e, 24) > 30000 || !conn_usable(fd) is
+                conn_close(fd, ssl)
+            else
+                found = fd
+                wr(out, 0, ssl)
+            end
+        end
+        i += 1
+    end
+    pthread_mutex_unlock(p)
+    return found
+end
+
+fn pool_put(key: string, fd: int, ssl: int) is
+    let p: int = pool()
+    pthread_mutex_lock(p)
+    let mut same: int = 0
+    let mut slot: int = -1
+    let mut i: int = 0
+    while i < 32 is
+        let e: int = entry(p, i)
+        if rd(e, 32) == 0 is
+            if slot < 0 is slot = i end
+        elsif rt_mem::text_at(rd(e, 0)) == key is
+            same += 1
+        end
+        i += 1
+    end
+    if slot < 0 || same >= 4 is
+        pthread_mutex_unlock(p)
+        conn_close(fd, ssl)
+        return
+    end
+    let e2: int = entry(p, slot)
+    wr(e2, 0, rt_mem::alloc_string(key))
+    wr(e2, 8, fd)
+    wr(e2, 16, ssl)
+    wr(e2, 24, now_ms())
+    wr(e2, 32, 1)
+    pthread_mutex_unlock(p)
+end
+
+;; ── connecting ──
+;; a connected socket, or -1 with the reason in err[0] (a malloc'd C string)
+fn open_fd(host: string, port: string, timeout_ms: int, err: int) -> int is
+    let hints: int = rt_ptr::buf_new(48)
+    rt_ptr::ptr_write_i32(hints, 4, 0)
+    rt_ptr::ptr_write_i32(hints, 8, 1)
+    let resp: int = rt_ptr::buf_new(8)
+    let pz: int = rt_mem::alloc_string(port)
+    let rc0: int = cint(getaddrinfo(host, pz, hints, resp))
+    free(pz)
+    let res: int = rd(resp, 0)
+    free(hints)
+    free(resp)
+    if rc0 != 0 || res == 0 is
+        wr(err, 0, rt_mem::alloc_string("DNS resolution failed"))
+        return -1
+    end
+    let mut fd: int = -1
+    let mut saved: int = 0
+    let mut ai: int = res
+    let mut found: bool = false
+    while ai != 0 && !found is
+        fd = cint(socket(rt_ptr::ptr_read_i32(ai, 4), rt_ptr::ptr_read_i32(ai, 8), rt_ptr::ptr_read_i32(ai, 12)))
+        if fd < 0 is
+            saved = errno_get()
+            ai = rt_ptr::ptr_read_ptr(ai, 40)
+        else
+            let fl: int = cint(fcntl(fd, 3, 0))
+            fcntl(fd, 4, fl | 2048)
+            let mut rc: int = cint(connect(fd, rt_ptr::ptr_read_ptr(ai, 24), rt_ptr::ptr_read_i32(ai, 16)))
+            if rc < 0 && errno_get() == 115 is
+                let pfd: int = rt_ptr::buf_new(8)
+                rt_ptr::ptr_write_i32(pfd, 0, fd)
+                rt_ptr::ptr_write_i16(pfd, 4, 4)
+                if cint(poll(pfd, 1, timeout_ms)) == 1 is
+                    let ev: int = rt_ptr::buf_new(16)
+                    rt_ptr::ptr_write_i32(ev, 8, 4)
+                    getsockopt(fd, 1, 4, ev, ev + 8)
+                    let er: int = rt_ptr::ptr_read_i32(ev, 0)
+                    if er == 0 is rc = 0 else errno_set(er) end
+                    free(ev)
+                else
+                    errno_set(110)
+                end
+                free(pfd)
+            end
+            if rc == 0 is
+                fcntl(fd, 4, fl)
+                found = true
+            else
+                saved = errno_get()
+                close(fd)
+                fd = -1
+                ai = rt_ptr::ptr_read_ptr(ai, 40)
+            end
+        end
+    end
+    freeaddrinfo(res)
+    if fd < 0 is
+        wr(err, 0, rt_mem::alloc_string("connection failed: " + strerror(saved)))
+        return -1
+    end
+    let tv: int = rt_ptr::buf_new(16)
+    wr(tv, 0, timeout_ms / 1000)
+    wr(tv, 8, (timeout_ms % 1000) * 1000)
+    setsockopt(fd, 1, 20, tv, 16)
+    setsockopt(fd, 1, 21, tv, 16)
+    free(tv)
+    return fd
+end
+
+;; ── one request / response ──
+fn lower(s: string) -> string is return rt_str::to_lower_h(s) end
+
+;; the value of the header `name` (lower case, with the colon) in the lower-cased head, or "" / -1 when absent: index of the value start
+fn header_at(lh: string, name: string) -> int is
+    let i: int = rt_str::index_of(lh, "\r\n" + name)
+    if i < 0 is return -1 end
+    return i + 2 + name.len()
+end
+
+fn line_end(s: string, from: int) -> int is
+    let e: int = rt_str::index_of_from(s, "\r\n", from)
+    if e < 0 is return s.len() end
+    return e
+end
+
+fn hex_val(c: int) -> int is
+    if c >= 48 && c <= 57 is return c - 48 end
+    if c >= 97 && c <= 102 is return c - 87 end
+    if c >= 65 && c <= 70 is return c - 55 end
+    return -1
+end
+
+;; is the chunked body at p[0..n) complete (final 0-chunk and trailers received)?  -> the bytes it occupies, else -1
+fn chunked_used(p: int, n: int) -> int is
+    let mut i: int = 0
+    while true is
+        let mut e: int = i
+        while e + 1 < n && !(rt_ptr::peek_byte(p + e) == 13 && rt_ptr::peek_byte(p + e + 1) == 10) is e += 1 end
+        if e + 1 >= n is return -1 end
+        let mut size: int = 0
+        let mut k: int = i
+        while k < e is
+            let h: int = hex_val(rt_ptr::peek_byte(p + k))
+            if h < 0 is k = e else size = size * 16 + h end
+            k += 1
+        end
+        i = e + 2
+        if size == 0 is
+            if i + 1 < n && rt_ptr::peek_byte(p + i) == 13 && rt_ptr::peek_byte(p + i + 1) == 10 is return i + 2 end
+            let mut t: int = i
+            while t + 3 < n && !(rt_ptr::peek_byte(p + t) == 13 && rt_ptr::peek_byte(p + t + 1) == 10 && rt_ptr::peek_byte(p + t + 2) == 13 && rt_ptr::peek_byte(p + t + 3) == 10) is t += 1 end
+            if t + 3 >= n is return -1 end
+            return t + 4
+        end
+        if i + size + 2 > n is return -1 end
+        i += size + 2
+    end
+    return -1
+end
+
+;; the decoded body of a complete chunked body p[0..n): a new buffer, its length at out[0]
+fn dechunk(p: int, n: int, out: int) -> int is
+    let o: int = malloc(n + 1)
+    let mut w: int = 0
+    let mut i: int = 0
+    let mut done: bool = false
+    while !done && i < n is
+        let mut e: int = i
+        while e + 1 < n && !(rt_ptr::peek_byte(p + e) == 13 && rt_ptr::peek_byte(p + e + 1) == 10) is e += 1 end
+        let mut size: int = 0
+        let mut k: int = i
+        while k < e is
+            let h: int = hex_val(rt_ptr::peek_byte(p + k))
+            if h < 0 is k = e else size = size * 16 + h end
+            k += 1
+        end
+        i = e + 2
+        if size == 0 || i + size > n is
+            done = true
+        else
+            rt_ptr::ptr_copy(o + w, p + i, size)
+            w += size
+            i += size + 2
+        end
+    end
+    rt_ptr::ptr_write_i8(o, w, 0)
+    wr(out, 0, w)
+    return o
+end
+
+fn idempotent(m: string) -> bool is
+    return m == "GET" || m == "HEAD" || m == "PUT" || m == "DELETE" || m == "OPTIONS"
+end
+
+;; Sends `req` and reads the response into the block r (status @0, headers C string @8, body @16, body length @24, reusable @32,
+;; got a byte @40, location C string @48, error C string @56).  false on failure (r[56] set).
+fn exchange(fd: int, ssl: int, method: string, req: string, timeout_ms: int, r: int) -> bool is
+    let rn: int = req.len()
+    let rb: int = malloc(rn + 1)
+    put_bytes(rb, req)
+    let mut sent: int = 0
+    while sent < rn is
+        let mut w: int = 0
+        if ssl != 0 is w = rt_tls::tls_write(ssl, rb + sent, rn - sent) else w = send(fd, rb + sent, rn - sent, 16384) end
+        if w < 0 is
+            if ssl == 0 && errno_get() == 4 is
+                w = 0
+            else
+                let why: string = "TLS error"
+                if ssl == 0 is why = strerror(errno_get()) end
+                wr(r, 56, rt_mem::alloc_string("write failed: " + why))
+                free(rb)
+                return false
+            end
+        end
+        sent += w
+    end
+    free(rb)
+    let mut max_raw: int = 67108864
+    let me: int = getenv("HSH_HTTP_MAX_BODY")
+    if me != 0 is
+        let v: int = atol(me)
+        if v > 0 is max_raw = v end
+    end
+    let deadline: int = now_ms() + timeout_ms * 4
+    let mut cap: int = 16384
+    let mut raw: int = malloc(cap)
+    let mut rlen: int = 0
+    let buf: int = malloc(8192)
+    let mut sep: int = -1
+    let mut clen: int = -1
+    let mut chunked: bool = false
+    let mut no_body: bool = false
+    let mut conn_cl: bool = false
+    let mut http10: bool = false
+    let mut body_used: int = 0
+    let mut complete: bool = false
+    let mut eof: bool = false
+    let mut failed: bool = false
+    while !complete && !eof && !failed is
+        if rlen > max_raw is
+            wr(r, 56, rt_mem::alloc_string("response too large (limit " + rt_conv::int_to_str(max_raw) + " bytes, HSH_HTTP_MAX_BODY)"))
+            failed = true
+        elsif now_ms() > deadline is
+            wr(r, 56, rt_mem::alloc_string("request timed out (total deadline)"))
+            failed = true
+        else
+            if sep < 0 is
+                let mut k: int = 0
+                while sep < 0 && k + 3 < rlen is
+                    if rt_ptr::peek_byte(raw + k) == 13 && rt_ptr::peek_byte(raw + k + 1) == 10 && rt_ptr::peek_byte(raw + k + 2) == 13 && rt_ptr::peek_byte(raw + k + 3) == 10 is sep = k end
+                    k += 1
+                end
+                if sep >= 0 is
+                    let head: string = str_of(raw, 0, sep)
+                    if !rt_str::starts_with_h(head, "HTTP/") is
+                        wr(r, 56, rt_mem::alloc_string("malformed HTTP response"))
+                        failed = true
+                    else
+                        http10 = rt_str::starts_with_h(head, "HTTP/1.0")
+                        let sp1: int = rt_str::index_of(head, " ")
+                        let mut st: int = 0
+                        if sp1 >= 0 is st = rt_conv::to_int_h(head[sp1 + 1..head.len()]) end
+                        let lh: string = lower(head)
+                        let te: int = header_at(lh, "transfer-encoding:")
+                        if te >= 0 is
+                            let tl: string = lh[te..line_end(lh, te)]
+                            if rt_str::contains_h(tl, "chunked") is chunked = true end
+                        end
+                        let cl: int = header_at(lh, "content-length:")
+                        if cl >= 0 is clen = rt_conv::to_int_h(rt_str::trim(lh[cl..line_end(lh, cl)])) end
+                        let cn: int = header_at(lh, "connection:")
+                        if cn >= 0 && rt_str::contains_h(lh[cn..line_end(lh, cn)], "close") is conn_cl = true end
+                        no_body = method == "HEAD" || (st >= 100 && st < 200) || st == 204 || st == 304
+                        if no_body is
+                            complete = true
+                            body_used = 0
+                        end
+                    end
+                end
+            end
+            if sep >= 0 && !complete && !failed is
+                let bl: int = rlen - (sep + 4)
+                if chunked is
+                    let u: int = chunked_used(raw + sep + 4, bl)
+                    if u >= 0 is
+                        complete = true
+                        body_used = u
+                    end
+                elsif clen >= 0 && bl >= clen is
+                    complete = true
+                    body_used = clen
+                end
+            end
+            if !complete && !failed is
+                let mut n: int = 0
+                if ssl != 0 is n = rt_tls::tls_read(ssl, buf, 8192) else n = recv(fd, buf, 8192, 0) end
+                if n < 0 is
+                    if ssl == 0 && errno_get() == 4 is
+                        n = 0
+                    else
+                        let why2: string = "TLS error"
+                        if ssl == 0 is why2 = strerror(errno_get()) end
+                        wr(r, 56, rt_mem::alloc_string("read failed: " + why2))
+                        failed = true
+                    end
+                elsif n == 0 is
+                    eof = true
+                end
+                if !failed && n > 0 is
+                    wr(r, 40, 1)
+                    if rlen + n + 1 > cap is
+                        while rlen + n + 1 > cap is cap = cap * 2 end
+                        raw = realloc(raw, cap)
+                    end
+                    rt_ptr::ptr_copy(raw + rlen, buf, n)
+                    rlen += n
+                end
+            end
+        end
+    end
+    free(buf)
+    if failed is
+        free(raw)
+        return false
+    end
+    if sep < 0 is
+        let mut m: string = "malformed HTTP response"
+        if eof && rlen == 0 is m = "connection closed before a response" end
+        wr(r, 56, rt_mem::alloc_string(m))
+        free(raw)
+        return false
+    end
+    let head2: string = str_of(raw, 0, sep)
+    let sp2: int = rt_str::index_of(head2, " ")
+    let mut status: int = 0
+    if sp2 >= 0 is status = rt_conv::to_int_h(head2[sp2 + 1..head2.len()]) end
+    wr(r, 0, status)
+    wr(r, 8, rt_mem::alloc_string(head2))
+    let bstart: int = sep + 4
+    let blen: int = rlen - bstart
+    ;; framed response, nothing extra on the wire, HTTP/1.1 and not `Connection: close` -> the connection can be reused
+    if complete && !eof && !conn_cl && !http10 && blen == body_used is wr(r, 32, 1) end
+    if complete && blen > body_used is blen = body_used end
+    if chunked is
+        let outl: int = rt_ptr::buf_new(8)
+        let d: int = dechunk(raw + bstart, blen, outl)
+        wr(r, 16, d)
+        wr(r, 24, rd(outl, 0))
+        free(outl)
+    else
+        let b: int = malloc(blen + 1)
+        rt_ptr::ptr_copy(b, raw + bstart, blen)
+        rt_ptr::ptr_write_i8(b, blen, 0)
+        wr(r, 16, b)
+        wr(r, 24, blen)
+    end
+    let lh2: string = lower(head2)
+    let lp: int = header_at(lh2, "location:")
+    if lp >= 0 is
+        let le: int = line_end(head2, lp)
+        wr(r, 48, rt_mem::alloc_string(rt_str::trim(head2[lp..le])))
+    end
+    free(raw)
+    return true
+end
+
+fn result_clear(r: int) is
+    if rd(r, 8) != 0 is free(rd(r, 8)) end
+    if rd(r, 16) != 0 is free(rd(r, 16)) end
+    if rd(r, 48) != 0 is free(rd(r, 48)) end
+    if rd(r, 56) != 0 is free(rd(r, 56)) end
+    let mut i: int = 0
+    while i < 64 is
+        wr(r, i, 0)
+        i += 8
+    end
+end
+
+;; a request header line is `Name: value`, no control characters
+fn header_ok(line: string) -> bool is
+    let c: int = rt_str::index_of(line, ":")
+    if c <= 0 is return false end
+    let mut i: int = 0
+    while i < line.len() is
+        let b: int = byte_at(line, i)
+        if (b < 32 && b != 9) || b == 127 is return false end
+        if i < c && (b <= 32) is return false end
+        i += 1
+    end
+    return true
+end
+
+;; ONE request on one origin into r (a 64-byte block); the redirect target (if any) stays in r[48]
+fn http_once(method: string, url: string, hdrs: [string], body: string, timeout_ms: int, r: int) is
+    let tls: bool = rt_str::starts_with_h(url, "https://")
+    if !tls && !rt_str::starts_with_h(url, "http://") is
+        wr(r, 56, rt_mem::alloc_string("unsupported URL scheme (expected http:// or https://)"))
+        return
+    end
+    let mut rest: string = url[7..url.len()]
+    if tls is rest = url[8..url.len()] end
+    let sl: int = rt_str::index_of(rest, "/")
+    let mut hp: string = rest
+    let mut path: string = "/"
+    if sl >= 0 is
+        hp = rest[0..sl]
+        path = rest[sl..rest.len()]
+    end
+    let mut host: string = hp
+    let mut port: string = "80"
+    if tls is port = "443" end
+    if hp.len() > 0 && byte_at(hp, 0) == 91 is
+        let rb: int = rt_str::index_of(hp, "]")
+        if rb >= 0 is
+            host = hp[1..rb]
+            if rb + 1 < hp.len() && byte_at(hp, rb + 1) == 58 is port = hp[rb + 2..hp.len()] end
+        else
+            host = hp[1..hp.len()]
+        end
+    else
+        let c: int = rt_str::rfind(hp, ":")
+        if c >= 0 is
+            host = hp[0..c]
+            port = hp[c + 1..hp.len()]
+        end
+    end
+    if host.len() == 0 is
+        wr(r, 56, rt_mem::alloc_string("empty host"))
+        return
+    end
+    let pooling: bool = pool_enabled()
+    let mut has_host: bool = false
+    let mut has_ua: bool = false
+    let mut req: string = method + " " + path + " HTTP/1.1\r\n"
+    let mut extra: string = ""
+    for h in hdrs is
+        let nm: string = lower(h[0..rt_str::index_of(h, ":")])
+        if nm == "host" is has_host = true end
+        if nm == "user-agent" is has_ua = true end
+        if nm != "connection" && nm != "content-length" && nm != "transfer-encoding" is extra = extra + h + "\r\n" end
+    end
+    if !has_host is req = req + "Host: " + hp + "\r\n" end
+    if !has_ua is req = req + "User-Agent: hsharp/1.0\r\n" end
+    req = req + extra
+    if pooling is req = req + "Connection: keep-alive\r\n" else req = req + "Connection: close\r\n" end
+    if body.len() > 0 || method == "POST" || method == "PUT" || method == "PATCH" is req = req + "Content-Length: " + rt_conv::int_to_str(body.len()) + "\r\n" end
+    req = req + "\r\n" + body
+    let mut scheme: string = "http://"
+    if tls is scheme = "https://" end
+    let key: string = scheme + host + ":" + port
+    let mut attempt: int = 0
+    while attempt < 2 is
+        let out: int = rt_ptr::buf_new(8)
+        let mut fd: int = -1
+        let mut ssl: int = 0
+        let mut pooled: bool = false
+        if pooling && attempt == 0 is
+            fd = pool_take(key, out)
+            if fd >= 0 is
+                pooled = true
+                ssl = rd(out, 0)
+            end
+        end
+        if !pooled is
+            let err: int = rt_ptr::buf_new(8)
+            fd = open_fd(host, port, timeout_ms, err)
+            if fd < 0 is
+                wr(r, 56, rd(err, 0))
+                free(err)
+                free(out)
+                return
+            end
+            free(err)
+            if tls is
+                let eb: int = rt_ptr::buf_new(512)
+                ssl = rt_tls::tls_connect(fd, host, eb, 512)
+                if ssl == 0 is
+                    wr(r, 56, rt_mem::alloc_string(rt_mem::text_at(eb)))
+                    free(eb)
+                    close(fd)
+                    free(out)
+                    return
+                end
+                free(eb)
+            end
+        end
+        free(out)
+        let ok: bool = exchange(fd, ssl, method, req, timeout_ms, r)
+        if !ok is
+            conn_close(fd, ssl)
+            if pooled && rd(r, 40) == 0 && idempotent(method) is
+                result_clear(r)                          ;; the pooled connection had died: once more on a fresh one
+                attempt += 1
+            else
+                return
+            end
+        else
+            if rd(r, 32) != 0 && pooling is pool_put(key, fd, ssl) else conn_close(fd, ssl) end
+            return
+        end
+    end
+    wr(r, 56, rt_mem::alloc_string("connection failed"))
+end
+
+pub fn http_run(method0: string, url0: string, headers: string, body0: string, timeout_ms: int, max_redirects: int) -> int is
+    let res: int = rt_ptr::buf_new(48)                       ;; the result block handed to the caller
+    let r: int = rt_ptr::buf_new(64)                         ;; the working block of one hop
+    let mut hdrs: [string] = []
+    let mut i: int = 0
+    let n: int = headers.len()
+    let mut bad: string = ""
+    while i <= n && bad == "" is
+        let mut e: int = rt_str::index_of_from(headers, "\n", i)
+        if e < 0 is e = n end
+        let mut line: string = headers[i..e]
+        while line.len() > 0 && (byte_at(line, line.len() - 1) == 13 || byte_at(line, line.len() - 1) == 32) is line = line[0..line.len() - 1] end
+        if line.len() > 0 is
+            if !header_ok(line) is bad = "invalid header line (need `Name: value`, no control characters): " + line else hdrs.push(line) end
+        end
+        i = e + 1
+    end
+    if bad != "" is
+        wr(res, 8, rt_mem::alloc_string(bad))
+        wr(res, 16, rt_mem::alloc_string(""))
+        wr(res, 24, rt_mem::alloc_string(""))
+        free(r)
+        return res
+    end
+    let mut m: string = method0
+    if m.len() == 0 is m = "GET" end
+    let mut url: string = url0
+    let mut body: string = body0
+    let mut hop: int = 0
+    let mut finished: bool = false
+    while !finished is
+        result_clear(r)
+        http_once(m, url, hdrs, body, timeout_ms, r)
+        let st: int = rd(r, 0)
+        let loc: int = rd(r, 48)
+        let mut redir: bool = rd(r, 56) == 0 && (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && loc != 0 && hop < max_redirects
+        let mut next: string = ""
+        if redir is
+            let l: string = rt_mem::text_at(loc)
+            if l.len() == 0 is
+                redir = false
+            elsif rt_str::starts_with_h(l, "http://") || rt_str::starts_with_h(l, "https://") is
+                next = l
+            elsif byte_at(l, 0) == 47 is
+                let mut from: int = 7
+                if rt_str::starts_with_h(url, "https://") is from = 8 end
+                let sl: int = rt_str::index_of_from(url, "/", from)
+                if sl < 0 is next = url + l else next = url[0..sl] + l end
+            else
+                redir = false
+            end
+        end
+        if redir is
+            url = next
+            if st == 303 || ((st == 301 || st == 302) && m == "POST") is
+                m = "GET"
+                body = ""
+            end
+            hop += 1
+        else
+            finished = true
+            wr(res, 0, rd(r, 0))
+            wr(res, 8, rd(r, 56))
+            wr(res, 16, rd(r, 8))
+            wr(res, 24, rd(r, 16))
+            wr(res, 32, rd(r, 24))
+            if rd(r, 48) != 0 is free(rd(r, 48)) end
+        end
+        if redir is result_clear(r) end
+    end
+    if rd(res, 16) == 0 is wr(res, 16, rt_mem::alloc_string("")) end
+    if rd(res, 24) == 0 is wr(res, 24, rt_mem::alloc_string("")) end
+    free(r)
+    return res
+end
