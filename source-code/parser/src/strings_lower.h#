@@ -118,14 +118,18 @@ end
 fn build_cat(ops: [ast::Node], like: ast::Node) -> ast::Node is
     let mut cur: [ast::Node] = ops
     while cur.len() > 5 is
+        ;; fold the first `take` operands into one call.  take is 5 - except when exactly 6 operands are left: 5 + 1 would leave a
+        ;; two-operand call and there is no __builtin_str_cat2 (a 6-, 10-, 14-... part chain used to fail with "undefined fn")
+        let mut take: int = 5
+        if cur.len() == 6 is take = 4 end
         let mut head: [ast::Node] = []
         let mut rest: [ast::Node] = []
         let mut i: int = 0
         while i < cur.len() is
-            if i < 5 is head.push(cur[i]) else rest.push(cur[i]) end
+            if i < take is head.push(cur[i]) else rest.push(cur[i]) end
             i += 1
         end
-        let mut next: [ast::Node] = [call_of("__builtin_str_cat5", head, like)]
+        let mut next: [ast::Node] = [call_of("__builtin_str_cat" + to_string(take), head, like)]
         for r in rest is next.push(r) end
         cur = next
     end
