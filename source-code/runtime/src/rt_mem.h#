@@ -17,9 +17,31 @@ extern static [c] is
     fn pthread_mutex_unlock(m: int) -> int
     fn memcmp(a: int, b: int, n: int) -> int
     fn hsrt_hash_seed(which: int) -> int
+    fn hsrt_mem_debug() -> int
+    fn hsrt_strict_null() -> int
     fn hsrt_atomic_load64(addr: int, ord: int) -> int
     fn hsrt_atomic_fetch_add64(addr: int, v: int, ord: int) -> int
     fn hsrt_atomic_cas64(addr: int, expected: int, desired: int, ord: int) -> int
+end
+
+;; malloc that never hands back NULL for a real request: a failed allocation is the `oom` fault ("out of memory", panic class oom,
+;; see hsharp_rt.hpp "fault classes") instead of a NULL that is dereferenced later (or, worse, silently dropped)
+pub fn xmalloc(n: int) -> int is
+    let p: int = malloc(n)
+    if p == 0 && n > 0 is
+        rt_io::panic_s("out of memory")
+    end
+    return p
+end
+
+;; NULL through rd/wr reads 0 / writes nothing (core.c compatibility: the runtime itself relies on it for nil arrays).  HSH_STRICT_NULL=1 (or the
+;; `null` fault class) turns that into a panic, so a null dereference that the program does not expect is reported where it happens
+fn null_slot_read() -> int is
+    if hsrt_strict_null() != 0 is rt_io::panic_s("null pointer: read through a NULL object") end
+    return 0
+end
+fn null_slot_write() is
+    if hsrt_strict_null() != 0 is rt_io::panic_s("null pointer: write through a NULL object") end
 end
 
 ;; the hottest accessors of the runtime: the compiler builtins directly (rt_prim shows how: they need @pointers), NULL stays 0 / no-op
@@ -27,13 +49,13 @@ end
 #[inline]
 @pointers
 fn rd(p: int, off: int) -> int is
-    if p == 0 is return 0 end
+    if p == 0 is return null_slot_read() end
     return ptr_read_i64(p, off)
 end
 #[inline]
 @pointers
 fn wr(p: int, off: int, v: int) is
-    if p == 0 is return end
+    if p == 0 is null_slot_write() return end
     ptr_write_i64(p, off, v)
 end
 
@@ -54,14 +76,21 @@ end
 pub fn arena_push_current(a: int) is
     let st: int = astack()
     let top: int = rt_ptr::ptr_read_i32(st, 0)
-    if top < 64 is
-        wr(st, 8 + top * 8, a)
-        rt_ptr::ptr_write_i32(st, 0, top + 1)
+    if a != 0 && rd(a, 40) == 6510615555426900570 is
+        rt_io::panic_s("arena: entered after it was freed (use after free of an arena handle)")
     end
+    if top >= 64 is
+        rt_io::panic_s("arena: nested deeper than 64 levels (an arena is entered but never left?)")
+    end
+    wr(st, 8 + top * 8, a)
+    rt_ptr::ptr_write_i32(st, 0, top + 1)
 end
 pub fn arena_pop_current() -> int is
     let st: int = astack()
     let top: int = rt_ptr::ptr_read_i32(st, 0)
+    if top == 0 && hsrt_mem_debug() != 0 is
+        rt_io::panic_s("arena: left more often than entered")
+    end
     if top > 0 is
         rt_ptr::ptr_write_i32(st, 0, top - 1)
         return rd(st, 8 + (top - 1) * 8)
@@ -71,13 +100,13 @@ end
 
 ;; core.c hsh_arena_new_kind (kinds: 0 general, 1 fixed, 2 pool, 3 page, 4 ring) / hsh_arena_new
 pub fn arena_new_kind(cap: int, kind: int) -> int is
-    let a: int = malloc(40)
-    if a == 0 is return 0 end
-    wr(a, 0, malloc(cap))
+    let a: int = xmalloc(48)
+    wr(a, 0, xmalloc(cap))
     wr(a, 8, cap)
     wr(a, 16, 0)
     wr(a, 24, kind)
     wr(a, 32, 0)
+    wr(a, 40, 4776219133374894420)       ;; liveness tag ("ARENALIV"); arena_free swaps it for the dead tag
     return a
 end
 pub fn arena_new(cap: int) -> int is return arena_new_kind(cap, 0) end
@@ -85,7 +114,7 @@ pub fn arena_new(cap: int) -> int is return arena_new_kind(cap, 0) end
 ;; core.c hsh_arena_alloc: bump allocation, alignment 8 (pool 64, page 4096); a full fixed arena panics, a full ring wraps,
 ;; the others chain a fresh block (the exhausted one is kept on `prev`); NULL arena = plain malloc
 pub fn arena_alloc(a: int, n: int) -> int is
-    if a == 0 is return malloc(n) end
+    if a == 0 is return xmalloc(n) end
     let kind: int = rd(a, 24)
     let mut align: int = 8
     if kind == 2 is
@@ -109,7 +138,7 @@ pub fn arena_alloc(a: int, n: int) -> int is
             if nb == 0 || old == 0 is
                 free(nb)
                 free(old)
-                return malloc(n)
+                rt_io::panic_s("out of memory")
             end
             wr(old, 0, rd(a, 0))
             wr(old, 8, rd(a, 8))
@@ -130,12 +159,21 @@ end
 ;; core.c hsh_arena_free: every chained block, then the arena
 pub fn arena_free(a: int) is
     if a == 0 is return end
+    if rd(a, 40) == 6510615555426900570 is
+        rt_io::panic_s("arena: freed twice (double free of an arena handle)")
+    end
+    wr(a, 40, 6510615555426900570)       ;; dead tag ("arenadea")
     let mut b: int = rd(a, 32)
     while b != 0 is
         let nx: int = rd(b, 32)
         free(rd(b, 0))
         free(b)
         b = nx
+    end
+    if hsrt_mem_debug() != 0 is
+        ;; HSH_MEM_DEBUG: poison the memory and keep the 48-byte header (quarantine) so a later use or second free is caught deterministically
+        memset(rd(a, 0), 221, rd(a, 8))
+        return
     end
     free(rd(a, 0))
     free(a)
@@ -150,6 +188,12 @@ end
 pub fn arena_rewind(mark: int) is
     let a: int = arena_current()
     if a == 0 || mark < 0 || mark > rd(a, 8) is return end
+    if mark > rd(a, 16) is
+        ;; a mark beyond the current position: taken in another arena, or after the arena was already rewound below it
+        if hsrt_mem_debug() != 0 is rt_io::panic_s("arena: rewind to a mark that is beyond the current position") end
+        return
+    end
+    if hsrt_mem_debug() != 0 is memset(rd(a, 0) + mark, 221, rd(a, 16) - mark) end
     wr(a, 16, mark)
 end
 pub fn arena_used() -> int is
@@ -167,7 +211,7 @@ end
 pub fn alloc(n: int) -> int is
     let a: int = arena_current()
     if a != 0 is return arena_alloc(a, n) end
-    return malloc(n)
+    return xmalloc(n)
 end
 pub fn alloc_ex(n: int) -> int is return alloc(n) end
 pub fn struct_new(n: int) -> int is
@@ -203,7 +247,7 @@ pub fn array_push(a0: int, val: int) -> int is
     if len >= cap is
         let new_cap: int = cap * 2
         let nd: int = malloc(8 * new_cap)
-        if nd == 0 is return a end
+        if nd == 0 is rt_io::panic_s("out of memory") end
         let old: int = ptr_read_i64(a, 16)
         memmove(nd, old, len * 8)
         if ptr_read_i64(a, 24) != 0 is free(old) end
@@ -538,14 +582,14 @@ end
 fn c_strdup(p: int) -> int is
     if p == 0 is return calloc(1, 1) end
     let n: int = strlen(p)
-    let b: int = malloc(n + 1)
+    let b: int = xmalloc(n + 1)
     memmove(b, p, n + 1)
     return b
 end
 
 ;; core.c hsh_map_new(string_keys): 16 slots, load factor 0.5, string keys are copied
 pub fn map_new(string_keys: int) -> int is
-    let m: int = malloc(32)
+    let m: int = xmalloc(32)
     if m == 0 is return 0 end
     wr(m, 0, 0)
     wr(m, 8, 16)
@@ -632,7 +676,10 @@ pub fn map_values(m: int) -> int is return map_collect(m, 8) end
 ;; core.c hsh_rc_retain / rc_count / rc_release
 pub fn rc_retain(p: int) is
     if p == 0 is return end
-    hsrt_atomic_fetch_add64(p - 24, 1, 0)
+    let old: int = hsrt_atomic_fetch_add64(p - 24, 1, 0)
+    if old <= 0 || old > 4611686018427387904 is
+        rt_io::panic_s("reference count: retain of a released object (use after release) or the count overflowed")
+    end
 end
 pub fn rc_count(p: int) -> int is
     if p == 0 is return 0 end
@@ -641,11 +688,23 @@ end
 ;; drops one weak reference; the thread that drops the last one frees the block (the acq_rel decrement orders all earlier uses before the free)
 fn weak_drop(p: int) is
     let old: int = hsrt_atomic_fetch_add64(p - 24 + 8, -1, 3)
-    if old == 1 is free(p - 24) end
+    if old == 1 is
+        if hsrt_mem_debug() != 0 is
+            ;; HSH_MEM_DEBUG: quarantine - poison the payload and mark the block released (strong = -1) instead of freeing it,
+            ;; so a later retain / release of the same pointer is reported instead of corrupting the heap
+            memset(p, 221, rd(p - 8, 0))
+            wr(p - 24, 0, -1)
+            return
+        end
+        free(p - 24)
+    end
 end
 pub fn rc_release(p: int) is
     if p == 0 is return end
     let old: int = hsrt_atomic_fetch_add64(p - 24, -1, 3)
+    if old <= 0 is
+        rt_io::panic_s("reference count: released more often than retained (double release)")
+    end
     if old == 1 is weak_drop(p) end                ;; the last strong reference gives up the implicit weak one
 end
 
