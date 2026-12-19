@@ -1,14 +1,59 @@
-;; H# Standard Library — std -> mem
-;; Zarządzanie pamięcią — niskopoziomowe
+extern static [c] is
+    fn malloc(n: int) -> int
+    fn calloc(n: int, m: int) -> int
+    fn reallocarray(p: int, n: int, m: int) -> int       ;; realloc(p, n * m): a pub `realloc` below must keep that name
+    fn free(p: int) -> int
+    fn memmove(dst: int, src: int, n: int) -> int
+    fn memset(p: int, c: int, n: int) -> int
+    fn memcmp(a: int, b: int, n: int) -> int
+end
 
-pub fn alloc(size: int) -> int is return 0 end
-pub fn realloc(ptr: int, new_size: int) -> int is return ptr end
-pub fn free_ptr(ptr: int) is end
-pub fn copy_mem(dst: int, src: int, n: int) is end
-pub fn set_mem(ptr: int, val: int, n: int) is end
-pub fn compare_mem(a: int, b: int, n: int) -> int is return 0 end
-pub fn zero_mem(ptr: int, n: int) is end
+pub fn alloc(size: int) -> int is
+    if size <= 0 is return 0 end
+    let p: int = malloc(size)
+    if p == 0 is panic("out of memory") end
+    return p
+end
+pub fn try_alloc(size: int) -> int is
+    if size <= 0 is return 0 end
+    return malloc(size)
+end
+pub fn alloc_zeroed(size: int) -> int is
+    if size <= 0 is return 0 end
+    let p: int = calloc(1, size)
+    if p == 0 is panic("out of memory") end
+    return p
+end
+pub fn realloc(ptr: int, new_size: int) -> int is
+    if new_size <= 0 is
+        free(ptr)
+        return 0
+    end
+    let p: int = reallocarray(ptr, 1, new_size)
+    if p == 0 is panic("out of memory") end
+    return p
+end
+pub fn free_ptr(ptr: int) is
+    if ptr != 0 is free(ptr) end
+end
+pub fn copy_mem(dst: int, src: int, n: int) is
+    if n > 0 && dst != 0 && src != 0 is memmove(dst, src, n) end
+end
+pub fn set_mem(ptr: int, val: int, n: int) is
+    if n > 0 && ptr != 0 is memset(ptr, val & 255, n) end
+end
+pub fn compare_mem(a: int, b: int, n: int) -> int is
+    if n <= 0 is return 0 end
+    return memcmp(a, b, n)
+end
+pub fn zero_mem(ptr: int, n: int) is
+    if n > 0 && ptr != 0 is memset(ptr, 0, n) end
+end
 pub fn size_of_int() -> int is return 8 end
 pub fn size_of_float() -> int is return 8 end
-pub fn align_ptr(ptr: int, align: int) -> int is return ptr end
+;; the first multiple of `align` (a power of two) that is >= ptr
+pub fn align_ptr(ptr: int, align: int) -> int is
+    if align <= 1 is return ptr end
+    return (ptr + (align - 1)) & (~(align - 1))
+end
 pub fn is_null(ptr: int) -> bool is return ptr == 0 end
