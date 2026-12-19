@@ -1,0 +1,22 @@
+using: 2027
+get [std::mem] from [*]
+
+@pointers
+fn main() is
+    let p = mem::alloc(16)
+    mem::zero_mem(p, 16)
+    ptr_write_i64(p, 0, 1234)
+    ptr_write_i64(p, 8, 99)
+    let q = mem::alloc(16)
+    mem::copy_mem(q, p, 16)
+    writeln(to_string(ptr_read_i64(q, 0)) + " " + to_string(ptr_read_i64(q, 8)))
+    writeln("cmp=" + to_string(mem::compare_mem(p, q, 16)))
+    let r = mem::realloc(q, 64)
+    writeln("kept=" + to_string(ptr_read_i64(r, 8)))
+    mem::set_mem(r, 7, 8)
+    writeln("set=" + to_string(ptr_read_i64(r, 0)))
+    writeln("align=" + to_string(mem::align_ptr(13, 8)))
+    mem::free_ptr(p)
+    mem::free_ptr(r)
+    writeln("zero=" + to_string(mem::alloc(0)) + " null=" + to_string(mem::is_null(0)))
+end
