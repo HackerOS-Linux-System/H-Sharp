@@ -1,0 +1,24 @@
+using: 2027
+get [std::slab] from [*]
+
+;; NOTE: one statement per call that has a side effect (the order of the arguments of an ordinary call f(g(), h()) is still unspecified, see docs/KNOWN-ISSUES.md)
+fn main() is
+    let s: slab::Slab<string> = slab::Slab::new()
+    let a = s.insert("alpha")
+    let b = s.insert("beta")
+    writeln(to_string(s.get(a)) + " " + to_string(s.get(b)) + " len=" + to_string(s.len()))
+    let r1 = s.remove(a)
+    let r2 = s.remove(a)
+    writeln("removed=" + to_string(r1) + " again=" + to_string(r2))
+    writeln("stale=" + to_string(s.get(a)) + " valid=" + to_string(s.is_valid(a)))
+    let c = s.insert("gamma")
+    writeln("reused slot=" + to_string(c.index == a.index) + " newgen=" + to_string(c.gen != a.gen))
+    writeln("a still stale=" + to_string(s.get(a)) + " c=" + to_string(s.get(c)))
+    let ok = s.set(c, "delta")
+    writeln("set=" + to_string(ok) + " " + to_string(s.get(c)))
+    writeln("slots=" + to_string(s.slots()) + " len=" + to_string(s.len()))
+    s.clear()
+    writeln("after clear: b=" + to_string(s.get(b)) + " len=" + to_string(s.len()))
+    let n = s.insert("again")
+    writeln(to_string(s.get(n)) + " slots=" + to_string(s.slots()))
+end
