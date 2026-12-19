@@ -1,0 +1,14 @@
+using: 2027
+
+fn next(c: [int]) -> int is
+    c[0] = c[0] + 1
+    return c[0]
+end
+
+fn main() is
+    let c: [int] = [0]
+    let s = "a=" + to_string(next(c)) + " b=" + to_string(next(c)) + "!"
+    writeln(s)
+    let t = "x" + to_string(next(c)) + "y" + to_string(next(c))
+    writeln(t)
+end
