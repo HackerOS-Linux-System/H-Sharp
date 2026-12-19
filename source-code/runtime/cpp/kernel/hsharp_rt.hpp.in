@@ -21,6 +21,9 @@
 #include <exception>
 #include <unistd.h>
 #include <unwind.h>
+#include <sys/resource.h>
+#include <signal.h>
+#include <ucontext.h>
 #if defined(__linux__)
 #include <sys/auxv.h>
 #include <elf.h>
@@ -103,7 +106,7 @@ struct HFrame { const char* fn; const char* file; int line; HFrame* prev; HFrame
 // The previous "warn once and continue with a zero value" behaviour is opt-in: HSH_LENIENT=1 in the environment of the
 // program (or -DHSH_LENIENT at build time). HSH_BACKTRACE=0 turns the backtrace off. HSH_STRICT_MEMORY is kept and now only
 // pins the default (panic) at build time.
-struct Panic { std::string kind; std::string msg; std::string loc; std::string trace; };
+struct Panic { std::string kind; std::string msg; std::string loc; std::string trace; std::string cls; };   // cls: fault class (see fault_class)
 inline thread_local int panic_guard_depth = 0;     // > 0: a frame that catches Panic is on this thread's stack
 struct PanicGuard { PanicGuard() { panic_guard_depth++; } ~PanicGuard() { panic_guard_depth--; } };
 
@@ -120,6 +123,76 @@ inline bool lenient() {
 inline bool backtrace_enabled() {
     static const bool v = [] { const char* e = getenv("HSH_BACKTRACE"); return !(e && e[0] == '0' && !e[1]); }();
     return v;
+}
+
+// ── fault classes and policy (edition 2027 refinement of \"every fault is a panic\") ─────────────────────────────────────────────
+// Every fault has a CLASS: div (integer division/modulo by zero), index (array/string index out of bounds), slice, null (null struct
+// pointer / pointer access), empty (pop() on an empty array), nil (unwrap() / arithmetic on nil), oom (out of memory), mem (arena / reference
+// count misuse caught by the runtime), assert (failed assertion), panic (explicit `panic(...)` and everything else).
+// What a fault DOES is a policy, per class, chosen in the environment of the program (default: panic everywhere):
+//   HSH_FAULTS=index=warn,div=panic,*=panic     panic  unwind to the nearest catching frame, else report + exit (default)
+//                                               warn   report once per site and continue with the zero/clamped fallback (what HSH_LENIENT=1 does for all classes)
+//                                               abort  report and abort() at once (core dump), no unwinding
+//   HSH_PANIC=abort                             an unrecovered panic calls abort() (core dump) instead of exiting
+//   HSH_PANIC_EXIT=<1..255>                     exit code of an unrecovered panic (default 101)
+//   HSH_PANIC_FORMAT=json                       the report is one JSON object on stderr (kind, class, message, location, trace, exit_code)
+// oom is never `warn`: there is no fallback value for memory that does not exist.  -DHSH_STRICT_MEMORY pins every class to panic.
+inline const char* fault_class(const std::string& kind, const std::string& m) {
+    auto has = [&](const char* s) { return m.find(s) != std::string::npos; };
+    if (kind == "assertion failed") return "assert";
+    if (has("out of memory")) return "oom";
+    if (has("division by zero") || has("modulo by zero")) return "div";
+    if (has("slice out of bounds")) return "slice";
+    if (has("out of bounds")) return "index";
+    if (has("null")) return "null";
+    if (has("empty array")) return "empty";
+    if (has("unwrap()") || has("arithmetic on nil")) return "nil";
+    if (has("arena") || has("reference count") || has("rc_")) return "mem";
+    return "panic";
+}
+enum FaultAction { FA_PANIC = 0, FA_WARN = 1, FA_ABORT = 2 };
+inline FaultAction fault_action(const char* cls) {
+#if defined(HSH_STRICT_MEMORY)
+    (void)cls; return FA_PANIC;
+#else
+    struct Rule { std::string cls; FaultAction act; };
+    static const std::vector<Rule> rules = [] {
+        std::vector<Rule> r; const char* e = getenv("HSH_FAULTS"); if (!e) return r;
+        std::string s = e; size_t i = 0;
+        while (i <= s.size()) {
+            size_t j = s.find(',', i); if (j == std::string::npos) j = s.size();
+            std::string item = s.substr(i, j - i); i = j + 1;
+            size_t eq = item.find('='); if (eq == std::string::npos) continue;
+            std::string c = item.substr(0, eq), a = item.substr(eq + 1);
+            auto trim = [](std::string& x) { while (!x.empty() && x.front() == ' ') x.erase(0, 1); while (!x.empty() && x.back() == ' ') x.pop_back(); };
+            trim(c); trim(a);
+            FaultAction fa = a == "warn" ? FA_WARN : a == "abort" ? FA_ABORT : FA_PANIC;
+            if (a != "warn" && a != "abort" && a != "panic") fprintf(stderr, "warning: HSH_FAULTS: unknown action '%s' for '%s' (use panic, warn or abort)\n", a.c_str(), c.c_str());
+            r.push_back({ c, fa });
+        }
+        return r;
+    }();
+    FaultAction dflt = FA_PANIC;
+    for (const Rule& r : rules) { if (r.cls == cls) return (r.act == FA_WARN && strcmp(cls, "oom") == 0) ? FA_PANIC : r.act; if (r.cls == "*") dflt = r.act; }
+    if (strcmp(cls, "oom") == 0 && dflt == FA_WARN) return FA_PANIC;
+    return dflt;
+#endif
+}
+inline int panic_exit_code() {
+    static const int v = [] { const char* e = getenv("HSH_PANIC_EXIT"); if (e && *e) { char* end = nullptr; long n = strtol(e, &end, 10); if (end && !*end && n >= 1 && n <= 255) return (int)n; fprintf(stderr, "warning: HSH_PANIC_EXIT must be 1..255, using 101\n"); } return 101; }();
+    return v;
+}
+inline bool mem_debug() { static const bool v = [] { const char* e = getenv("HSH_MEM_DEBUG"); return e && *e && *e != '0'; }(); return v; }
+inline bool strict_null() { static const bool v = [] { const char* e = getenv("HSH_STRICT_NULL"); return (e && *e && *e != '0'); }(); return v; }
+inline bool panic_abort_mode() { static const bool v = [] { const char* e = getenv("HSH_PANIC"); return e && strcmp(e, "abort") == 0; }(); return v; }
+inline bool panic_json() { static const bool v = [] { const char* e = getenv("HSH_PANIC_FORMAT"); return e && strcmp(e, "json") == 0; }(); return v; }
+inline std::string json_esc(const std::string& s) {
+    std::string o; char b[8];
+    for (unsigned char c : s) {
+        if (c == '"') o += "\\\""; else if (c == '\\') o += "\\\\"; else if (c == '\n') o += "\\n"; else if (c == '\t') o += "\\t"; else if (c == '\r') o += "\\r";
+        else if (c < 32) { snprintf(b, sizeof b, "\\u%04x", c); o += b; } else o += (char)c;
+    }
+    return o;
 }
 
 struct BtState { void* pcs[48]; int n; };
@@ -217,21 +290,28 @@ inline std::string capture_trace() {
 
 inline void panic_report(const Panic& p) {
     fflush(stdout);
+    if (panic_json()) {
+        fprintf(stderr, "{\"panic\":{\"kind\":\"%s\",\"class\":\"%s\",\"message\":\"%s\",\"location\":\"%s\",\"trace\":\"%s\",\"exit_code\":%d}}\n",
+            json_esc(p.kind).c_str(), json_esc(p.cls.empty() ? fault_class(p.kind, p.msg) : p.cls).c_str(), json_esc(p.msg).c_str(), json_esc(p.loc).c_str(), json_esc(p.trace).c_str(), panic_exit_code());
+        fflush(stderr);
+        return;
+    }
     if (p.loc.empty()) fprintf(stderr, "%s: %s\n", p.kind.c_str(), p.msg.c_str());
     else fprintf(stderr, "%s: %s (at %s)\n", p.kind.c_str(), p.msg.c_str(), p.loc.c_str());
     if (!p.trace.empty()) fputs(p.trace.c_str(), stderr);
     fflush(stderr);
 }
 // a thread with no catching frame: report and leave (101 = "the program panicked")
-[[noreturn]] inline void panic_exit_now(const Panic& p) { panic_report(p); _exit(101); }
-// the value `main` returns after catching a panic
-inline int panic_exit(const Panic& p) { panic_report(p); return 101; }
+[[noreturn]] inline void panic_exit_now(const Panic& p) { panic_report(p); if (panic_abort_mode()) abort(); _exit(panic_exit_code()); }
+// the value `main` returns after catching a panic (HSH_PANIC=abort aborts instead, HSH_PANIC_EXIT picks the code)
+inline int panic_exit(const Panic& p) { panic_report(p); if (panic_abort_mode()) abort(); return panic_exit_code(); }
 [[noreturn]] inline void panic_rethrow(const Panic& p) {
     if (panic_guard_depth > 0) throw Panic(p);
     panic_exit_now(p);
 }
 [[noreturn]] inline void panic_raise(const char* kind, const std::string& msg, const char* loc) {
-    Panic p{ kind, msg, loc ? loc : "", "" };
+    Panic p{ kind, msg, loc ? loc : "", "", "" };
+    p.cls = fault_class(p.kind, p.msg);
     if (backtrace_enabled()) p.trace = capture_trace();
     panic_rethrow(p);
 }
@@ -239,6 +319,7 @@ inline void panic_terminate() {
     if (std::current_exception()) {
         try { throw; }
         catch (const Panic& p) { panic_exit_now(p); }
+        catch (const std::bad_alloc&) { Panic p{ "panic", "out of memory", "", "", "oom" }; panic_exit_now(p); }
         catch (const std::exception& e) { fflush(stdout); fprintf(stderr, "fatal: uncaught exception: %s\n", e.what()); _exit(101); }
         catch (...) {}
     }
@@ -265,7 +346,10 @@ inline void warn(const char* what, const char* loc) {
 // the fault entry point of the checked operations: `what` names the fault, `lenient_note` says what the lenient mode did about it.
 // Panics (does not return) unless HSH_LENIENT is on, in which case it warns and the caller continues with its fallback value.
 inline void fault(const char* what, const char* lenient_note, const char* loc) {
-    if (!lenient()) panic_raise("panic", what, loc);
+    const char* cls = fault_class("panic", what);
+    FaultAction act = lenient() && fault_action(cls) == FA_PANIC && !getenv("HSH_FAULTS") ? FA_WARN : fault_action(cls);
+    if (act == FA_PANIC) panic_raise("panic", what, loc);
+    if (act == FA_ABORT) { Panic p{ "panic", what, loc ? loc : "", "", cls }; panic_report(p); abort(); }
     std::string line = std::string(what) + " (" + lenient_note + ")";
     static std::mutex mu; static std::string seen[64]; static int n = 0;
     std::string key = line + "@" + (loc ? loc : "?");
@@ -317,7 +401,7 @@ inline Str hs_cat_parts(const char* const* parts, int n) {
     int64_t lens[8]; int64_t total = 0;
     for (int i = 0; i < n; i++) { lens[i] = hs_fast_strlen(parts[i]); total += lens[i]; }
     char* r = (char*)malloc((size_t)total + 1);
-    if (!r) return Str("");
+    if (!r) panic_raise("panic", "out of memory", nullptr);
     char* w = r;
     for (int i = 0; i < n; i++) { memcpy(w, parts[i], (size_t)lens[i]); w += lens[i]; }
     *w = 0;
@@ -610,6 +694,7 @@ inline Str substr_unchecked(Str s, int64_t a, int64_t b) {
     if (a >= b) return Str("");
     size_t n = (size_t)(b - a);
     char* o = (char*)malloc(n + 1);
+    if (!o) panic_raise("panic", "out of memory", nullptr);
     memcpy(o, s.p + a, n); o[n] = 0;
     return Str(o);
 }
@@ -667,6 +752,12 @@ template<class E, class... T> inline Arr<E> arr_lit_t(T... xs) {
     Arr<E> r; r.a = hsh_array_new();
     ((r.a = hsh_array_push(r.a, pack<E>((E)xs))), ...);
     return r;
+}
+// Array literal whose elements are evaluated left to right: `[next(), next(), next()]` was emitted as arr_lit_t<E>(a, b, c), a call, and the
+// order of a call's arguments is unspecified in C++ (GCC: right to left).  A braced std::tuple is evaluated in order; the cgb.h# literal emitter
+// uses this for two or more elements.
+template<class E, class... T> inline Arr<E> arr_lit_ord(std::tuple<T...>&& t) {
+    return std::apply([](auto&&... xs) { return arr_lit_t<E>(std::forward<decltype(xs)>(xs)...); }, std::move(t));
 }
 
 // ─────────────── tuples: `.0` / `.1` access and construction ────────────────
@@ -1285,14 +1376,23 @@ inline int64_t hs_b___builtin_bb_data(Any b) { return hsh_bb_data(b.v); }
 template<class F> inline Str hs_b___builtin_recover(F f) {
     try { hs::PanicGuard guard; f(); }
     catch (hs::Panic& p) { return Str(p.kind + ": " + p.msg + (p.loc.empty() ? std::string() : " (at " + p.loc + ")")); }
+    catch (std::bad_alloc&) { return Str("panic: out of memory"); }
     catch (std::exception& e) { return Str(std::string("exception: ") + e.what()); }
     return Str("");
 }
 // edition 2027 lowering targets (see edition.h# lower_strings): `a + b + c` -> one allocation; a `s += x` loop -> a StrBuf that is
 // turned into the string once and freed; a temporary string that provably does not escape is freed at the end of its scope.
-inline Str hs_b___builtin_str_cat3(Str a, Str b, Str c) { const char* ps[3] = { a.p, b.p, c.p }; return hs::hs_cat_parts(ps, 3); }
-inline Str hs_b___builtin_str_cat4(Str a, Str b, Str c, Str d) { const char* ps[4] = { a.p, b.p, c.p, d.p }; return hs::hs_cat_parts(ps, 4); }
-inline Str hs_b___builtin_str_cat5(Str a, Str b, Str c, Str d, Str e) { const char* ps[5] = { a.p, b.p, c.p, d.p, e.p }; return hs::hs_cat_parts(ps, 5); }
+// `a + f() + b + g()` is lowered to one catN call.  C++ leaves the order in which the ARGUMENTS of a call are evaluated unspecified (GCC goes right to
+// left, so g() ran before f()), but the elements of a braced list are always evaluated left to right - so catN are macros over an initializer_list:
+// the operands of a chain run in the order they are written, as in every other language, and the result is still a single allocation.
+inline Str hs_cat_ordered(std::initializer_list<Str> parts) {
+    const char* ps[8]; int n = 0;
+    for (const Str& s : parts) ps[n++] = s.p;
+    return hs::hs_cat_parts(ps, n);
+}
+#define hs_b___builtin_str_cat3(a, b, c) hs_cat_ordered({ (a), (b), (c) })
+#define hs_b___builtin_str_cat4(a, b, c, d) hs_cat_ordered({ (a), (b), (c), (d) })
+#define hs_b___builtin_str_cat5(a, b, c, d, e) hs_cat_ordered({ (a), (b), (c), (d), (e) })
 inline Str hs_b___builtin_sb_finish(Any b) {
     int64_t n = hsh_sb_len(b.v);
     const char* r = (const char*)(intptr_t)hsh_sb_finish(b.v);       // the builder's own buffer, handed over (and the builder freed)
@@ -1321,6 +1421,7 @@ inline void hs_b___builtin_arena_reset(int64_t a) {
     int64_t* w = (int64_t*)(intptr_t)a;
     int64_t b = w[4];
     while (b) { int64_t* blk = (int64_t*)(intptr_t)b; int64_t nx = blk[4]; free((void*)(intptr_t)blk[0]); free(blk); b = nx; }
+    if (hs::mem_debug() && w[0]) memset((void*)(intptr_t)w[0], 0xDD, (size_t)w[2]);   // HSH_MEM_DEBUG: poison what the reset forgets
     w[4] = 0; w[2] = 0;
 }
 // ── function addresses and indirect calls (what lets the runtime itself be written in H#) ──
@@ -1622,6 +1723,76 @@ inline void hs_b___builtin_tls_close(Any h) { if (h.v) hs::tls_close((void*)(int
 #endif
 
 // the H# runtime raises panics through this (rt_io::panic_s / assert_s); `used`: reached through an asm-label alias, like hsrt_cell
+// ── HSH_MEM_LIMIT and fatal-signal reports ───────────────────────────────────────────────────────────────────────────────────────
+// HSH_MEM_LIMIT=512M (K/M/G suffixes, plain bytes otherwise) caps the program's address space with setrlimit(RLIMIT_AS): allocations beyond it
+// fail and surface as the `oom` fault ("out of memory") instead of the OOM killer.  The limit is on VIRTUAL memory, so leave headroom (thread stacks, mappings).
+// A segmentation fault / bus error / illegal instruction / SIGFPE is reported in words ("fatal: stack overflow", "fatal: invalid memory access at 0x...")
+// and exits with HSH_PANIC_EXIT's code (or aborts with HSH_PANIC=abort) instead of dying silently with 139.  Stack overflow is recognised on the
+// main thread (alternate signal stack).  HSH_FATAL_SIGNALS=0 turns the handlers off; they are not installed under ASan/TSan.
+inline void fatal_write(const char* s) { size_t n = strlen(s); ssize_t r = write(2, s, n); (void)r; }
+inline void fatal_signal_handler(int sig, siginfo_t* si, void* uc_) {
+    char buf[160]; const char* what = "fatal signal";
+    bool stack = false;
+#if defined(__x86_64__)
+    if (sig == SIGSEGV || sig == SIGBUS) {
+        ucontext_t* uc = (ucontext_t*)uc_;
+        uintptr_t sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP], a = (uintptr_t)si->si_addr;
+        if (a + 65536 >= sp && a <= sp + 65536) stack = true;
+    }
+#else
+    (void)uc_;
+#endif
+    if (sig == SIGSEGV || sig == SIGBUS) what = stack ? "stack overflow" : "invalid memory access";
+    else if (sig == SIGFPE) what = "arithmetic fault (SIGFPE)";
+    else if (sig == SIGILL) what = "illegal instruction";
+    if (stack) snprintf(buf, sizeof buf, "fatal: stack overflow (class: stack) - the call chain is too deep; recursion without an end?\n");
+    else if (sig == SIGSEGV || sig == SIGBUS) snprintf(buf, sizeof buf, "fatal: invalid memory access at %p (class: null) - null/dangling pointer, use after free, or out of memory\n", si->si_addr);
+    else snprintf(buf, sizeof buf, "fatal: %s (signal %d)\n", what, sig);
+    fatal_write(buf);
+    if (hs::panic_abort_mode()) { signal(SIGABRT, SIG_DFL); abort(); }
+    _exit(hs::panic_exit_code());
+}
+inline const bool fatal_handlers_installed = [] {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    return false;
+#else
+    const char* e = getenv("HSH_MEM_LIMIT");
+    if (e && *e) {
+        char* end = nullptr; double v = strtod(e, &end); unsigned long long mul = 1;
+        if (end && (*end == 'K' || *end == 'k')) mul = 1024ULL; else if (end && (*end == 'M' || *end == 'm')) mul = 1024ULL * 1024; else if (end && (*end == 'G' || *end == 'g')) mul = 1024ULL * 1024 * 1024;
+        if (end != e && v > 0) { struct rlimit rl; rl.rlim_cur = rl.rlim_max = (rlim_t)(v * (double)mul); if (setrlimit(RLIMIT_AS, &rl) != 0) fprintf(stderr, "warning: HSH_MEM_LIMIT: setrlimit failed\n"); }
+        else fprintf(stderr, "warning: HSH_MEM_LIMIT='%s' is not a size (use 512M, 2G, 65536)\n", e);
+    }
+    const char* f = getenv("HSH_FATAL_SIGNALS");
+    if (f && f[0] == '0' && !f[1]) return false;
+    static char altstack[1 << 16];
+    stack_t ss; ss.ss_sp = altstack; ss.ss_size = sizeof altstack; ss.ss_flags = 0; sigaltstack(&ss, nullptr);
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = fatal_signal_handler; sa.sa_flags = SA_SIGINFO | SA_ONSTACK; sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr); sigaction(SIGBUS, &sa, nullptr); sigaction(SIGFPE, &sa, nullptr); sigaction(SIGILL, &sa, nullptr);
+    return true;
+#endif
+}();
+// std -> secure: a fill the optimiser cannot remove (volatile stores + a compiler barrier) and comparisons without an early exit
+extern "C" __attribute__((used, noinline)) inline int64_t hsrt_secure_zero(int64_t p, int64_t n) {
+    volatile unsigned char* v = (volatile unsigned char*)(intptr_t)p;
+    for (int64_t i = 0; p && i < n; i++) v[i] = 0;
+    __asm__ __volatile__("" : : "r"(v) : "memory");
+    return 0;
+}
+extern "C" __attribute__((used, noinline)) inline int64_t hsrt_ct_eq_mem(int64_t a, int64_t b, int64_t n) {
+    const volatile unsigned char* x = (const volatile unsigned char*)(intptr_t)a; const volatile unsigned char* y = (const volatile unsigned char*)(intptr_t)b;
+    unsigned char d = 0;
+    for (int64_t i = 0; i < n; i++) d |= (unsigned char)(x[i] ^ y[i]);
+    return d == 0 ? 1 : 0;
+}
+extern "C" __attribute__((used, noinline)) inline int64_t hsrt_ct_eq_str(const char* a, const char* b) {
+    size_t la = strlen(a), lb = strlen(b), n = la > lb ? la : lb;
+    volatile unsigned char d = (unsigned char)(la != lb);
+    for (size_t i = 0; i < n; i++) { unsigned char x = a[i < la ? i : la], y = b[i < lb ? i : lb]; d = (unsigned char)(d | (x ^ y)); }   // a[la] is the terminating NUL
+    return d == 0 ? 1 : 0;
+}
+extern "C" __attribute__((used)) inline int64_t hsrt_mem_debug() { return hs::mem_debug() ? 1 : 0; }
+extern "C" __attribute__((used)) inline int64_t hsrt_strict_null() { return hs::strict_null() ? 1 : 0; }
 extern "C" __attribute__((used)) inline void hsrt_panic_raise(const char* kind, const char* msg) { hs::panic_raise(kind ? kind : "panic", msg ? msg : "", nullptr); }
 
 #if !defined(_WIN32)
