@@ -1,0 +1,12 @@
+using: 2027
+
+fn next(c: [int]) -> int is
+    c[0] = c[0] + 1
+    return c[0]
+end
+
+fn main() is
+    let c: [int] = [0]
+    let arr: [int] = [next(c), next(c), next(c)]
+    writeln(to_string(arr[0]) + to_string(arr[1]) + to_string(arr[2]))
+end
