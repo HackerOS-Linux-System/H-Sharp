@@ -1,0 +1,26 @@
+using: 2027
+get [std::secure] from [*]
+
+fn use_key() -> int is
+    let key = secure::secret(32)
+    key.write_byte(0, 7)
+    key.write_byte(31, 300)
+    writeln("locked or not: ok")
+    return key.read_byte(0) + key.read_byte(31)
+end
+
+fn main() is
+    writeln(to_string(secure::ct_eq("hunter2", "hunter2")))
+    writeln(to_string(secure::ct_eq("hunter2", "hunter3")))
+    writeln(to_string(secure::ct_eq("short", "shorter")))
+    writeln(to_string(secure::ct_eq("", "")))
+    writeln("sum=" + to_string(use_key()))
+    let k2 = secure::secret(8)
+    k2.write_byte(3, 9)
+    k2.wipe()
+    writeln("after wipe=" + to_string(k2.read_byte(3)))
+    k2.release()
+    k2.release()
+    writeln("live=" + to_string(k2.is_live()))
+    writeln(to_string(k2.read_byte(0)))
+end
