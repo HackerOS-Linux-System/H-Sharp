@@ -717,7 +717,12 @@ pub fn expr_h(g: cg::Gen, e: ast::Node, hint: ast::Node) -> string is
         if hint.tag == "Array" is elem_hint = hint.kids[0] end
         let mut xs: [string] = []
         for x in e.kids is xs.push(expr_h(g, x, elem_hint)) end
-        if !cg::is_none(elem_hint) is return "hs::arr_lit_t<" + cg::ty(g, elem_hint) + ">(" + cg::jc(xs) + ")" end
+        if !cg::is_none(elem_hint) is
+            ;; two or more elements: a braced std::tuple evaluates them left to right; the arguments of a plain call are evaluated in an
+            ;; unspecified order (GCC: right to left), which made `[next(), next()]` come out reversed (see hs::arr_lit_ord in hsharp_rt.hpp)
+            if xs.len() >= 2 is return "hs::arr_lit_ord<" + cg::ty(g, elem_hint) + ">(std::tuple{" + cg::jc(xs) + "})" end
+            return "hs::arr_lit_t<" + cg::ty(g, elem_hint) + ">(" + cg::jc(xs) + ")"
+        end
         return "hs::arr_lit(\"\", " + cg::jc(xs) + ")"
     end
     if t == "TupleLit" is
