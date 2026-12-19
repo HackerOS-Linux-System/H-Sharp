@@ -263,6 +263,14 @@ end
 
 ---
 
+## Błędy wykonania i pamięć (edycja 2027)
+
+Błąd wykonania ma klasę (`div`, `index`, `null`, `oom`, …) i politykę ustawianą w środowisku programu: `HSH_FAULTS=index=warn,*=panic`,
+`HSH_PANIC=abort`, `HSH_PANIC_EXIT=70`, `HSH_PANIC_FORMAT=json`, `HSH_MEM_LIMIT=512M`, `HSH_MEM_DEBUG=1`. Segfault i stack overflow są zgłaszane słowami.
+Pełna lista: [`docs/FAULTS.md`](docs/FAULTS.md). Model pamięci, to co działa i to co jest zaplanowane: [`docs/MEMORY.md`](docs/MEMORY.md).
+Nowe moduły: `std -> secure`, `std -> slab`, `std -> cell`, `std -> faults`; `std -> mem` przestał być atrapą. Znane problemy: [`docs/KNOWN-ISSUES.md`](docs/KNOWN-ISSUES.md).
+
+
 ## Komentarze
 
 | zapis | znaczenie |
@@ -280,7 +288,7 @@ end
 **Edycja** to nazwana migawka składni i reguł języka, wybierana **osobno dla każdego pliku**:
 
 ```hsharp
-using "2027"
+using: 2027
 
 fn main() is
     defer writeln("koniec")
@@ -306,7 +314,7 @@ Nowe konstrukcje w starszym pliku, i nazwy usunięte w nowszej edycji, są błę
 
 ```
 error: the `defer` statement was introduced in edition "2027" and is not available in edition "2026"
-  help: write `using "2027"` (or newer) at the top of the file, or pass `--edition 2027` ...
+  help: write `using: 2027` (or newer) at the top of the file, or pass `--edition 2027` ...
 error: `println` is not available in edition "2027" — edition "2027" replaced it with `writeln`
   help: use `writeln` instead, or declare `using "2026"` at the top of the file to keep the old name
 ```
@@ -327,7 +335,7 @@ error: `println` is not available in edition "2027" — edition "2027" replaced 
 ### Operator `?`, `errdefer`, `h# fix`
 
 ```hsharp
-using "2027"
+using: 2027
 
 fn calc(a: int, b: int) -> (int, err) is
     let x = div(a, b)?          ;; błąd => return (0, <błąd>)
@@ -347,7 +355,7 @@ dostaje wartość zerową dla `int`/`f64`/`bool`/`string`/`err`. `errdefer` wyma
 
 Migracja istniejącego kodu: **`h# fix --edition 2027`** przepisuje `println(`→`writeln(`, `write(`→`writeln(` (żeby wynik programu
 został ten sam — w 2027 `write` nie dopisuje nowej linii), `proc::shell("kill -9 " + …)`→`posix::kill(…, posix::SIGKILL)`, ustawia
-`using "2027"` i `[edition]` w `Bit.hk`. Działa na tokenach (nie rusza napisów, komentarzy ani Twoich funkcji o tych nazwach),
+`using: 2027` i `[edition]` w `Bit.hk`. Działa na tokenach (nie rusza napisów, komentarzy ani Twoich funkcji o tych nazwach),
 jest idempotentne; `--dry-run` pokazuje zmiany, `--check` zwraca kod 1, gdy coś by się zmieniło.
 
 Dodatkowe reguły `h# fix --edition 2027` (zachowują wynik programu):
