@@ -1,0 +1,100 @@
+using: 2027
+;; H# standard library — std -> secure                                              (edition 2027 and newer)
+;;
+;; Handling secrets (keys, passwords, tokens) in memory:
+;;   * zero(p, n)         fill with zeros in a way the optimiser cannot remove (a plain memset before free() is often deleted as a "dead store")
+;;   * ct_eq(a, b)        compare two strings without stopping at the first difference (no timing leak about WHERE they differ; the length is compared too)
+;;   * ct_eq_mem(a,b,n)   the same for n bytes at two addresses
+;;   * Secret             a block of memory that is locked out of swap (mlock) and core dumps (MADV_DONTDUMP) when the system allows it, zeroed and freed
+;;                        by release() - write `defer key.release()` right after creating it - or wipe() to zero and keep it
+;;
+;;     get [std::secure] from [*]
+;;
+;;     let key = secure::secret(32)
+;;     defer key.release()                ;; zeroed, unlocked and freed on every way out of the function
+;;     key.write_byte(0, 7)
+;;     ... use key.address() with the crypto code ...
+;;
+;; Limits (be honest about them): this keeps the BLOCK clean.  A copy that was made earlier (a `string` built from the secret, an array that
+;; grew and was reallocated, a register spilled to the stack) is not covered; keep secrets in a Secret and out of strings.
+;; `Secret` implements `Drop`, but edition 2027's drop lowering (parser/src/drop_lower.h#) only knows `Drop` impls that are written in the SAME file,
+;; so a Secret made in your code is not released automatically yet: use `defer key.release()` (release is idempotent, so it stays correct
+;; when the compiler learns cross-module Drop).
+
+extern static [c] is
+    fn calloc(n: int, m: int) -> int
+    fn free(p: int) -> int
+    fn mlock(p: int, n: int) -> int
+    fn munlock(p: int, n: int) -> int
+    fn madvise(p: int, n: int, advice: int) -> int
+    fn hsrt_secure_zero(p: int, n: int) -> int
+    fn hsrt_ct_eq_mem(a: int, b: int, n: int) -> int
+    fn hsrt_ct_eq_str(a: string, b: string) -> int
+end
+
+pub fn zero(p: int, n: int) is
+    if p != 0 && n > 0 is hsrt_secure_zero(p, n) end
+end
+
+pub fn ct_eq(a: string, b: string) -> bool is
+    return hsrt_ct_eq_str(a, b) == 1
+end
+
+pub fn ct_eq_mem(a: int, b: int, n: int) -> bool is
+    return hsrt_ct_eq_mem(a, b, n) == 1
+end
+
+pub struct Secret is
+    pub p: int
+    pub n: int
+    pub locked: bool
+end
+
+;; n zeroed bytes; locked into RAM and excluded from core dumps when the OS permits (check `is_locked()` if that matters to you)
+pub fn secret(n: int) -> Secret is
+    if n <= 0 is panic("secure::secret: size must be positive") end
+    let p: int = calloc(1, n)
+    if p == 0 is panic("out of memory") end
+    let mut locked: bool = false
+    if mlock(p, n) == 0 is locked = true end
+    madvise(p, n, 16)                        ;; MADV_DONTDUMP; failure is not an error
+    return Secret { p: p, n: n, locked: locked }
+end
+
+impl Secret is
+    pub fn address(self) -> int is return self.p end
+    pub fn len(self) -> int is return self.n end
+    pub fn is_locked(self) -> bool is return self.locked end
+    pub fn is_live(self) -> bool is return self.p != 0 end
+    @pointers
+    pub fn write_byte(self, i: int, v: int) is
+        if self.p == 0 is panic("Secret used after release") end
+        if i < 0 || i >= self.n is panic("Secret: byte index out of bounds") end
+        ptr_write_i8(self.p, i, v & 255)
+    end
+    @pointers
+    pub fn read_byte(self, i: int) -> int is
+        if self.p == 0 is panic("Secret used after release") end
+        if i < 0 || i >= self.n is panic("Secret: byte index out of bounds") end
+        return ptr_read_i8(self.p, i) & 255
+    end
+    ;; overwrite with zeros, keep the block
+    pub fn wipe(self) is
+        zero(self.p, self.n)
+    end
+    ;; zero, unlock and free; the Secret is unusable afterwards (a second release does nothing)
+    pub fn release(self) is
+        if self.p == 0 is return end
+        zero(self.p, self.n)
+        if self.locked is munlock(self.p, self.n) end
+        free(self.p)
+        self.p = 0
+        self.locked = false
+    end
+end
+
+impl Secret : Drop is
+    fn drop(self) is
+        self.release()
+    end
+end
