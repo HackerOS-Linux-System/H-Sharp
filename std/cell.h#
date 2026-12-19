@@ -1,0 +1,85 @@
+using: 2027
+;; H# standard library — std -> cell                                               (edition 2027 and newer)
+;;
+;; Interior mutability with the rules checked at RUN time (the compiler's ownership checks are static and conservative):
+;;   Cell<T>      a value that is read and replaced as a whole          get() / set(v) / replace(v) -> old
+;;   OnceCell<T>  a value that is set exactly once                       get() -> T? / set(v) -> bool / is_set()
+;;   RefCell<T>   a value with dynamic borrow tracking: any number of shared borrows OR one exclusive borrow; breaking that is a
+;;                panic ("already borrowed" / "already mutably borrowed") at the moment of the mistake, not a corrupted value later
+;;                try_borrow() / try_borrow_mut() -> bool, then peek() and release() / release_mut()
+;;                (closure-taking helpers such as with(f) are not possible yet: this compiler cannot pass a closure to a method of a generic type)
+;;
+;;     get [std::cell] from [*]
+;;     let hits = cell::Cell::new(0)
+;;     hits.set(hits.get() + 1)
+;;
+;; The two-step form of RefCell must pair every successful try_* with its release; `defer` does that: `if c.try_borrow_mut() is defer c.release_mut() ... end`.
+;; Cells are not synchronised: share one between tasks only behind a lock (std -> sync).
+
+pub struct Cell<T> is
+    pub _v: T
+end
+
+impl Cell is
+    pub fn new(v: T) -> Cell<T> is return Cell { _v: v } end
+    pub fn get(self) -> T is return self._v end
+    pub fn set(self, v: T) is self._v = v end
+    pub fn replace(self, v: T) -> T is
+        let old: T = self._v
+        self._v = v
+        return old
+    end
+end
+
+pub struct OnceCell<T> is
+    pub _v: [T]
+end
+
+impl OnceCell is
+    pub fn new() -> OnceCell<T> is return OnceCell { _v: [] } end
+    pub fn is_set(self) -> bool is return self._v.len() > 0 end
+    pub fn get(self) -> T? is
+        if self._v.len() == 0 is return nil end
+        return self._v[0]
+    end
+    ;; false (and the value is kept) when it was already set
+    pub fn set(self, v: T) -> bool is
+        if self._v.len() > 0 is return false end
+        self._v.push(v)
+        return true
+    end
+end
+
+pub struct RefCell<T> is
+    pub _v: T
+    pub _b: int
+end
+
+impl RefCell is
+    pub fn new(v: T) -> RefCell<T> is return RefCell { _v: v, _b: 0 } end
+    ;; 0: free, n > 0: n shared borrows, -1: one exclusive borrow
+    pub fn state(self) -> int is return self._b end
+    pub fn try_borrow(self) -> bool is
+        if self._b < 0 is return false end
+        self._b += 1
+        return true
+    end
+    pub fn release(self) is
+        if self._b <= 0 is panic("RefCell: release without a shared borrow") end
+        self._b -= 1
+    end
+    pub fn try_borrow_mut(self) -> bool is
+        if self._b != 0 is return false end
+        self._b = -1
+        return true
+    end
+    pub fn release_mut(self) is
+        if self._b != -1 is panic("RefCell: release_mut without an exclusive borrow") end
+        self._b = 0
+    end
+    ;; the value while a borrow taken with try_borrow / try_borrow_mut is held
+    pub fn peek(self) -> T is
+        if self._b == 0 is panic("RefCell: value read without a borrow") end
+        return self._v
+    end
+end
