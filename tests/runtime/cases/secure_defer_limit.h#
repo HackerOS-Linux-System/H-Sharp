@@ -1,0 +1,19 @@
+using: 2027
+get [std::secure] from [*]
+
+fn once(i: int) -> int is
+    let k = secure::secret(1048576)
+    defer k.release()
+    k.write_byte(0, i)
+    return k.read_byte(0)
+end
+
+fn main() is
+    let mut i: int = 0
+    let mut sum: int = 0
+    while i < 2000 is
+        sum += once(i % 200)
+        i += 1
+    end
+    writeln("sum=" + to_string(sum))
+end
