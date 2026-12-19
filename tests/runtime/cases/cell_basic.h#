@@ -1,0 +1,30 @@
+using: 2027
+get [std::cell] from [*]
+
+fn main() is
+    let hits = cell::Cell::new(0)
+    hits.set(hits.get() + 1)
+    hits.set(hits.get() * 10)
+    let old = hits.replace(7)
+    writeln("cell=" + to_string(hits.get()) + " old=" + to_string(old))
+
+    let once: cell::OnceCell<string> = cell::OnceCell::new()
+    writeln("unset=" + to_string(once.get()))
+    let s1 = once.set("first")
+    let s2 = once.set("second")
+    writeln("set1=" + to_string(s1) + " set2=" + to_string(s2))
+    writeln("v=" + to_string(once.get()))
+
+    let rc = cell::RefCell::new(5)
+    writeln("state=" + to_string(rc.state()))
+    let t1 = rc.try_borrow()
+    let t2 = rc.try_borrow_mut()
+    writeln("shared=" + to_string(t1) + " excl while shared=" + to_string(t2))
+    rc.release()
+    let t3 = rc.try_borrow_mut()
+    let t4 = rc.try_borrow()
+    writeln("excl=" + to_string(t3) + " shared while excl=" + to_string(t4))
+    rc.release_mut()
+    let e = rc.peek()
+    writeln("not reached")
+end
