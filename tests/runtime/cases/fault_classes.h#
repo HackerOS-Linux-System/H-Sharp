@@ -1,0 +1,17 @@
+using: 2027
+get [std::faults] from [*]
+
+fn main() is
+    let f = faults::parse("panic: array index out of bounds (at file.h#:7)")
+    writeln(f.class + "|" + f.message + "|" + f.location)
+    let e2 = "panic: integer division by zero (at x.h#:1)"
+    writeln(faults::class_of(e2) + "|" + faults::message_of(e2))
+    writeln(faults::class_of("assertion failed: never (at x.h#:2)"))
+    writeln("oom|" + to_string(faults::is_oom("panic: out of memory")))
+    writeln("empty|" + faults::class_of(""))
+    writeln(faults::class_of("panic: arena: freed twice (double free of an arena handle)"))
+    writeln("panic|" + faults::message_of("panic: boom"))
+    writeln(faults::class_of("panic: string slice out of bounds (at a:1)"))
+    writeln(faults::class_of("panic: unwrap() on nil"))
+    writeln(faults::class_of("panic: member access through a null struct pointer"))
+end
