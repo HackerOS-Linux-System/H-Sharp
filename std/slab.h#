@@ -1,0 +1,94 @@
+using: 2027
+;; H# standard library — std -> slab                                               (edition 2027 and newer)
+;;
+;; A typed arena addressed by HANDLES instead of pointers: values live in one growing block, a removed slot is reused, and a handle to a
+;; removed value is detected (it carries a generation) instead of silently reading whatever lives in the slot now.  This is the safe
+;; alternative to raw pointers for graphs, entity tables, caches and object pools.
+;;
+;;     get [std::slab] from [*]
+;;
+;;     let s = slab::Slab::new()
+;;     let a = s.insert("alpha")
+;;     let b = s.insert("beta")
+;;     s.get(a)                    ;; "alpha"
+;;     s.remove(a)                 ;; true
+;;     s.get(a)                    ;; nil   - the handle is stale, even after the slot is reused by another value
+;;     s.insert("gamma")           ;; takes a's old slot with a new generation
+;;
+;;   insert(v) -> Handle        get(h) -> T?          set(h, v) -> bool       remove(h) -> bool (false for a stale handle)
+;;   is_valid(h)                len()  live values    slots()  slots ever used (live + free)      clear()  invalidates every handle
+
+pub struct Handle is
+    pub index: int
+    pub gen: int
+end
+
+pub struct Slab<T> is
+    pub _items: [T]
+    pub _gen: [int]
+    pub _live: [bool]
+    pub _free: [int]
+    pub _n: int
+end
+
+impl Slab is
+    pub fn new() -> Slab<T> is
+        return Slab { _items: [], _gen: [], _live: [], _free: [], _n: 0 }
+    end
+
+    pub fn insert(self, v: T) -> Handle is
+        if self._free.len() > 0 is
+            let i: int = self._free.pop()
+            self._items[i] = v
+            self._live[i] = true
+            self._n += 1
+            return Handle { index: i, gen: self._gen[i] }
+        end
+        let i: int = self._items.len()
+        self._items.push(v)
+        self._gen.push(1)
+        self._live.push(true)
+        self._n += 1
+        return Handle { index: i, gen: 1 }
+    end
+
+    pub fn is_valid(self, h: Handle) -> bool is
+        if h.index < 0 || h.index >= self._items.len() is return false end
+        return self._live[h.index] && self._gen[h.index] == h.gen
+    end
+
+    pub fn get(self, h: Handle) -> T? is
+        if !self.is_valid(h) is return nil end
+        return self._items[h.index]
+    end
+
+    pub fn set(self, h: Handle, v: T) -> bool is
+        if !self.is_valid(h) is return false end
+        self._items[h.index] = v
+        return true
+    end
+
+    pub fn remove(self, h: Handle) -> bool is
+        if !self.is_valid(h) is return false end
+        self._live[h.index] = false
+        self._gen[h.index] = self._gen[h.index] + 1
+        self._free.push(h.index)
+        self._n -= 1
+        return true
+    end
+
+    pub fn len(self) -> int is return self._n end
+    pub fn slots(self) -> int is return self._items.len() end
+
+    pub fn clear(self) is
+        let mut i: int = 0
+        self._free = []
+        while i < self._items.len() is
+            self._live[i] = false
+            self._gen[i] = self._gen[i] + 1
+            self._free.push(i)
+            i += 1
+        end
+        self._n = 0
+    end
+end
