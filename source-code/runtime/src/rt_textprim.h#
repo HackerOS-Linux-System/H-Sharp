@@ -99,3 +99,20 @@ pub fn sb_finish(b: int) -> int is
     free(b)
     return d
 end
+
+;; the byte classes of the tokenizer helpers (std -> lex / the compiler's own lexer): identifier start, digit, identifier part, whitespace
+pub fn is_alpha_byte(c: int) -> bool is
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c >= 128
+end
+pub fn is_digit_byte(c: int) -> bool is return c >= 48 && c <= 57 end
+pub fn is_alnum_byte(c: int) -> bool is return is_alpha_byte(c) || is_digit_byte(c) end
+pub fn is_space_byte(c: int) -> bool is return c == 32 || c == 9 || c == 10 || c == 13 end
+
+;; the one-byte string (the byte is truncated to 8 bits; 0 gives "")
+pub fn str_from_byte(n: int) -> string is
+    let b: int = rt_ptr::buf_new(2)
+    rt_ptr::ptr_write_i8(b, 0, n)
+    let s: string = rt_mem::text_at(b)
+    rt_ptr::buf_free(b)
+    return s
+end
