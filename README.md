@@ -29,7 +29,7 @@ hacker unpack h#-utils    # biblioteka standardowa
 sudo curl -L https://github.com/HackerOS-Linux-System/H-Sharp/releases/download/v1.0/hsharp -o /usr/bin/h#
 sudo chmod a+x /usr/bin/h#
 ```
-Biblioteka standardowa (`std/`) trafia do `/usr/lib/HackerOS/H#/std`; skrypt: `install-remove/Every-Linux/install.sh`.
+Biblioteka standardowa (`std/`) trafia do `/usr/lib/HackerOS/H#/std`; skrypt: `wren_cli config/packaging/install.wren` (skrypty projektu są w Wren, patrz `tools/wren-host/README.md`).
 
 ### Z kodu źródłowego
 Kompilator jest napisany w H# i buduje się sam (bootstrap), potrzebuje istniejącego `h#` w `PATH`, `bit` oraz `g++`:
