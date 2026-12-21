@@ -5,7 +5,7 @@ name: Build
 # H# jest samodzielnym kompilatorem napisanym w H# (generuje C++, buduje go `bit`),
 # więc NIE ma już cargo ani LLVM. Do zbudowania źródeł potrzebny jest działający kompilator
 # (stage0: gotowa binarka z wydania H-Sharp) + `bit` + g++ — patrz ./.github/actions/setup-hsharp
-# i ./.github/scripts/build-hsharp.sh.
+# i ./.github/scripts/build_hsharp.wren.
 #
 # Etapy:
 #   stage0 (wydanie)  --buduje-->  stage1 (te źródła)  --buduje-->  stage2 (te same źródła)
@@ -74,8 +74,10 @@ jobs:
         with:
           stage0_url: ${{ env.STAGE0_URL }}
 
+      - uses: ./.github/actions/setup-wren
+
       - name: Zbuduj H# (bit build --release)
-        run: .github/scripts/build-hsharp.sh dist/hsharp
+        run: wren_cli .github/scripts/build_hsharp.wren dist/hsharp
 
       - name: Smoke test (h# run + h# compile)
         run: |
@@ -128,8 +130,10 @@ jobs:
         with:
           stage0_url: ${{ env.STAGE0_URL }}
 
+      - uses: ./.github/actions/setup-wren
+
       - name: Zbuduj H# (bit build --release)
-        run: .github/scripts/build-hsharp.sh dist/hsharp
+        run: wren_cli .github/scripts/build_hsharp.wren dist/hsharp
 
       - name: Smoke test (h# run + h# compile)
         run: |
@@ -164,10 +168,12 @@ jobs:
         with:
           stage0_url: ${{ env.STAGE0_URL }}
 
+      - uses: ./.github/actions/setup-wren
+
       - name: Zbuduj stage1 (x86_64) — kompilator hosta
         env:
           HSHARP_STAGES: "1"
-        run: .github/scripts/build-hsharp.sh dist/hsharp-host
+        run: wren_cli .github/scripts/build_hsharp.wren dist/hsharp-host
 
       - name: Skompiluj H# dla linux-aarch64
         run: |
@@ -175,7 +181,7 @@ jobs:
           sudo ln -sf /usr/local/bin/hsharp "/usr/local/bin/h#"
           rm -rf cache
           bit install
-          # ten sam wpis co w build-hsharp.sh, tylko z innym celem
+          # ten sam wpis co w build_hsharp.wren, tylko z innym celem
           h# compile source-code/cli/src/main.h# --release --target linux-aarch64 -o dist/hsharp-aarch64
           file dist/hsharp-aarch64
 
@@ -234,11 +240,12 @@ jobs:
       - name: chmod binary
         run: chmod +x dist/hsharp
 
+      - uses: ./.github/actions/setup-wren
+
       - name: Build .deb
         if: matrix.ext == 'deb'
         run: |
-          chmod +x config/packaging/${{ matrix.packager }}/build.sh
-          bash config/packaging/${{ matrix.packager }}/build.sh dist/hsharp ${{ steps.ver.outputs.version }} amd64
+          wren_cli config/packaging/${{ matrix.packager }}/build.wren dist/hsharp ${{ steps.ver.outputs.version }} amd64
 
       - name: Build .rpm
         if: matrix.ext == 'rpm'
