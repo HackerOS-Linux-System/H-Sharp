@@ -248,7 +248,7 @@ fn collect_signatures(tc: TypeChecker, item: ast::Node) is
         end
     elsif t == "ModDecl" is
         if item.kids[1].tag == "Inline" is collect_mod_signatures(tc, item.text, item.kids[1].kids) end
-    elsif t == "ConstDef" is
+    elsif t == "ConstDef" || t == "StaticDef" is
         collect_const(tc, item)
     end
 end
@@ -277,7 +277,7 @@ fn collect_mod_signatures(tc: TypeChecker, mod_name: string, items: [ast::Node])
             if item.kids[1].tag == "Inline" is
                 collect_mod_signatures(tc, mod_name + "::" + item.text, item.kids[1].kids)
             end
-        elsif t == "ConstDef" is
+        elsif t == "ConstDef" || t == "StaticDef" is
             collect_const(tc, item)
         end
     end
@@ -541,7 +541,7 @@ fn has_attr(f: ast::Node, name: string) -> bool is
 end
 
 fn is_item_tag(t: string) -> bool is
-    return t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "Extern" || t == "ModDecl"
+    return t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "StaticDef" || t == "Extern" || t == "ModDecl"
 end
 
 fn check_fn(tc: TypeChecker, f: ast::Node) is
