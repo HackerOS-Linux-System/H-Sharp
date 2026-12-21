@@ -1,0 +1,26 @@
+using: 2027
+
+fn main() is
+    let a: int = __builtin_atomic_add("a", 5)
+    let b: int = __builtin_atomic_add("a", 3)
+    writeln(to_string(a) + " " + to_string(b) + " " + to_string(__builtin_atomic_load("a")))
+    let old: int = __builtin_atomic_swap("a", 8)
+    let ok: bool = __builtin_atomic_cas("a", 8, 50)
+    let bad: bool = __builtin_atomic_cas("a", 8, 60)
+    __builtin_atomic_store("b", 100)
+    writeln(to_string(old) + " " + to_string(ok) + " " + to_string(bad) + " " + to_string(__builtin_atomic_load("b")))
+    let mut i: int = 0
+    while i < 300 is
+        __builtin_atomic_add("n" + to_string(i), i)
+        i += 1
+    end
+    let mut sum: int = 0
+    let mut cnt: int = 0
+    i = 0
+    while i < 300 is
+        sum += __builtin_atomic_load("n" + to_string(i))
+        cnt += 1
+        i += 1
+    end
+    writeln(to_string(cnt) + " " + to_string(sum - 39900))
+end
