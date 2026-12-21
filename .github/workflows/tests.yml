@@ -3,7 +3,7 @@ name: Tests
 # H# jest samodzielnym kompilatorem napisanym w H# (bez cargo/LLVM/interpretera), więc testy też
 # są plikami `.h#`: `h# test <PLIK>` kompiluje plik i uruchamia każdą funkcję `#[test]`.
 # Kompilator do testów pochodzi z bootstrapu (stage0 z wydania -> stage1 z tych źródeł),
-# patrz ./.github/actions/setup-hsharp i ./.github/scripts/build-hsharp.sh.
+# patrz ./.github/actions/setup-hsharp i ./.github/scripts/build_hsharp.wren.
 
 on:
   push:
@@ -38,10 +38,12 @@ jobs:
         with:
           stage0_url: ${{ inputs.stage0_url || '' }}
 
+      - uses: ./.github/actions/setup-wren
+
       - name: Zbuduj H# ze źródeł (stage1)
         env:
           HSHARP_STAGES: "1"
-        run: .github/scripts/build-hsharp.sh dist/hsharp
+        run: wren_cli .github/scripts/build_hsharp.wren dist/hsharp
 
       - name: h# check — źródła kompilatora i przykłady
         run: |
@@ -129,7 +131,7 @@ jobs:
   # Unlike build.yml's `package` job (which only runs on release tags,
   # against a real release binary), this runs on every push/PR against a
   # throwaway stub binary — the goal here is catching a broken
-  # build.sh/.spec/PKGBUILD/installer.nsi *syntax* error immediately,
+  # build.wren/.spec/PKGBUILD/installer.nsi *syntax* error immediately,
   # without waiting for a release to discover config/packaging/ bit-rotted.
   test-packaging-scripts:
     name: test (packaging scripts, stub binary)
@@ -142,16 +144,16 @@ jobs:
           echo 'fn main() { println!("stub"); }' > /tmp/stub.rs
           rustc /tmp/stub.rs -o /tmp/hsharp_stub
 
+      - uses: ./.github/actions/setup-wren
+
       - name: Test debian packaging
         run: |
-          chmod +x config/packaging/debian/build.sh
-          bash config/packaging/debian/build.sh /tmp/hsharp_stub 0.0.0-test amd64
+          wren_cli config/packaging/debian/build.wren /tmp/hsharp_stub 0.0.0-test amd64
           dpkg-deb --info hsharp_0.0.0-test_amd64.deb
 
       - name: Test ubuntu packaging
         run: |
-          chmod +x config/packaging/ubuntu/build.sh
-          bash config/packaging/ubuntu/build.sh /tmp/hsharp_stub 0.0.0-test amd64
+          wren_cli config/packaging/ubuntu/build.wren /tmp/hsharp_stub 0.0.0-test amd64
           dpkg-deb --info hsharp_0.0.0-test_amd64.deb
 
       - name: Test fedora .spec (rpmbuild)
