@@ -912,13 +912,13 @@ fn run_cmd_and_exec_extra() is
 end
 
 #[test]
-fn state_slot_env_value_is_ascii_hex() is
-    ;; regression: the slot used to be published as raw bytes (`NAME_PID=<pointer bytes>`); children inherited it and Rust build
-    ;; scripts calling std::env::vars() panicked on the non-UTF-8 value.  The value must be exactly 16 hex digits.
+fn state_slot_is_not_in_the_environment() is
+    ;; regression: slots used to be published as `NAME_PID=<pointer>` environment variables that every child process inherited (and a Rust build script
+    ;; walking std::env::vars() panicked on the raw bytes).  A slot now lives in a static block and nothing is put in the environment.
     let s: int = rt_state::global_slot("_HSH_TEST_HEXSLOT", 16)
     rt_ptr::ptr_write_i64(s, 0, 1234)
     let v: string = rt_os::getenv_s("_HSH_TEST_HEXSLOT_" + to_string(rt_sys::pid()))
-    eq_i(v.len(), 16)
+    eq_i(v.len(), 0)
     eq_i(rt_state::global_slot("_HSH_TEST_HEXSLOT", 16), s)
     eq_i(rt_ptr::ptr_read_i64(rt_state::global_slot("_HSH_TEST_HEXSLOT", 16), 0), 1234)
 end
