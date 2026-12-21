@@ -1,0 +1,16 @@
+using: 2027
+
+fn main() is
+    writeln(to_string("hello".starts_with("he")) + " " + to_string("hello".starts_with("lo")) + " " + to_string("hello".ends_with("lo")))
+    writeln(to_string("hello".contains("xyz")) + " " + to_string("hello".contains("ell")))
+    writeln(to_hex(255) + " " + to_hex(-1))
+    writeln(str_from_byte(65) + " 0:" + str_from_byte(0))
+    writeln(to_string(is_alpha_byte(95)) + " " + to_string(is_digit_byte(55)) + " " + to_string(is_alnum_byte(32)) + " " + to_string(is_space_byte(10)))
+    writeln(to_string(is_alpha_byte(48)) + " " + to_string(is_alpha_byte(200)) + " " + to_string(is_space_byte(9)))
+    let b: any = sb_new()
+    sb_push(b, "hello")
+    sb_push(b, " world")
+    writeln("len " + to_string(sb_len(b) - 6) + " " + sb_build(b))
+    sb_clear(b)
+    writeln(to_string(sb_len(b)))
+end
