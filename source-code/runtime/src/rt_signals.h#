@@ -1,0 +1,188 @@
+mod rt_ptr
+mod rt_io
+mod rt_faults
+mod rt_mem
+
+;; rt_signals — fatal-signal reports and HSH_MEM_LIMIT, ported from hsharp_rt.hpp (C++) to H#.
+;;
+;; `install_fatal_handlers()` runs once, from a C++ static initializer (before main).  It
+;;   * caps the address space (setrlimit RLIMIT_AS) when HSH_MEM_LIMIT is set (512M, 2G, 65536 ...): allocations beyond it fail and surface as
+;;     the `oom` fault instead of the OOM killer;
+;;   * unless HSH_FATAL_SIGNALS=0, gives the process an alternate signal stack and a SA_SIGINFO | SA_ONSTACK handler for SIGSEGV, SIGBUS, SIGFPE
+;;     and SIGILL.  The handler is the H# function `fatal_handler`, installed through `fn_addr`; it reports "fatal: stack overflow" /
+;;     "fatal: invalid memory access at 0x..." / ... in words and leaves with HSH_PANIC_EXIT's code (or aborts with HSH_PANIC=abort).
+;; The handler does not throw: it runs on the alternate stack of a dying process, where the only safe moves are write() and _exit().
+;; For the same reason it allocates its message buffer with mmap (async-signal-safe), never with malloc.
+;;
+;; Struct layouts and the numeric constants (flags, signal numbers, offsets into siginfo_t / ucontext_t) are platform facts that H# cannot
+;; spell, so the C++ side answers them through `hsrt_sig_layout(which)` (the same pattern as hsrt_epoll_layout).
+
+extern static [c] is
+    fn hsrt_sig_layout(which: int) -> int
+    fn calloc(n: int, m: int) -> int
+    fn getenv(name: string) -> int
+    fn sigaltstack(ss: int, old: int) -> int
+    fn sigaction(sig: int, sa: int, old: int) -> int
+    fn setrlimit(res: int, lim: int) -> int
+    fn mmap(addr: int, len: int, prot: int, flags: int, fd: int, off: int) -> int
+    fn hsrt_sig_write(fd: int, buf: int, n: int) -> int
+    fn signal(sig: int, h: int) -> int
+    fn abort() -> int
+    fn _exit(code: int) -> int
+end
+
+;; layout indices (see hsrt_sig_layout in hsharp_rt.hpp.in)
+fn l_sigaction_size() -> int is return hsrt_sig_layout(0) end
+fn l_sa_handler() -> int is return hsrt_sig_layout(1) end
+fn l_sa_flags() -> int is return hsrt_sig_layout(2) end
+fn l_stack_size() -> int is return hsrt_sig_layout(3) end
+fn l_ss_sp() -> int is return hsrt_sig_layout(4) end
+fn l_ss_flags() -> int is return hsrt_sig_layout(5) end
+fn l_ss_size() -> int is return hsrt_sig_layout(6) end
+fn l_si_addr() -> int is return hsrt_sig_layout(7) end
+fn l_uc_rsp() -> int is return hsrt_sig_layout(8) end
+
+;; ── the message buffer: bytes are appended with `put*`, the position is threaded through ──
+fn put(buf: int, pos: int, s: string) -> int is
+    let n: int = s.len()
+    let mut i: int = 0
+    while i < n is
+        rt_ptr::ptr_write_i8(buf, pos + i, byte_at(s, i))
+        i += 1
+    end
+    return pos + n
+end
+
+fn put_dec(buf: int, pos: int, v: int) -> int is
+    if v < 0 is return put(buf, pos, "-") end
+    let mut digits: int = 1
+    let mut t: int = v
+    while t >= 10 is
+        t = t / 10
+        digits += 1
+    end
+    let mut i: int = digits - 1
+    let mut x: int = v
+    while i >= 0 is
+        rt_ptr::ptr_write_i8(buf, pos + i, 48 + x % 10)
+        x = x / 10
+        i -= 1
+    end
+    return pos + digits
+end
+
+;; printf("%p"): "0x" + lowercase hex, "(nil)" for 0
+fn put_ptr(buf: int, pos: int, v: int) -> int is
+    if v == 0 is return put(buf, pos, "(nil)") end
+    let mut p: int = put(buf, pos, "0x")
+    let mut shift: int = 60
+    let mut started: bool = false
+    while shift >= 0 is
+        let d: int = (v >> shift) & 15
+        if d != 0 || started || shift == 0 is
+            started = true
+            let mut c: int = 87 + d
+            if d < 10 is c = 48 + d end
+            rt_ptr::ptr_write_i8(buf, p, c)
+            p += 1
+        end
+        shift -= 4
+    end
+    return p
+end
+
+;; the handler: called by the kernel as `void h(int sig, siginfo_t* si, void* ucontext)`
+fn fatal_handler(sig: int, si: int, uc: int) -> int is
+    let buf: int = mmap(0, 4096, hsrt_sig_layout(16), hsrt_sig_layout(17), -1, 0)
+    if buf == -1 || buf == 0 is _exit(rt_faults::panic_exit_code()) end
+    let segv: int = hsrt_sig_layout(10)
+    let bus: int = hsrt_sig_layout(11)
+    let fpe: int = hsrt_sig_layout(12)
+    let ill: int = hsrt_sig_layout(13)
+    let mut stack: bool = false
+    let a: int = rt_ptr::ptr_read_i64(si, l_si_addr())
+    if (sig == segv || sig == bus) && l_uc_rsp() >= 0 is
+        let sp: int = rt_ptr::ptr_read_i64(uc, l_uc_rsp())
+        if a + 65536 >= sp && a <= sp + 65536 is stack = true end
+    end
+    let mut p: int = 0
+    if stack is
+        p = put(buf, p, "fatal: stack overflow (class: stack) - the call chain is too deep; recursion without an end?\n")
+    elsif sig == segv || sig == bus is
+        p = put(buf, p, "fatal: invalid memory access at ")
+        p = put_ptr(buf, p, a)
+        p = put(buf, p, " (class: null) - null/dangling pointer, use after free, or out of memory\n")
+    else
+        p = put(buf, p, "fatal: ")
+        if sig == fpe is p = put(buf, p, "arithmetic fault (SIGFPE)")
+        elsif sig == ill is p = put(buf, p, "illegal instruction")
+        else p = put(buf, p, "fatal signal") end
+        p = put(buf, p, " (signal ")
+        p = put_dec(buf, p, sig)
+        p = put(buf, p, ")\n")
+    end
+    hsrt_sig_write(2, buf, p)
+    if rt_faults::env_is("HSH_PANIC", "abort") == 1 is
+        signal(hsrt_sig_layout(14), 0)
+        abort()
+    end
+    _exit(rt_faults::panic_exit_code())
+    return 0
+end
+
+;; HSH_MEM_LIMIT: digits (optional fraction), then an optional K / M / G suffix; the rest is ignored
+fn apply_mem_limit(e: int) is
+    let mut i: int = 0
+    let mut whole: int = 0
+    let mut seen: bool = false
+    while rt_ptr::peek_byte(e + i) >= 48 && rt_ptr::peek_byte(e + i) <= 57 is
+        whole = whole * 10 + rt_ptr::peek_byte(e + i) - 48
+        seen = true
+        i += 1
+    end
+    let mut frac: int = 0
+    let mut scale: int = 1
+    if rt_ptr::peek_byte(e + i) == 46 is
+        i += 1
+        while rt_ptr::peek_byte(e + i) >= 48 && rt_ptr::peek_byte(e + i) <= 57 && scale < 1000000 is
+            frac = frac * 10 + rt_ptr::peek_byte(e + i) - 48
+            scale = scale * 10
+            seen = true
+            i += 1
+        end
+    end
+    let sfx: int = rt_ptr::peek_byte(e + i)
+    let mut mul: int = 1
+    if sfx == 75 || sfx == 107 is mul = 1024
+    elsif sfx == 77 || sfx == 109 is mul = 1048576
+    elsif sfx == 71 || sfx == 103 is mul = 1073741824 end
+    let limit: int = whole * mul + frac * mul / scale
+    if !seen || limit <= 0 is
+        rt_io::eprint_s("warning: HSH_MEM_LIMIT='" + rt_mem::text_at(e) + "' is not a size (use 512M, 2G, 65536)\n")
+        return
+    end
+    let rl: int = calloc(1, 16)
+    rt_ptr::ptr_write_i64(rl, 0, limit)
+    rt_ptr::ptr_write_i64(rl, 8, limit)
+    if setrlimit(hsrt_sig_layout(15), rl) != 0 is rt_io::eprint_s("warning: HSH_MEM_LIMIT: setrlimit failed\n") end
+end
+
+pub fn install_fatal_handlers() is
+    let e: int = getenv("HSH_MEM_LIMIT")
+    if e != 0 && rt_ptr::peek_byte(e) != 0 is apply_mem_limit(e) end
+    if rt_faults::env_is("HSH_FATAL_SIGNALS", "0") == 1 is return end
+    if l_sigaction_size() <= 0 is return end
+    ;; alternate stack (kept for the life of the process)
+    let ss: int = calloc(1, l_stack_size())
+    rt_ptr::ptr_write_i64(ss, l_ss_sp(), calloc(1, 65536))
+    rt_ptr::ptr_write_i32(ss, l_ss_flags(), 0)
+    rt_ptr::ptr_write_i64(ss, l_ss_size(), 65536)
+    sigaltstack(ss, 0)
+    let sa: int = calloc(1, l_sigaction_size())
+    rt_ptr::ptr_write_i64(sa, l_sa_handler(), fn_addr(fatal_handler))
+    rt_ptr::ptr_write_i32(sa, l_sa_flags(), hsrt_sig_layout(9))
+    sigaction(hsrt_sig_layout(10), sa, 0)
+    sigaction(hsrt_sig_layout(11), sa, 0)
+    sigaction(hsrt_sig_layout(12), sa, 0)
+    sigaction(hsrt_sig_layout(13), sa, 0)
+end
