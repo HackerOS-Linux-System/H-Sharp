@@ -1,0 +1,8 @@
+using: 2027
+
+fn main() is
+    let a: [int] = [1, 2, 3]
+    let i: int = 9
+    writeln("start")
+    writeln(to_string(a[i]))
+end
