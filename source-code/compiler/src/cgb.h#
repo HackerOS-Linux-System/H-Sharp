@@ -38,7 +38,7 @@ pub fn gen_fn(g: cg::Gen, f: ast::Node, gens: [string]) -> string is
     let ret: string = cg::ret_ty(g, f.kids[3])
     let mut body: string = "    using hs_ret_t = {ret};\n    HS_FRAME({cg::cpp_str_lit(f.text)}, {cg::cpp_str_lit(f.fl)});\n"
     if g.has_errdefer is body = body + "    bool __hs_err_exit = false;\n" end
-    if g.cur_mode == "Arena" is body = body + "    hs::ArenaScope _fn_arena(0, 1048576);\n" end
+    if g.cur_mode == "Arena" is body = body + "    HshArena* _fn_arena_a = hsh_arena_new_kind(1048576, 0); hsh_arena_push_current(_fn_arena_a);\n    auto _fn_arena_d = hs_b_defer_guard([_fn_arena_a]() {{ hsh_arena_pop_current(); hsh_arena_free(_fn_arena_a); }});\n" end
     g.depth = 0
     let stmts_n: [ast::Node] = f.kids[4].kids
     let tail_value: bool = ret != "void" && !cg::always_returns(stmts_n) && cg::yields_value(stmts_n)
@@ -99,7 +99,7 @@ fn cond(g: cg::Gen, e: ast::Node) -> string is
 end
 
 fn is_item_stmt(t: string) -> bool is
-    return t == "Import" || t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "Extern" || t == "ModDecl"
+    return t == "Import" || t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "StaticDef" || t == "Extern" || t == "ModDecl"
 end
 
 ;; every statement is preceded by HS_LINE(<its line>): in a debug build (-DHSH_TRACE) that keeps the current line of the running function in the
@@ -174,18 +174,18 @@ fn let_stmt(g: cg::Gen, s: ast::Node) -> string is
     if g.cur_mode == "Arc" && g.depth == 0 is
         if value.tag == "Call" is
             if value.kids[0].tag == "Ident" && value.kids[0].text == "arc_alloc" is
-                out = out + "    hs::ArcGuard _g_{c}((void*)(intptr_t)hs::pack({c}));\n"
+                out = out + "    bool _g_{c}_live = true;\n    auto _g_{c} = hs_b_defer_guard([&_g_{c}_live, _p = (void*)(intptr_t)hs::pack({c})]() {{ if (_g_{c}_live && _p) hsh_rc_release(_p); }});\n"
                 g.arc_tracked.push(name)
             end
         elsif value.tag == "Ident" is
             if cg::in_list(g.arc_tracked, value.text) is
-                out = out + "    hs_b_arc_retain({c});\n    hs::ArcGuard _g_{c}((void*)(intptr_t)hs::pack({c}));\n"
+                out = out + "    hs_b_arc_retain({c});\n    bool _g_{c}_live = true;\n    auto _g_{c} = hs_b_defer_guard([&_g_{c}_live, _p = (void*)(intptr_t)hs::pack({c})]() {{ if (_g_{c}_live && _p) hsh_rc_release(_p); }});\n"
                 g.arc_tracked.push(name)
             end
         end
     end
     if g.cur_mode == "Safety" && g.depth == 0 && has_rhs && cg::in_list(g.drop_names, name) is
-        out = out + "    hs::DropArr _d_{c}({c});\n"
+        out = out + "    auto _d_{c} = hs_b_defer_guard([&{c}]() {{ if ({c}.a) {{ hsh_array_drop({c}.a); {c}.a = nullptr; }} }});\n"
     end
     return out
 end
@@ -207,7 +207,7 @@ fn ret_stmt(g: cg::Gen, e: ast::Node) -> string is
     if e.tag == "Ident" is
         if cg::in_list(g.arc_tracked, e.text) is
             let c: string = cg::lookup(g, e.text)
-            if c != "" is return "    {{ _g_{c}.disarm(); return {v}; }}\n" end
+            if c != "" is return "    {{ _g_{c}_live = false; return {v}; }}\n" end
         end
     end
     return "    return " + v + ";\n"
@@ -261,7 +261,7 @@ fn arena_prefix(g: cg::Gen, mode: string) -> string is
     elsif kind == "Ring" is k = 4 end
     let mut size: string = "1048576"
     if parts.len() > 2 && parts[2] != "" is size = parts[2] end
-    return "    hs::ArenaScope _ar{g.uniq}({k}, {size});\n"
+    return "    HshArena* _ar{g.uniq}_a = hsh_arena_new_kind({size}, {k}); hsh_arena_push_current(_ar{g.uniq}_a);\n    auto _ar{g.uniq}_d = hs_b_defer_guard([_ar{g.uniq}_a]() {{ hsh_arena_pop_current(); hsh_arena_free(_ar{g.uniq}_a); }});\n"
 end
 
 fn for_stmt(g: cg::Gen, e: ast::Node) -> string is
@@ -518,6 +518,15 @@ fn assign(g: cg::Gen, l: ast::Node, r: ast::Node, at: ast::Node) -> string is
     if l.tag == "Ident" is
         let hint: ast::Node = cg::lookup_ty(g, l.text)
         let c: string = cg::lookup(g, l.text)
+        if c == "" && g.statics.has(l.text) is
+            ;; a `static` (edition 2027): assignable only when declared `static mut`
+            let sd: ast::Node = g.statics.get(l.text).unwrap_or(ast::nn())
+            if sd.kids[3].text != "true" is
+                cg::fail_at(g, at, "cannot assign to the immutable static `{l.text}` — declare it `static mut {l.text}`")
+                return ""
+            end
+            return cg::static_cname(l.text) + " = " + expr_h(g, r, sd.kids[1])
+        end
         if c == "" is
             cg::fail_at(g, at, "undefined variable `{l.text}`")
             return ""
@@ -530,6 +539,13 @@ fn assign(g: cg::Gen, l: ast::Node, r: ast::Node, at: ast::Node) -> string is
 end
 
 fn compound(g: cg::Gen, l: ast::Node, op: string, r: ast::Node, at: ast::Node) -> string is
+    if l.tag == "Ident" && cg::lookup(g, l.text) == "" && g.statics.has(l.text) is
+        let sd: ast::Node = g.statics.get(l.text).unwrap_or(ast::nn())
+        if sd.kids[3].text != "true" is
+            cg::fail_at(g, at, "cannot assign to the immutable static `{l.text}` — declare it `static mut {l.text}`")
+            return ""
+        end
+    end
     let lc: string = cg::loc(at)
     let rv: string = expr(g, r)
     if l.tag == "IndexAccess" is
@@ -768,6 +784,11 @@ fn ident(g: cg::Gen, e: ast::Node) -> string is
     let v: cg::VarRef = cg::is_unit_enum_variant(g, n)
     if v.ok is return variant_ctor(g, v.en, v.idx, [], none()) end
     if g.fns.has(n) || g.externs.has(n) is return cg::fname(n) end
+    if g.statics.has(n) is
+        let sd: ast::Node = g.statics.get(n).unwrap_or(ast::nn())
+        if sd.kids.len() > 4 is return "((int64_t)(intptr_t){cg::static_cname(n)})" end     ;; `mem[N]` static: its value is the block's address
+        return cg::static_cname(n)
+    end
     cg::fail_at(g, e, "undefined variable `{n}`")
     return ""
 end
@@ -1133,7 +1154,8 @@ fn closure(g: cg::Gen, e: ast::Node) -> string is
     if g.clo_conv && conv_ok(ps) is
         return closure_conv(g, uniq, boxed_done, used, local, ps, arrow, closure_frame(g) + b)
     end
-    return "([{capture}]({cg::jc(ps)}) mutable{arrow} {{\n{closure_frame(g)}{b}}})"
+    let cf: string = closure_frame(g)   ;; (not inside the interpolation: the stage0 binary does not resolve a bare call there)
+    return "([{capture}]({cg::jc(ps)}) mutable{arrow} {{\n{cf}{b}}})"
 end
 
 ;; ── closure conversion (edition 2027) ─────────────────────────────────────────
