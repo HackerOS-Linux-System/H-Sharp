@@ -71,6 +71,22 @@ pub struct Gen is
     pub clo_conv: bool                ;; edition 2027: closures are converted to explicit environment structs (see cgb::closure_conv)
     pub repr_c: map::Set<string>      ;; edition 2027: structs declared `#[repr(C)]` (layout asserted by the generated C++)
     pub ops: map::Set<string>         ;; edition 2027: operator hooks some `impl` defines (`op_add`, ...): only then are `+ - *` routed through hs::op_*
+    pub statics: map::Map<string, ast::Node>   ;; edition 2027: top-level `static [mut] NAME: T = <const>` items (name -> StaticDef); emitted as C++ globals
+end
+
+;; the C++ name of a `static`: one prefix, so it can never collide with a local, a function or a C library symbol
+pub fn static_cname(name: string) -> string is
+    return "hs_static_" + name
+end
+
+fn collect_statics(items: [ast::Node], out: map::Map<string, ast::Node>) is
+    for it in items is
+        if it.tag == "StaticDef" is
+            out.put(it.text, it)
+        elsif it.tag == "ModDecl" && it.kids[1].tag == "Inline" is
+            collect_statics(it.kids[1].kids, out)
+        end
+    end
 end
 
 ;; the `op_*` methods that carry the `#[operator]` attribute (added by the parser's 2027 lowering, edition.h#)
@@ -107,6 +123,8 @@ pub fn new_gen(module: ast::Node, test_mode: bool) -> Gen is
     collect_ops(module, ops)
     let repr_c: map::Set<string> = map::Set::new()
     collect_repr_c(module, repr_c)
+    let statics: map::Map<string, ast::Node> = map::Map::new()
+    collect_statics(module.kids[3].kids, statics)
     return Gen { module: module, test_mode: test_mode, structs: map::Map::new(), enums: map::Map::new(), aliases: map::Map::new(),
         variant_owner: map::Map::new(), fns: map::Map::new(), externs: map::Map::new(), extern_py: map::Map::new(), extern_min: map::Map::new(),
         used_builtins: map::Set::new(), tparams: [], scopes: [], declared: map::Set::new(), var_tys: [], uniq: 0,
@@ -114,7 +132,7 @@ pub fn new_gen(module: ast::Node, test_mode: bool) -> Gen is
         mf_m: [], mf_b: [], err: "", depth: 0, hand: hand, tc_ret: tcr,
         bknown: map::Map::new(), bres: map::Map::new(),
         esig: FnSig { params: [], ret: ast::nn(), generics: [], is_async: false, is_method: false, method_name: "", self_ty: "", owner: "" },
-        um: map::Set::new(), um_ready: false, box_names: map::Set::new(), boxed: map::Set::new(), has_errdefer: false, clo_conv: edition::stamped_year(module) >= 2027, repr_c: repr_c, ops: ops }
+        um: map::Set::new(), um_ready: false, box_names: map::Set::new(), boxed: map::Set::new(), has_errdefer: false, clo_conv: edition::stamped_year(module) >= 2027, repr_c: repr_c, ops: ops, statics: statics }
 end
 
 ;; ── small string helpers ──────────────────────────────────────────────────────
