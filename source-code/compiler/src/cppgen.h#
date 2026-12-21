@@ -661,6 +661,26 @@ pub fn generate(module: ast::Node, test_mode: bool) -> GenOut is
             end
         end
     end
+    ;; `static` items (edition 2027): one C++ global each, initialised from its constant expression before main.  The lambda keeps
+    ;; statement-expressions legal at namespace scope; `static` (internal linkage) so the runtime object and the program never merge two
+    ;; statics of the same name.
+    let st_sb = strbuf::new()
+    for n in cg::sort_strs(g.statics.key_list()) is
+        let sd: ast::Node = g.statics.get(n).unwrap_or(ast::nn())
+        if sd.kids.len() > 4 is
+            ;; `static NAME: mem[N]`: N zeroed bytes; `atfork_zero` registers a child handler that zeroes them again after fork()
+            let sz: string = sd.kids[4].text
+            let mut tls: string = ""
+            if sd.kids[4].kids[1].text == "true" is tls = "thread_local " end
+            st_sb.push("alignas(64) static {tls}unsigned char {cg::static_cname(n)}[{sz}];\n")
+            if sd.kids[4].kids[0].text == "true" is
+                st_sb.push("#if !defined(__EMSCRIPTEN__)\nstatic const int {cg::static_cname(n)}_atfork = []() {{ pthread_atfork(nullptr, nullptr, []() {{ memset({cg::static_cname(n)}, 0, {sz}); }}); return 0; }}();\n#endif\n")
+            end
+            continue
+        end
+        let cty: string = cg::ty(g, sd.kids[1])
+        st_sb.push("static {cty} {cg::static_cname(n)} = []() -> {cty} {{ return {cgb::expr_h(g, sd.kids[2], sd.kids[1])}; }}();\n")
+    end
     ;; bodies
     for n in names is
         let fe: FnEnt = by_name.get(n).unwrap_or(fns[0])
@@ -676,11 +696,11 @@ pub fn generate(module: ast::Node, test_mode: bool) -> GenOut is
         for fe in fns is
             if has_attr(fe.f, "test") is tests.push(fe.f.text) end
         end
-        tail = "int main(int argc, char** argv) {{\n    _hsh_argc = argc; _hsh_argv = argv;\n    setenv(\"HSH_HASH_SEED\", \"0\", 0);   // tests iterate maps in a reproducible order unless a seed is given\n    hs::TestState& st = hs::tstate();\n"
+        tail = "int main(int argc, char** argv) {{\n    _hsh_argc = argc; _hsh_argv = argv;\n    setenv(\"HSH_HASH_SEED\", \"0\", 0);   // tests iterate maps in a reproducible order unless a seed is given\n"
         for t in cg::sort_strs(tests) is
-            tail = tail + "    st.cur = {cg::cpp_str_lit(t)}; st.cur_failed = false; st.run++;\n    printf(\"test %s ... \", {cg::cpp_str_lit(t)}); fflush(stdout);\n    try {{ hs::PanicGuard pg_; {cg::fname(t)}(); }} catch (hs::Panic& pn_) {{ hs::panic_report(pn_); st.cur_failed = true; }}\n    if (st.cur_failed) {{ st.failed++; printf(\"FAILED\\n\"); }} else printf(\"ok\\n\");\n    fflush(stdout);\n"
+            tail = tail + "    hsh_tharness_begin({cg::cpp_str_lit(t)});\n    try {{ hs::PanicGuard pg_; {cg::fname(t)}(); }} catch (hs::Panic& pn_) {{ hs::panic_report(pn_); hsh_tharness_mark_failed(); }}\n    hsh_tharness_end();\n"
         end
-        tail = tail + "    printf(\"\\ntest result: %s. %d run; %d failed; %d skipped\\n\", st.failed ? \"FAILED\" : \"ok\", st.run, st.failed, st.skipped);\n    return st.failed ? 1 : 0;\n}}\n"
+        tail = tail + "    return (int)hsh_tharness_summary();\n}}\n"
     elsif has_main is
         let msig: cg::FnSig = g.fns.get("main").unwrap_or(fns_empty())
         let ret_int: bool = !cg::is_none(msig.ret) && msig.ret.tag != "Void"
@@ -717,6 +737,8 @@ pub fn generate(module: ast::Node, test_mode: bool) -> GenOut is
     out.push(protos_sb.build())
     out.push("\n")
     out.push(dispatch_sb.build())
+    out.push("\n")
+    out.push(st_sb.build())
     out.push("\n")
     out.push(defs_sb.build())
     out.push("\n")
