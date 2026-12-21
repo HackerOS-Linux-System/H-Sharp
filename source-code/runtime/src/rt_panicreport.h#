@@ -1,0 +1,96 @@
+using: 2027
+mod rt_io
+mod rt_ptr
+mod rt_conv
+mod rt_faults
+mod rt_symtab
+mod rt_str
+
+;; rt_panicreport — the text of a panic report and of its backtrace, ported from hsharp_rt.hpp (C++) to H#.
+;;
+;; C++ keeps the part that needs C++: `_Unwind_Backtrace` fills an array of return addresses, `__cxa_demangle` (`hsrt_demangle`) names C++ symbols.
+;; Everything else is here: the load bias, the symbol lookup (rt_symtab.h#), which frames are H# frames (`f_<module>_<name>` or `main`), folding the
+;; runtime/libc frames into a count (HSH_BACKTRACE=full shows them), the "no symbol table" hint, and the report itself in the plain or the JSON form (HSH_PANIC_FORMAT=json).
+
+extern static [c] is
+    fn hsrt_demangle(raw: string) -> string
+    fn fflush(f: int) -> int
+end
+
+fn is_h_frame(n: string) -> bool is
+    return n == "main" || rt_str::starts_with_h(n, "f_")
+end
+
+;; printf("%p")
+fn ptr_text(v: int) -> string is
+    if v == 0 is return "(nil)" end
+    return "0x" + rt_conv::int_to_hex(v)
+end
+
+;; "f_outer(long)" -> "f_outer": the C++ parameter list of a generated H# function is not interesting
+fn frame_name(pc: int, bias: int) -> string is
+    let raw: string = rt_symtab::function_at(pc, bias)
+    if raw.len() == 0 is return "" end
+    let dm: string = hsrt_demangle(raw)
+    if rt_str::starts_with_h(dm, "f_") is
+        let par: int = rt_str::find(dm, "(")
+        if par >= 0 is return dm[0..par] end
+    end
+    return dm
+end
+
+;; the frames of the panic, innermost first; `pcs` points at `n` return addresses (int64 each), the first two (the capture / raise frames) are skipped
+pub fn trace_text(pcs: int, n: int) -> string is
+    let full: bool = rt_faults::env_is("HSH_BACKTRACE", "full") == 1
+    let bias: int = rt_symtab::load_bias()
+    let mut out: string = ""
+    let mut shown: int = 0
+    let mut folded: int = 0
+    let mut any_name: bool = false
+    let mut i: int = 2
+    while i < n is
+        let pc: int = rt_ptr::ptr_read_i64(pcs, i * 8)
+        let nm: string = frame_name(pc, bias)
+        if nm.len() > 0 is any_name = true end
+        if !full && nm.len() > 0 && !is_h_frame(nm) is
+            folded += 1
+        else
+            if nm.len() == 0 is
+                out = out + "  #" + to_string(shown) + " " + ptr_text(pc) + "\n"
+            else
+                out = out + "  #" + to_string(shown) + " " + nm + "  (" + ptr_text(pc) + ")\n"
+            end
+            shown += 1
+        end
+        i += 1
+    end
+    if folded > 0 is
+        out = out + "  (+" + to_string(folded) + " runtime/libc frames hidden; HSH_BACKTRACE=full shows them)\n"
+    end
+    if shown > 0 && !any_name is
+        out = out + "  (this binary has no symbol table - built with -s? set HSHARP_KEEP_SYMBOLS=1; or resolve with `addr2line -fCpe <binary> <addr>`)\n"
+    end
+    return out
+end
+
+;; the report on stderr: plain  `kind: msg (at loc)` + trace, or one JSON object.  `cls` is the fault class; `exit_code` what the process will leave with.
+pub fn report(kind: string, cls: string, msg: string, loc: string, trace: string, exit_code: int) is
+    fflush(0)
+    if rt_faults::env_is("HSH_PANIC_FORMAT", "json") == 1 is
+        rt_io::eprint_s("{\"panic\":{\"kind\":\"" + rt_faults::json_escape(kind) + "\",\"class\":\"" + rt_faults::json_escape(cls) + "\",\"message\":\"" + rt_faults::json_escape(msg) + "\",\"location\":\"" + rt_faults::json_escape(loc) + "\",\"trace\":\"" + rt_faults::json_escape(trace) + "\",\"exit_code\":" + to_string(exit_code) + "}}\n")
+        return
+    end
+    if loc.len() == 0 is
+        rt_io::eprint_s(kind + ": " + msg + "\n")
+    else
+        rt_io::eprint_s(kind + ": " + msg + " (at " + loc + ")\n")
+    end
+    if trace.len() > 0 is rt_io::eprint_s(trace) end
+end
+
+;; how many frames that catch a Panic (the generated main, a task thread, a #[test], `recover`) are on THIS thread's stack: > 0 means a panic is thrown and caught,
+;; 0 means the thread reports it and exits.  One counter per thread: a `static thread` block (the C++ `thread_local int` it replaces).
+static thread RT_PANIC_GUARD: mem[64]
+pub fn guard_enter() is rt_ptr::ptr_write_i64(RT_PANIC_GUARD, 0, rt_ptr::ptr_read_i64(RT_PANIC_GUARD, 0) + 1) end
+pub fn guard_leave() is rt_ptr::ptr_write_i64(RT_PANIC_GUARD, 0, rt_ptr::ptr_read_i64(RT_PANIC_GUARD, 0) - 1) end
+pub fn guard_depth() -> int is return rt_ptr::ptr_read_i64(RT_PANIC_GUARD, 0) end
