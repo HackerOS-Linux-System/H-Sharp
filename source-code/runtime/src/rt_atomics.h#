@@ -1,0 +1,44 @@
+using: 2027
+mod rt_ptr
+mod rt_mem
+mod rt_textprim
+
+;; rt_atomics — the registry behind the named atomics (`__builtin_atomic_add("counter", 1)` and friends), ported from hsharp_rt.hpp (C++) to H#.
+;;
+;; A name maps to a permanent 8-byte cell.  The table is open addressing over 4096 slots, two parallel blocks of process-global memory
+;; (`static ... : mem[N]`): RT_ATOM_KEYS holds, per slot, a pointer to a private copy of the name (0 = free), RT_ATOM_VALS the 64-bit cell.  A free slot is claimed with a
+;; compare-and-swap on its key, so two threads racing to create the same name end up with one cell (the loser frees its copy and uses the winner's).
+;; The operations on the cell stay `__atomic_*` calls in C++ (hs_b___builtin_atomic_*): they take the address this function returns.
+static RT_ATOM_KEYS: mem[32768]
+static RT_ATOM_VALS: mem[32768]
+
+extern static [c] is
+    fn hsrt_atomic_load64(addr: int, ord: int) -> int
+    fn hsrt_atomic_cas64(addr: int, expected: int, desired: int, ord: int) -> int
+    fn hsrt_panic_raise(kind: string, msg: string)
+end
+
+;; ordering 4 = sequentially consistent (see `hs::mo` in hsharp_rt.hpp)
+pub fn atomic_cell(name: string) -> int is
+    let h: int = rt_textprim::hash_str(name) & 4095
+    let mut i: int = 0
+    while i < 4096 is
+        let slot: int = (h + i) & 4095
+        let key_at: int = RT_ATOM_KEYS + slot * 8
+        let mut k: int = hsrt_atomic_load64(key_at, 4)
+        if k == 0 is
+            let mine: int = rt_mem::c_string(name)
+            let seen: int = hsrt_atomic_cas64(key_at, 0, mine, 4)
+            if seen == 0 is return RT_ATOM_VALS + slot * 8 end
+            rt_ptr::buf_free(mine)
+            k = seen
+        end
+        let ks: string = rt_mem::text_at(k)
+        let same: bool = ks == name
+        rt_ptr::string_free(ks)
+        if same is return RT_ATOM_VALS + slot * 8 end
+        i += 1
+    end
+    hsrt_panic_raise("panic", "too many distinct named atomics (limit 4096)")
+    return 0
+end
