@@ -79,7 +79,7 @@ fn rewrite_fn(f: ast::Node, names: map::Set<string>) -> ast::Node is
 end
 
 fn is_item_tag(t: string) -> bool is
-    return t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "Extern" || t == "ModDecl"
+    return t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "StaticDef" || t == "Extern" || t == "ModDecl"
 end
 
 fn rewrite_stmt(s: ast::Node, names: map::Set<string>) -> ast::Node is
