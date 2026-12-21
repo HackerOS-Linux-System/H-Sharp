@@ -467,6 +467,40 @@ int64_t hsh_sb_len(int64_t b);
 hsh_string hsh_sb_build(int64_t b);
 void hsh_sb_clear(int64_t b);
 int64_t hsh_sb_finish(int64_t b);
+// fault policy and diagnostics switches (src/rt_faults.h#)
+int64_t hsh_fault_class(hsh_string kind, hsh_string msg);
+int64_t hsh_fault_action(hsh_string cls);
+void hsh_faults_validate(void);
+int64_t hsh_panic_exit_code(void);
+int64_t hsh_env_flag(hsh_string name);
+int64_t hsh_env_is(hsh_string name, hsh_string want);
+hsh_string hsh_json_escape(hsh_string s);
+// backtrace symbolizer (src/rt_symtab.h#): the mangled name of the function containing a return address, "" when unknown
+hsh_string hsh_symbol_at(int64_t pc, int64_t load_bias);
+// fatal-signal handlers + HSH_MEM_LIMIT (src/rt_signals.h#); called once from a static initializer
+void hsh_install_fatal_handlers(void);
+// byte classes and one-byte strings (src/rt_textprim.h#)
+int64_t hsh_is_alpha_byte(int64_t c);
+int64_t hsh_is_digit_byte(int64_t c);
+int64_t hsh_is_alnum_byte(int64_t c);
+int64_t hsh_is_space_byte(int64_t c);
+hsh_string hsh_str_from_byte(int64_t n);
+// named atomics: the address of the cell a name maps to (src/rt_atomics.h#)
+int64_t hsh_atomic_cell(hsh_string name);
+// `h# test` harness (src/rt_tharness.h#); not hsh_test_fail / hsh_test_skip, which are the C runtime's "report and exit" versions
+void hsh_tharness_begin(hsh_string name);
+void hsh_tharness_mark_failed(void);
+void hsh_tharness_fail(hsh_string msg);
+void hsh_tharness_skip(hsh_string why);
+void hsh_tharness_end(void);
+int64_t hsh_tharness_summary(void);
+// panic report and backtrace text (src/rt_panicreport.h#): `pcs` points at n return addresses
+hsh_string hsh_trace_text(int64_t pcs, int64_t n);
+void hsh_panic_report(hsh_string kind, hsh_string cls, hsh_string msg, hsh_string loc, hsh_string trace, int64_t exit_code);
+// frames that catch a Panic on this thread (a `static thread` block in src/rt_panicreport.h#)
+void hsh_panic_guard_enter(void);
+void hsh_panic_guard_leave(void);
+int64_t hsh_panic_guard_depth(void);
 #ifdef __cplusplus
 }
 #endif
