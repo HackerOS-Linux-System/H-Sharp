@@ -1,0 +1,6 @@
+using: 2027
+
+fn main() is
+    let v: int = ptr_read_i64(16, 0)
+    writeln(to_string(v))
+end
