@@ -1454,6 +1454,85 @@ fn parse_const_item(p: Parser, pub_: bool) -> option::Result<ast::Node, error::P
     return ok(spn(nd("ConstDef", name, [bn(pub_), ty, value]), span))
 end
 
+;; ── `static` items (edition 2027) ────────────────────────────────────────────────────────────────────────────────────────
+;;   static NAME: T = <const expr>          a process-wide value, read from any function
+;;   static mut NAME: T = <const expr>      the same, and assignable (`NAME = v`, `NAME += v`)
+;; `static` is a contextual keyword: only at the start of a top-level item (where nothing else could begin with that word), so a file
+;; that calls something `static` elsewhere still parses.  The edition gate (edition.h#) rejects the item in 2026.  The initializer must be
+;; a constant expression (literals, `-x`, arithmetic on constants, array literals of constants): it runs before `main` (the order between statics is unspecified).
+;; Node: StaticDef(name; B pub, type, value, B mut)
+fn is_const_init(n: ast::Node) -> bool is
+    let t: string = n.tag
+    if t == "Int" || t == "Float" || t == "Bool" || t == "Str" || t == "Nil" || t == "Bytes" is return true end
+    if t == "UnOp" || t == "BinOp" || t == "ArrayLit" || t == "Paren" is
+        for k in n.kids is
+            if !is_const_init(k) is return false end
+        end
+        return true
+    end
+    return false
+end
+
+fn parse_static_item(p: Parser, pub_: bool) -> option::Result<ast::Node, error::ParseError> is
+    let start: ast::Sp = cur_sp(p)
+    p_adv(p)
+    ;; `static thread NAME: mem[N]`: one zeroed block PER THREAD (the thread-local storage the runtime keeps its per-thread state in)
+    let mut per_thread: bool = false
+    if at_ident_text(p, "thread") is
+        p_adv(p)
+        per_thread = true
+    end
+    let mut is_mut: bool = false
+    if at_kw(p, "mut") is
+        p_adv(p)
+        is_mut = true
+    end
+    let name: string = expect_path_segment(p)?
+    if !at_op(p, ":") is
+        return fail(perr(p, "`static {name}` needs a type", ["write: static mut {name}: int = 0"]))
+    end
+    p_adv(p)
+    ;; `static NAME: mem[N]` / `mem[N, atfork_zero]`: N zeroed bytes (64-aligned) that live as long as the process; `NAME` is the ADDRESS of the block, as an
+    ;; `int`.  This is the process-global memory the runtime itself is built on (a mutex, a once-flag, a table); `atfork_zero` zeroes it again in a fork child
+    ;; (a mutex that a thread of the parent held would otherwise never unlock there).  No initializer, never assignable.
+    if at_ident_text(p, "mem") is
+        p_adv(p)
+        p_expect_op(p, "[")?
+        let szt: lexer::Token = p_cur(p)
+        if szt.kind != "int" is
+            return fail(perr(p, "`mem[...]` needs the size in bytes", ["write: static BUF: mem[4096]"]))
+        end
+        p_adv(p)
+        let mut zero_on_fork: bool = false
+        if at_op(p, ",") is
+            p_adv(p)
+            if !at_ident_text(p, "atfork_zero") is
+                return fail(perr(p, "unknown `mem` option", ["the only option is `atfork_zero`: static BUF: mem[4096, atfork_zero]"]))
+            end
+            p_adv(p)
+            zero_on_fork = true
+        end
+        p_expect_op(p, "]")?
+        let mspan: ast::Sp = mrg(start, cur_sp(p))
+        let spec: ast::Node = nd("MemSpec", int_text(szt.text), [bn(zero_on_fork), bn(per_thread)])
+        return ok(spn(nd("StaticDef", name, [bn(pub_), lf("Named", "int"), lf("Int", "0"), bn(false), spec]), mspan))
+    end
+    if per_thread is
+        return fail(perr(p, "`static thread` is only for memory blocks", ["write: static thread BUF: mem[256]"]))
+    end
+    let ty: ast::Node = parse_type(p)?
+    if !at_op(p, "=") is
+        return fail(perr(p, "`static {name}` requires an initializer", ["write: static {name}: int = 0   (a constant expression)"]))
+    end
+    p_adv(p)
+    let value: ast::Node = parse_expr(p, 0)?
+    if !is_const_init(value) is
+        return fail(perr(p, "the initializer of `static {name}` must be a constant expression", ["use a literal, arithmetic on literals, or an array literal of constants; assign anything else at the start of `main`"]))
+    end
+    let span: ast::Sp = mrg(start, cur_sp(p))
+    return ok(spn(nd("StaticDef", name, [bn(pub_), ty, value, bn(is_mut)]), span))
+end
+
 fn parse_extern_block_inline(p: Parser) -> option::Result<ast::Node, error::ParseError> is
     let span: ast::Sp = cur_sp(p)
     p_adv(p)
@@ -1581,6 +1660,7 @@ fn parse_item_with(p: Parser, attrs: ast::Node) -> option::Result<ast::Node, err
             return parse_item(p)
         end
     end
+    if c.kind == "ident" && c.text == "static" is return parse_static_item(p, pub_) end
     if mem.len() > 0 is
         let kd: string = kind_debug(c)
         let msp: ast::Sp = ast::Sp { sl: __builtin_conv_str_to_int(mm[1]), sc: __builtin_conv_str_to_int(mm[2]), so: __builtin_conv_str_to_int(mm[3]), el: __builtin_conv_str_to_int(mm[4]), ec: __builtin_conv_str_to_int(mm[5]), eo: __builtin_conv_str_to_int(mm[6]) }
