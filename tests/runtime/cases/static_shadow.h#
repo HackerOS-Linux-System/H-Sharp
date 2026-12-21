@@ -1,0 +1,26 @@
+using: 2027
+
+static LIMIT: int = 10
+static mut COUNTER: int = 0
+static mut RATIO: f64 = 2.5
+static mut READY: bool = false
+static mut NAME: string = "hello"
+static mut TABLE: [int] = [10, 20]
+
+fn bump() is
+    COUNTER += 1
+end
+
+fn main() is
+    bump()
+    bump()
+    COUNTER = COUNTER + 1
+    writeln(to_string(COUNTER))
+    writeln(to_string(LIMIT + 7))
+    writeln(to_string(RATIO))
+    READY = !READY
+    writeln(to_string(READY))
+    writeln(NAME)
+    writeln(to_string(TABLE[0]))
+    writeln(to_string(TABLE[1]))
+end
