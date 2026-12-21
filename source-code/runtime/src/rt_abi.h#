@@ -1,4 +1,10 @@
 mod rt_argon2
+mod rt_faults
+mod rt_symtab
+mod rt_signals
+mod rt_atomics
+mod rt_tharness
+mod rt_panicreport
 mod rt_textprim
 mod rt_bytebuf
 mod rt_pool
@@ -17,6 +23,7 @@ mod rt_db
 mod rt_env
 mod rt_fmt
 mod rt_http
+mod rt_http_client
 mod rt_io
 mod rt_mem
 mod rt_net
@@ -263,6 +270,11 @@ end
 
 pub fn hsh_http_request(p0: string, p1: string, p2: string) -> int is
     return rt_http::http_request(p0, p1, p2)
+end
+
+;; the HTTP/1.1 client (rt_http_client.h#): a malloc'd result block { status, error, headers, body, body length }, the caller frees it
+pub fn hsh_http_run(p0: string, p1: string, p2: string, p3: string, p4: int, p5: int) -> int is
+    return rt_http_client::http_run(p0, p1, p2, p3, p4, p5)
 end
 
 pub fn hsh_getpid() -> int is
@@ -1351,6 +1363,7 @@ pub fn hsh_aio_close(p0: int) is rt_aio::aio_close(p0) end
 pub fn hsh_uring_new(p0: int) -> int is return rt_uring::uring_new(p0) end
 pub fn hsh_uring_queue(p0: int, p1: int, p2: int, p3: int, p4: int, p5: int, p6: int, p7: int) -> int is return rt_uring::uring_queue(p0, p1, p2, p3, p4, p5, p6, p7) end
 pub fn hsh_uring_queued(p0: int) -> int is return rt_uring::uring_queued(p0) end
+pub fn hsh_uring_ctl(p0: int, p1: int, p2: int, p3: int, p4: int, p5: int, p6: int) -> int is return rt_uring::uring_ctl(p0, p1, p2, p3, p4, p5, p6) end
 pub fn hsh_uring_submit(p0: int, p1: int) -> int is return rt_uring::uring_submit(p0, p1) end
 pub fn hsh_uring_next(p0: int) -> int is return rt_uring::uring_next(p0) end
 pub fn hsh_uring_res(p0: int) -> int is return rt_uring::uring_res(p0) end
@@ -1366,3 +1379,55 @@ pub fn hsh_tls_write(p0: int, p1: int, p2: int) -> int is return rt_tls::tls_wri
 pub fn hsh_tls_close(p0: int) is rt_tls::tls_close(p0) end
 pub fn hsh_tls_set_ca(p0: string) is rt_tls::tls_set_ca(p0) end
 pub fn hsh_tls_set_insecure(p0: int) is rt_tls::tls_set_insecure(p0) end
+
+;; ── fault policy and diagnostics switches moved from C++ (rt_faults.h#) ──
+pub fn hsh_fault_class(p0: string, p1: string) -> int is return rt_faults::fault_class(p0, p1) end
+pub fn hsh_fault_action(p0: string) -> int is return rt_faults::fault_action(p0) end
+pub fn hsh_faults_validate() is rt_faults::faults_validate() end
+pub fn hsh_panic_exit_code() -> int is return rt_faults::panic_exit_code() end
+pub fn hsh_env_flag(p0: string) -> int is return rt_faults::env_flag(p0) end
+pub fn hsh_env_is(p0: string, p1: string) -> int is return rt_faults::env_is(p0, p1) end
+pub fn hsh_json_escape(p0: string) -> string is return rt_faults::json_escape(p0) end
+
+;; ── backtrace symbolizer moved from C++ (rt_symtab.h#) ──
+pub fn hsh_symbol_at(p0: int, p1: int) -> string is return rt_symtab::function_at(p0, p1) end
+
+;; ── fatal-signal handlers and HSH_MEM_LIMIT moved from C++ (rt_signals.h#) ──
+pub fn hsh_install_fatal_handlers() is rt_signals::install_fatal_handlers() end
+
+;; ── byte classes and str_from_byte (rt_textprim.h#) ──
+pub fn hsh_is_alpha_byte(p0: int) -> int is
+    if rt_textprim::is_alpha_byte(p0) is return 1 end
+    return 0
+end
+pub fn hsh_is_digit_byte(p0: int) -> int is
+    if rt_textprim::is_digit_byte(p0) is return 1 end
+    return 0
+end
+pub fn hsh_is_alnum_byte(p0: int) -> int is
+    if rt_textprim::is_alnum_byte(p0) is return 1 end
+    return 0
+end
+pub fn hsh_is_space_byte(p0: int) -> int is
+    if rt_textprim::is_space_byte(p0) is return 1 end
+    return 0
+end
+pub fn hsh_str_from_byte(p0: int) -> string is return rt_textprim::str_from_byte(p0) end
+
+;; ── named atomics registry (rt_atomics.h#) ──
+pub fn hsh_atomic_cell(p0: string) -> int is return rt_atomics::atomic_cell(p0) end
+
+;; ── `h# test` harness (rt_tharness.h#) ──
+pub fn hsh_tharness_begin(p0: string) is rt_tharness::begin(p0) end
+pub fn hsh_tharness_mark_failed() is rt_tharness::mark_failed() end
+pub fn hsh_tharness_fail(p0: string) is rt_tharness::fail(p0) end
+pub fn hsh_tharness_skip(p0: string) is rt_tharness::skip(p0) end
+pub fn hsh_tharness_end() is rt_tharness::finish() end
+pub fn hsh_tharness_summary() -> int is return rt_tharness::summary() end
+
+;; ── panic report and backtrace text (rt_panicreport.h#) ──
+pub fn hsh_trace_text(p0: int, p1: int) -> string is return rt_panicreport::trace_text(p0, p1) end
+pub fn hsh_panic_report(p0: string, p1: string, p2: string, p3: string, p4: string, p5: int) is rt_panicreport::report(p0, p1, p2, p3, p4, p5) end
+pub fn hsh_panic_guard_enter() is rt_panicreport::guard_enter() end
+pub fn hsh_panic_guard_leave() is rt_panicreport::guard_leave() end
+pub fn hsh_panic_guard_depth() -> int is return rt_panicreport::guard_depth() end
