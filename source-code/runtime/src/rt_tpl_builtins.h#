@@ -1,6 +1,7 @@
 using: 2027
 mod rt_abi
 mod rt_abi_arrays
+mod rt_abi_indirect
 
 ;; rt_tpl_builtins — C++ template/type layer of the runtime, part 2: builtins that only delegate to the C ABI, and builtin aliases.
 ;;
@@ -385,4 +386,141 @@ end
 #[lower(cpp, name = "__builtin_tcp_status")]
 pub fn tpl_tcp_status() -> int is
     return rt_abi::hsh_tcp_status()
+end
+
+;; ── builtins moved from the C++ kernel (single call into the C ABI): one `#[lower(cpp)]` item each, the marker //@gen:tpl_<name> in
+;; cpp/kernel/hsharp_rt.hpp.in stands where the hand-written line used to be ──
+;; H# (rt_str::rfind): last occurrence, "" -> len (as the C core)
+#[lower(cpp, name = "string_rfind")]
+pub fn tpl_string_rfind(s: string, p: string) -> int is
+    return rt_abi::hsh_string_rfind(s, p)
+end
+;; H# (rt_str::repeat): one allocation, linear
+#[lower(cpp, name = "string_repeat")]
+pub fn tpl_string_repeat(s: string, n: int) -> string is
+    return rt_abi::hsh_string_repeat(s, n)
+end
+;; H# (rt_str::pad_right)
+#[lower(cpp, name = "string_pad_right")]
+pub fn tpl_string_pad_right(s: string, w: int) -> string is
+    return rt_abi::hsh_string_pad_right(s, w)
+end
+#[lower(cpp, name = "__builtin_str_reverse")]
+pub fn tpl_str_reverse(s: string) -> string is
+    return rt_abi::hsh_str_reverse(s)
+end
+#[lower(cpp, name = "hash_str")]
+pub fn tpl_hash_str(s: string) -> int is
+    return rt_abi::hsh_hash_str(s)
+end
+#[lower(cpp, name = "__builtin_pool_stat")]
+pub fn tpl_pool_stat(which: int) -> int is
+    return rt_abi::hsh_pool_stat(which)
+end
+#[lower(cpp, name = "__builtin_tls_set_ca")]
+pub fn tpl_tls_set_ca(path: string) is
+    rt_abi::hsh_tls_set_ca(path)
+end
+;; rt_dns.h#
+#[lower(cpp, name = "__builtin_dns_query")]
+pub fn tpl_dns_query(server: string, name: string, qtype: int, timeout_ms: int) -> string is
+    return rt_abi::hsh_dns_query(server, name, qtype, timeout_ms)
+end
+#[lower(cpp, name = "__builtin_conc_group_new")]
+pub fn tpl_conc_group_new(parent: int) -> int is
+    return rt_abi_indirect::hsh_conc_group_new(parent)
+end
+#[lower(cpp, name = "__builtin_conc_group_cancel")]
+pub fn tpl_conc_group_cancel(gid: int) is
+    rt_abi_indirect::hsh_conc_group_cancel(gid)
+end
+#[lower(cpp, name = "__builtin_conc_group_error")]
+pub fn tpl_conc_group_error(gid: int) -> string is
+    return rt_abi_indirect::hsh_conc_group_error(gid)
+end
+#[lower(cpp, name = "__builtin_conc_group_join")]
+pub fn tpl_conc_group_join(gid: int, timeout_ms: int) -> int is
+    return rt_abi_indirect::hsh_conc_group_join(gid, timeout_ms)
+end
+#[lower(cpp, name = "__builtin_conc_chan_new")]
+pub fn tpl_conc_chan_new(cap: int) -> int is
+    return rt_abi_indirect::hsh_conc_chan_new(cap)
+end
+#[lower(cpp, name = "__builtin_conc_chan_close")]
+pub fn tpl_conc_chan_close(cid: int) is
+    rt_abi_indirect::hsh_conc_chan_close(cid)
+end
+#[lower(cpp, name = "__builtin_conc_chan_len")]
+pub fn tpl_conc_chan_len(cid: int) -> int is
+    return rt_abi_indirect::hsh_conc_chan_len(cid)
+end
+#[lower(cpp, name = "__builtin_conc_chan_ready")]
+pub fn tpl_conc_chan_ready(cid: int) -> int is
+    return rt_abi_indirect::hsh_conc_chan_ready(cid)
+end
+
+;; ── hand-written one-liners moved from the C++ kernel (byte classes, one-byte strings, string tests, sb_*, ptr_*) ──
+#[lower(cpp, name = "to_hex")]
+pub fn tpl_to_hex(v: int) -> string is
+    return rt_abi::hsh_conv_int_to_hex(v)
+end
+#[lower(cpp, name = "starts_with", retkind = "bool")]
+pub fn tpl_starts_with(s: string, p: string) -> int is
+    return rt_abi::hsh_starts_with(s, p)
+end
+#[lower(cpp, name = "ends_with", retkind = "bool")]
+pub fn tpl_ends_with(s: string, p: string) -> int is
+    return rt_abi::hsh_ends_with(s, p)
+end
+#[lower(cpp, name = "contains", retkind = "bool")]
+pub fn tpl_contains(s: string, p: string) -> int is
+    return rt_abi::hsh_string_contains(s, p)
+end
+#[lower(cpp, name = "ptr_read_ptr")]
+pub fn tpl_ptr_read_ptr(p: any, off: int) -> any is
+    return rt_abi::hsh_ptr_read_ptr(p, off)
+end
+#[lower(cpp, name = "ptr_add")]
+pub fn tpl_ptr_add(p: any, off: int) -> any is
+    return rt_abi::hsh_ptr_add(p, off)
+end
+#[lower(cpp, name = "str_from_byte")]
+pub fn tpl_str_from_byte(n: int) -> string is
+    return rt_abi::hsh_str_from_byte(n)
+end
+#[lower(cpp, name = "is_alpha_byte", retkind = "bool")]
+pub fn tpl_is_alpha_byte(c: int) -> int is
+    return rt_abi::hsh_is_alpha_byte(c)
+end
+#[lower(cpp, name = "is_digit_byte", retkind = "bool")]
+pub fn tpl_is_digit_byte(c: int) -> int is
+    return rt_abi::hsh_is_digit_byte(c)
+end
+#[lower(cpp, name = "is_alnum_byte", retkind = "bool")]
+pub fn tpl_is_alnum_byte(c: int) -> int is
+    return rt_abi::hsh_is_alnum_byte(c)
+end
+#[lower(cpp, name = "is_space_byte", retkind = "bool")]
+pub fn tpl_is_space_byte(c: int) -> int is
+    return rt_abi::hsh_is_space_byte(c)
+end
+#[lower(cpp, name = "sb_new")]
+pub fn tpl_sb_new() -> any is
+    return rt_abi::hsh_sb_new()
+end
+#[lower(cpp, name = "sb_push", kinds = "any_int,")]
+pub fn tpl_sb_push(b: any, s: string) is
+    rt_abi::hsh_sb_push(b, s)
+end
+#[lower(cpp, name = "sb_len", kinds = "any_int")]
+pub fn tpl_sb_len(b: any) -> int is
+    return rt_abi::hsh_sb_len(b)
+end
+#[lower(cpp, name = "sb_build", kinds = "any_int")]
+pub fn tpl_sb_build(b: any) -> string is
+    return rt_abi::hsh_sb_build(b)
+end
+#[lower(cpp, name = "sb_clear", kinds = "any_int")]
+pub fn tpl_sb_clear(b: any) is
+    rt_abi::hsh_sb_clear(b)
 end
