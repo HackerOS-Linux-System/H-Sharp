@@ -1,0 +1,29 @@
+get [std::conc] from [*]
+using: 2027
+
+static thread MINE: mem[64]
+
+fn main() is
+    let g: conc::Group = conc::group()
+    let out: conc::Chan<int> = conc::chan(8, 0)
+    let mut n: int = 1
+    while n <= 3 is
+        let id: int = n
+        conc::spawn(g, |g2: conc::Group| -> err is
+            ptr_write_i64(MINE, 0, id)
+            conc::sleep(g2, 30)
+            conc::send(out, ptr_read_i64(MINE, 0))
+            return ""
+        end)
+        n += 1
+    end
+    conc::join(g)
+    let mut sum: int = 0
+    let mut k: int = 0
+    while k < 3 is
+        let (v, re) = conc::recv(out)
+        sum += v
+        k += 1
+    end
+    writeln(to_string(sum) + " " + to_string(ptr_read_i64(MINE, 0)))
+end
