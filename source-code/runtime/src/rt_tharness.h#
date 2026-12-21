@@ -1,0 +1,61 @@
+using: 2027
+mod rt_io
+mod rt_ptr
+mod rt_mem
+
+;; rt_tharness — the counters and report lines of `h# test`, ported from hsharp_rt.hpp (C++: TestState / tfail) to H#.
+;;
+;; The generated test main calls, per #[test] function:   hsh_test_begin(name);  try { f(); } catch (Panic) { report; hsh_test_mark_failed(); }  hsh_test_end();
+;; and at the end `return hsh_test_summary();`.  An assertion that fails (`assert_eq`, ...) calls `hsh_test_fail(msg)`: it marks the current test failed and writes the
+;; "assertion failed in <test>: <msg>" line to stderr; the test keeps running (so one test can report several failed assertions).
+;; The state is one block of process-global memory: run @0, failed @8, skipped @16, cur_failed @24, cur (a private copy of the test's name) @32.
+static RT_TEST_STATE: mem[64]
+
+extern static [c] is
+    fn fflush(f: int) -> int
+end
+
+fn geti(off: int) -> int is return rt_ptr::ptr_read_i64(RT_TEST_STATE, off) end
+fn seti(off: int, v: int) is rt_ptr::ptr_write_i64(RT_TEST_STATE, off, v) end
+
+pub fn begin(name: string) is
+    let old: int = geti(32)
+    if old != 0 is rt_ptr::buf_free(old) end
+    seti(32, rt_mem::c_string(name))
+    seti(24, 0)
+    seti(0, geti(0) + 1)
+    rt_io::print_s("test " + name + " ... ")
+    fflush(0)
+end
+
+pub fn mark_failed() is seti(24, 1) end
+
+pub fn fail(msg: string) is
+    seti(24, 1)
+    rt_io::eprint_s("    assertion failed in " + rt_mem::text_at(geti(32)) + ": " + msg + "\n")
+end
+
+;; `skip("why")` inside a test: counted, and the reason is reported when there is one
+pub fn skip(why: string) is
+    seti(16, geti(16) + 1)
+    if why.len() > 0 is rt_io::eprint_s("    skipped " + rt_mem::text_at(geti(32)) + ": " + why + "\n") end
+end
+
+pub fn finish() is
+    if geti(24) != 0 is
+        seti(8, geti(8) + 1)
+        rt_io::print_s("FAILED\n")
+    else
+        rt_io::print_s("ok\n")
+    end
+    fflush(0)
+end
+
+;; the closing line; the process exit code (1 when any test failed)
+pub fn summary() -> int is
+    let mut verdict: string = "ok"
+    if geti(8) != 0 is verdict = "FAILED" end
+    rt_io::print_s("\ntest result: " + verdict + ". " + to_string(geti(0)) + " run; " + to_string(geti(8)) + " failed; " + to_string(geti(16)) + " skipped\n")
+    if geti(8) != 0 is return 1 end
+    return 0
+end
