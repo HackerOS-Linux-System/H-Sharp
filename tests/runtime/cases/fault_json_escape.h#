@@ -1,0 +1,6 @@
+using: 2027
+
+fn main() is
+    writeln("start")
+    panic("ctl:\x03:end")
+end
