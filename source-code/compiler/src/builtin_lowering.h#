@@ -33,7 +33,7 @@ fn lower_expr(n: ast::Node) -> ast::Node is
 end
 
 fn is_item_tag(t: string) -> bool is
-    return t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "Extern" || t == "ModDecl"
+    return t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "StaticDef" || t == "Extern" || t == "ModDecl"
 end
 
 fn lower_fn(f: ast::Node) -> ast::Node is
