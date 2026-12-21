@@ -1,0 +1,175 @@
+mod rt_io
+mod rt_ptr
+mod rt_str
+
+;; rt_faults — fault classes and policy, ported from hsharp_rt.hpp (C++) to H#.
+;;
+;; What stayed in C++: the panic exception itself, unwinding, the symbolizer and signal handlers (they need `throw`, `_Unwind_*`, `ucontext`).
+;; What lives here: WHICH class a fault message belongs to, WHAT the policy for a class is (HSH_FAULTS), the exit code of an
+;; unrecovered panic (HSH_PANIC_EXIT), JSON escaping of the report, and the boolean environment switches.
+;;
+;; The env switches (`env_flag`, `env_is`) allocate nothing on purpose: `hsrt_mem_debug` (called by rt_mem on its first allocation)
+;; reads HSH_MEM_DEBUG through them, so they must not allocate through rt_mem themselves.
+
+extern static [c] is
+    fn getenv(name: string) -> int
+    fn strdup(p: int) -> string
+end
+
+;; class ids; hsharp_rt.hpp maps them to the names div/index/slice/null/empty/nil/oom/mem/assert/panic
+;;   0 panic  1 div  2 index  3 slice  4 null  5 empty  6 nil  7 oom  8 mem  9 assert
+pub fn fault_class(kind: string, m: string) -> int is
+    if kind == "assertion failed" is return 9 end
+    if rt_str::string_contains(m, "out of memory") is return 7 end
+    if rt_str::string_contains(m, "division by zero") || rt_str::string_contains(m, "modulo by zero") is return 1 end
+    if rt_str::string_contains(m, "slice out of bounds") is return 3 end
+    if rt_str::string_contains(m, "out of bounds") is return 2 end
+    if rt_str::string_contains(m, "null") is return 4 end
+    if rt_str::string_contains(m, "empty array") is return 5 end
+    if rt_str::string_contains(m, "unwrap()") || rt_str::string_contains(m, "arithmetic on nil") is return 6 end
+    if rt_str::string_contains(m, "arena") || rt_str::string_contains(m, "reference count") || rt_str::string_contains(m, "rc_") is return 8 end
+    return 0
+end
+
+;; 0 = panic, 1 = warn, 2 = abort
+fn action_code(a: string) -> int is
+    if a == "warn" is return 1 end
+    if a == "abort" is return 2 end
+    return 0
+end
+
+fn env_value(name: string) -> string is
+    let p: int = getenv(name)
+    if p == 0 is return "" end
+    return strdup(p)
+end
+
+;; the action HSH_FAULTS=index=warn,div=panic,*=panic gives to class `cls` (default panic).  `oom` is never `warn`.
+;; The rules are scanned in order: the first rule naming the class wins, `*` sets the default for classes no rule names.
+pub fn fault_action(cls: string) -> int is
+    let spec: string = env_value("HSH_FAULTS")
+    let mut dflt: int = 0
+    let n: int = rt_str::split_count(spec, ",")
+    let mut i: int = 0
+    while i < n is
+        let item: string = rt_str::split_part(spec, ",", i)
+        let eq: int = rt_str::find(item, "=")
+        if eq >= 0 is
+            let c: string = rt_str::trim(item[0..eq])
+            let a: string = rt_str::trim(item[eq + 1..item.len()])
+            let act: int = action_code(a)
+            if c == cls is
+                if act == 1 && cls == "oom" is return 0 end
+                return act
+            end
+            if c == "*" is dflt = act end
+        end
+        i += 1
+    end
+    if cls == "oom" && dflt == 1 is return 0 end
+    return dflt
+end
+
+;; one warning per unknown action in HSH_FAULTS; called once (the C++ side calls it from a function-local static)
+pub fn faults_validate() is
+    let spec: string = env_value("HSH_FAULTS")
+    let n: int = rt_str::split_count(spec, ",")
+    let mut i: int = 0
+    while i < n is
+        let item: string = rt_str::split_part(spec, ",", i)
+        let eq: int = rt_str::find(item, "=")
+        if eq >= 0 is
+            let c: string = rt_str::trim(item[0..eq])
+            let a: string = rt_str::trim(item[eq + 1..item.len()])
+            if a != "warn" && a != "abort" && a != "panic" is
+                rt_io::eprint_s("warning: HSH_FAULTS: unknown action '" + a + "' for '" + c + "' (use panic, warn or abort)\n")
+            end
+        end
+        i += 1
+    end
+end
+
+;; exit code of an unrecovered panic: HSH_PANIC_EXIT in 1..255, else 101
+pub fn panic_exit_code() -> int is
+    let p: int = getenv("HSH_PANIC_EXIT")
+    if p == 0 is return 101 end
+    if rt_ptr::peek_byte(p) == 0 is return 101 end
+    let mut n: int = 0
+    let mut i: int = 0
+    let mut ok: bool = true
+    while rt_ptr::peek_byte(p + i) != 0 is
+        let c: int = rt_ptr::peek_byte(p + i)
+        if c < 48 || c > 57 || i >= 3 is
+            ok = false
+        else
+            n = n * 10 + c - 48
+        end
+        i += 1
+    end
+    if !ok || n < 1 || n > 255 is
+        rt_io::eprint_s("warning: HSH_PANIC_EXIT must be 1..255, using 101\n")
+        return 101
+    end
+    return n
+end
+
+;; 1 when the variable is set, non-empty and does not start with '0'  (HSH_LENIENT, HSH_MEM_DEBUG, HSH_STRICT_NULL, ...)
+pub fn env_flag(name: string) -> int is
+    let p: int = getenv(name)
+    if p == 0 is return 0 end
+    let c: int = rt_ptr::peek_byte(p)
+    if c == 0 || c == 48 is return 0 end
+    return 1
+end
+
+;; 1 when the variable is set and equals `want` exactly
+pub fn env_is(name: string, want: string) -> int is
+    let p: int = getenv(name)
+    if p == 0 is return 0 end
+    let n: int = want.len()
+    let mut i: int = 0
+    while i < n is
+        if rt_ptr::peek_byte(p + i) != byte_at(want, i) is return 0 end
+        i += 1
+    end
+    if rt_ptr::peek_byte(p + n) != 0 is return 0 end
+    return 1
+end
+
+fn hex_digit(d: int) -> string is
+    let digits: string = "0123456789abcdef"
+    return digits[d..d + 1]
+end
+
+;; the report as a JSON string body: quotes, backslash, \n \t \r and the other control bytes as \u00XX (bytes >= 128 pass through)
+pub fn json_escape(s: string) -> string is
+    let n: int = s.len()
+    let mut out: string = ""
+    let mut run: int = 0
+    let mut i: int = 0
+    while i < n is
+        let c: int = byte_at(s, i)
+        let mut esc: string = ""
+        if c == 34 is
+            esc = "\\\""
+        else if c == 92 is
+            esc = "\\\\"
+        else if c == 10 is
+            esc = "\\n"
+        else if c == 9 is
+            esc = "\\t"
+        else if c == 13 is
+            esc = "\\r"
+        else if c < 32 is
+            esc = "\\u00" + hex_digit(c / 16) + hex_digit(c % 16)
+        end
+        if esc.len() > 0 is
+            if i > run is out = out + s[run..i] end
+            out = out + esc
+            run = i + 1
+        end
+        i += 1
+    end
+    if n > run is out = out + s[run..n] end
+    return out
+end
