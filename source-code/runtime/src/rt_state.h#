@@ -1,10 +1,11 @@
+using: 2027
 mod rt_ptr
 
 extern static [c] is
     fn getenv(name: string) -> int
     fn secure_getenv(name: int) -> int
     fn getpid() -> int
-    fn hsrt_cell(i: int) -> int
+    fn hsrt_panic_raise(kind: string, msg: string)
     fn putenv(s: int) -> int
     fn memcpy(dst: int, src: string, n: int) -> int
     fn pthread_key_create(key: int, destructor: int) -> int
@@ -16,87 +17,41 @@ extern static [c] is
     fn strdup(p: int) -> string
 end
 
-;; Process-global state of the runtime lives in "slots": zeroed calloc'd blocks whose ADDRESS is published as the environment variable
-;; <name>_<pid> (H# has no global variables).  The pid is part of the NAME on purpose: a variable `_HSH_RT_X=<ptr>` is inherited by
-;; every child process, which would then find a slot "already initialised" by its parent and follow the parent's pointers (this
-;; crashed the compiler's own phase processes in setenv).  A child (or a fork) has another pid, so it never sees its parent's slots.
-;;
-;; The environment value is the address as 16 lowercase HEX DIGITS - plain ASCII, never raw bytes.  It used to be the raw slot memory
-;; itself (putenv pointed into the block), so every child process inherited `_HSH_RT_*_<pid>=<binary garbage>`; a Rust build script
-;; that walks `std::env::vars()` (libm 0.2.16, reached through `bit build` -> hackerc -> cargo) then panicked with
-;; `called Result::unwrap() on an Err value: "\xC0\u{11}\xE3!"` (a pointer's low bytes) because the value is not valid UTF-8.
-fn hex_digit(d: int) -> int is
-    if d < 10 is return 48 + d end
-    return 87 + d
-end
+;; Process-global state of the runtime lives in two blocks of zeroed memory, declared with the edition-2027 `static ... : mem[N]` item (the value of such a
+;; static is the ADDRESS of its block):
+;;   RT_HOT_CELLS    16 "hot cells" of 256 bytes, indexed by id (a few per module that needs process-wide state)
+;;   RT_NAMED_SLOTS  the named slots below (`global_slot`)
+;; Both are zeroed again in a fork child (`atfork_zero`): a mutex a thread of the parent held would never unlock there, and a slot must not keep pointers
+;; into the parent's heap-owned state.  (This replaces the C++ `hs::RtCells` and the old scheme of publishing slot addresses as the environment
+;; variables `<name>_<pid>`, which every child process inherited.)  exec starts from scratch anyway.
+static RT_HOT_CELLS: mem[4096, atfork_zero]
+static RT_NAMED_SLOTS: mem[4096, atfork_zero]
 
-fn hex_value(c: int) -> int is
-    if c >= 48 && c <= 57 is return c - 48 end
-    if c >= 97 && c <= 102 is return c - 87 end
-    if c >= 65 && c <= 70 is return c - 55 end
-    return 0
-end
+;; hot cells: id 0 tls key (16), 1 Rc mutex (64), 2 concurrency monitor (256), 3 posix status (16), 4 task semaphore (48), 5-9 pool / http / tls state
+pub fn hot_slot(id: int) -> int is return RT_HOT_CELLS + (id & 15) * 256 end
 
-fn write_slot_key(buf: int, name: string) -> int is
-    let n: int = name.len()
-    memcpy(buf, name, n)
-    rt_ptr::ptr_write_i8(buf, n, 95)
-    let mut pid: int = getpid()
-    let mut digits: int = 1
-    let mut t: int = pid
-    while t >= 10 is
-        t = t / 10
-        digits += 1
-    end
-    let mut i: int = digits - 1
-    while i >= 0 is
-        rt_ptr::ptr_write_i8(buf, n + 1 + i, 48 + pid % 10)
-        pid = pid / 10
-        i -= 1
-    end
-    return n + 1 + digits
-end
-
-;; the 16 hex digits at `p` -> the address they spell
-fn parse_hex_addr(p: int) -> int is
-    let mut v: int = 0
-    let mut i: int = 0
-    while i < 16 is
-        v = v * 16 + hex_value(rt_ptr::peek_byte(p + i))
-        i += 1
-    end
-    return v
+;; named slots: a fixed offset per name, each reserved with room to spare.  A new name needs a line here (an unknown one is a bug, not a silent allocation).
+fn named_offset(name: string) -> int is
+    if name == "_HSH_RT_DBTX" is return 0 end              ;; 64 * 40 + 8 bytes
+    if name == "_HSH_RT_DBCOLS" is return 2624 end         ;; 16
+    if name == "_HSH_RT_RUNCMD" is return 2688 end         ;; 16
+    if name == "_HSH_RT_ENVORD" is return 2752 end         ;; 16
+    if name == "_HSH_TEST_HEXSLOT" is return 2816 end      ;; tests
+    if name == "_HSH_TEST_SLOT" is return 2880 end
+    if name == "_RT_TEST_FPLOG" is return 2944 end
+    return -1
 end
 
 pub fn global_slot(name: string, size: int) -> int is
-    let kb: int = rt_ptr::buf_new(name.len() + 1 + 24)
-    let klen: int = write_slot_key(kb, name)
-    rt_ptr::ptr_write_i8(kb, klen, 0)
-    let p: int = secure_getenv(kb)
-    rt_ptr::buf_free(kb)
-    if p != 0 is return parse_hex_addr(p) end
-    ;; the slot block itself (calloc: zeroed and 16-byte aligned - slots hold pthread mutexes / condition variables and 64-bit fields)
-    let block: int = rt_ptr::buf_new(size + 1)
-    ;; the environment string `NAME_PID=<16 hex digits>` - putenv keeps the pointer, so this block is never freed
-    let sp: int = rt_ptr::buf_new(klen + 1 + 16 + 1)
-    write_slot_key(sp, name)
-    rt_ptr::ptr_write_i8(sp, klen, 61)
-    let mut v: int = block
-    let mut i: int = 15
-    while i >= 0 is
-        rt_ptr::ptr_write_i8(sp, klen + 1 + i, hex_digit(v % 16))
-        v = v / 16
-        i -= 1
+    let off: int = named_offset(name)
+    if off < 0 || off + size > 4096 is
+        hsrt_panic_raise("panic", "rt_state: global slot `" + name + "` is not registered (add it to named_offset)")
     end
-    putenv(sp)
-    return block
+    return RT_NAMED_SLOTS + off
 end
 
-;; hot slots: id 0 tls key (16), 1 Rc mutex (64), 2 concurrency monitor (256), 3 posix status (16), 4 task semaphore (48); all zeroed
-pub fn hot_slot(id: int) -> int is return hsrt_cell(id) end
-
 pub fn tls_block(size: int) -> int is
-    let g: int = hsrt_cell(0)       ;; hot path: a static cell (see hsharp_rt.hpp), not an environment lookup
+    let g: int = hot_slot(0)
     if rt_ptr::ptr_read_i32(g, 8) == 0 is
         pthread_key_create(g, 0)
         rt_ptr::ptr_write_i32(g, 8, 1)
