@@ -195,7 +195,7 @@ fn latest_edition() -> string is return "2027" end
 fn default_edition_s() -> string is return "2026" end
 fn edition_summary(year: string) -> string is
     if year == "2027" is
-        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), `get [...] from [...]` imports, `using: 2027`, native `get [std::posix]`"
+        return "2026 + `static [mut]` process-wide variables, `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), `get [...] from [...]` imports, `using: 2027`, native `get [std::posix]`"
     end
     return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `using \"2026\"`, `@: mode`, hlib/bit/workspace imports"
 end
