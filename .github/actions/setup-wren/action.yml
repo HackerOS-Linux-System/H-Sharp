@@ -1,0 +1,13 @@
+name: setup-wren
+description: Buduje wren_cli z modułem `hsh` (uruchamianie procesów) – interpreter skryptów projektu (tools/wren-host)
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        if command -v wren_cli >/dev/null && wren_cli /dev/stdin <<<'import "hsh" for Hsh' 2>/dev/null; then exit 0; fi
+        git clone --depth 1 https://github.com/wren-lang/wren-cli /tmp/wren-cli
+        git -C /tmp/wren-cli apply "$GITHUB_WORKSPACE/tools/wren-host/hsh-module.patch"
+        make -C /tmp/wren-cli/projects/make -j"$(nproc)"
+        sudo install -m 0755 /tmp/wren-cli/bin/wren_cli /usr/local/bin/wren_cli
