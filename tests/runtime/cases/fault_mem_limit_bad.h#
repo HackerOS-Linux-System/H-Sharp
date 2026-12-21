@@ -1,0 +1,5 @@
+using: 2027
+
+fn main() is
+    writeln("ok")
+end
