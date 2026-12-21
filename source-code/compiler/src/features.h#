@@ -65,7 +65,7 @@ fn has_flag(flags: string, w: string) -> bool is
 end
 
 fn is_item_tag(t: string) -> bool is
-    return t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "Extern" || t == "ModDecl"
+    return t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "Impl" || t == "TypeAlias" || t == "ConstDef" || t == "StaticDef" || t == "Extern" || t == "ModDecl"
 end
 
 fn check_fn(f: ast::Node, backend: string, structs: map::Set<string>, out: [Diagnostic]) is
