@@ -1,0 +1,167 @@
+mod rt_ptr
+
+;; rt_symtab — names for the frames of a backtrace: the ELF symbol table reader, ported from hsharp_rt.hpp (C++) to H#.
+;;
+;; `function_at(pc, bias)` opens /proc/self/exe, walks every SHT_SYMTAB section and returns the (still C++-mangled) name of the function
+;; that contains `pc` — "" when there is none (a binary linked with -s has no symbol table).  The caller passes the load bias (the
+;; address the executable is mapped at; 0 for a non-PIE binary) and a RETURN address: like the C++ it replaces, this steps one byte back
+;; so a call that is the last instruction of a function is still attributed to that function.
+;;
+;; Nothing is kept between calls (H# had no global variables when this was written): the file is read in 96 KB chunks and closed
+;; again, so a lookup costs a few reads instead of the mmap + vector the C++ cached for the whole run.  A panic trace has a few dozen frames at
+;; most and a trace is only captured when a program panics, so the repeated scan is not on any hot path.
+;; The C++ keeps what C++ must: the unwinder callback, `dl_iterate_phdr` (the load bias) and `__cxa_demangle`.
+;;
+;; Elf64 layouts used (little-endian):
+;;   Ehdr  e_ident[16] | ... | e_shoff u64 @40 | ... | e_shentsize u16 @58 | e_shnum u16 @60
+;;   Shdr  sh_type u32 @4 | sh_offset u64 @24 | sh_size u64 @32 | sh_link u32 @40                 (64 bytes)
+;;   Sym   st_name u32 @0 | st_info u8 @4 | st_value u64 @8 | st_size u64 @16                    (24 bytes)
+
+extern static [c] is
+    fn calloc(n: int, m: int) -> int
+    fn free(p: int) -> int
+    fn fopen(path: string, mode: string) -> int
+    fn fclose(f: int) -> int
+    fn fseek(f: int, off: int, whence: int) -> int
+    fn fread(buf: int, size: int, n: int, f: int) -> int
+    fn strdup(p: int) -> string
+    fn getauxval(t: int) -> int
+end
+
+fn elf16(p: int, off: int) -> int is return rt_ptr::ptr_read_i16(p, off) & 65535 end
+fn elf32(p: int, off: int) -> int is return rt_ptr::ptr_read_i32(p, off) & 4294967295 end
+fn elf64(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
+
+;; `n` bytes of the file at offset `off` into `buf`; false when the file is shorter
+fn read_at(f: int, off: int, buf: int, n: int) -> bool is
+    if fseek(f, off, 0) != 0 is return false end
+    return fread(buf, 1, n, f) == n
+end
+
+;; the NUL-terminated name at file offset `off` (at most 2047 bytes of it)
+fn name_at(f: int, off: int) -> string is
+    let buf: int = calloc(1, 2048)
+    if buf == 0 is return "" end
+    fseek(f, off, 0)
+    fread(buf, 1, 2047, f)
+    let s: string = strdup(buf)
+    free(buf)
+    return s
+end
+
+;; every SHT_SYMTAB of the file; the function symbol with the highest address <= pc wins, and only counts when pc lies inside it
+fn scan_tables(f: int, sh: int, shnum: int, pc: int) -> string is
+    let chunk: int = 4096
+    let buf: int = calloc(chunk, 24)
+    if buf == 0 is return "" end
+    let mut best_addr: int = -1
+    let mut best_size: int = 0
+    let mut best_name: int = -1
+    let mut i: int = 0
+    while i < shnum is
+        let s: int = sh + i * 64
+        let link: int = elf32(s, 40)
+        if elf32(s, 4) == 2 && link < shnum is
+            let st: int = sh + link * 64
+            let symoff: int = elf64(s, 24)
+            let strsz: int = elf64(st, 32)
+            let stroff: int = elf64(st, 24)
+            let n: int = elf64(s, 32) / 24
+            let mut k: int = 0
+            while k < n is
+                let mut cnt: int = chunk
+                if n - k < chunk is cnt = n - k end
+                if !read_at(f, symoff + k * 24, buf, cnt * 24) is
+                    k = n
+                else
+                    let mut j: int = 0
+                    while j < cnt is
+                        let e: int = buf + j * 24
+                        let value: int = elf64(e, 8)
+                        let name: int = elf32(e, 0)
+                        if (rt_ptr::peek_byte(e + 4) & 15) == 2 && value != 0 && name < strsz && value <= pc && value >= best_addr is
+                            best_addr = value
+                            best_size = elf64(e, 16)
+                            best_name = stroff + name
+                        end
+                        j += 1
+                    end
+                    k += cnt
+                end
+            end
+        end
+        i += 1
+    end
+    free(buf)
+    if best_name < 0 is return "" end
+    if best_size != 0 && pc >= best_addr + best_size is return "" end
+    return name_at(f, best_name)
+end
+
+fn scan_file(f: int, pc: int) -> string is
+    let hdr: int = calloc(1, 64)
+    if hdr == 0 is return "" end
+    let mut out: string = ""
+    if read_at(f, 0, hdr, 64) is
+        let magic_ok: bool = rt_ptr::peek_byte(hdr) == 127 && rt_ptr::peek_byte(hdr + 1) == 69 && rt_ptr::peek_byte(hdr + 2) == 76 && rt_ptr::peek_byte(hdr + 3) == 70
+        let shoff: int = elf64(hdr, 40)
+        let shentsize: int = elf16(hdr, 58)
+        let shnum: int = elf16(hdr, 60)
+        if magic_ok && rt_ptr::peek_byte(hdr + 4) == 2 && shoff != 0 && shentsize == 64 && shnum > 0 is
+            let sh: int = calloc(shnum, 64)
+            if sh != 0 is
+                if read_at(f, shoff, sh, shnum * 64) is out = scan_tables(f, sh, shnum, pc) end
+                free(sh)
+            end
+        end
+    end
+    free(hdr)
+    return out
+end
+
+;; the (mangled) name of the function containing the return address `pcv`; `bias` = load address of the executable
+pub fn function_at(pcv: int, bias: int) -> string is
+    let mut pc: int = pcv - bias
+    if pc != 0 is pc -= 1 end
+    let f: int = fopen("/proc/self/exe", "rb")
+    if f == 0 is return "" end
+    let out: string = scan_file(f, pc)
+    fclose(f)
+    return out
+end
+
+;; the load bias of the executable (the address it is mapped at minus the address it was linked for; 0 for a non-PIE binary).  The kernel hands the process the
+;; run-time address of the program headers (auxv AT_PHDR = 3); the file says which link-time address that table has (the PT_PHDR entry), so the bias is their difference.
+;; (This replaces `dl_iterate_phdr` in the C++ symbolizer.)
+pub fn load_bias() -> int is
+    let at_phdr: int = getauxval(3)
+    if at_phdr == 0 is return 0 end
+    let f: int = fopen("/proc/self/exe", "rb")
+    if f == 0 is return 0 end
+    let hdr: int = calloc(1, 64)
+    let mut bias: int = 0
+    if hdr != 0 && read_at(f, 0, hdr, 64) is
+        let phoff: int = elf64(hdr, 32)
+        let phentsize: int = elf16(hdr, 54)
+        let phnum: int = elf16(hdr, 56)
+        if rt_ptr::peek_byte(hdr) == 127 && rt_ptr::peek_byte(hdr + 4) == 2 && phoff != 0 && phentsize == 56 && phnum > 0 is
+            let ph: int = calloc(phnum, 56)
+            if ph != 0 is
+                if read_at(f, phoff, ph, phnum * 56) is
+                    let mut i: int = 0
+                    while i < phnum is
+                        if elf32(ph + i * 56, 0) == 6 is
+                            bias = at_phdr - elf64(ph + i * 56, 16)
+                            break
+                        end
+                        i += 1
+                    end
+                end
+                free(ph)
+            end
+        end
+    end
+    if hdr != 0 is free(hdr) end
+    fclose(f)
+    return bias
+end
