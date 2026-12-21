@@ -468,13 +468,13 @@ end
 ;; ── workspace ───────────────────────────────────────────────────────────────
 fn item_name(it: ast::Node) -> string is
     let t: string = it.tag
-    if t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "TypeAlias" || t == "ConstDef" is return it.text end
+    if t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "TypeAlias" || t == "ConstDef" || t == "StaticDef" is return it.text end
     return ""
 end
 
 fn is_named_item(it: ast::Node) -> bool is
     let t: string = it.tag
-    return t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "TypeAlias" || t == "ConstDef"
+    return t == "Fn" || t == "Struct" || t == "Enum" || t == "Trait" || t == "TypeAlias" || t == "ConstDef" || t == "StaticDef"
 end
 
 pub fn resolve_workspace_import(r: Resolver, member: string, has_module: bool, module: string, has_item: bool, item: string, alias: string, start_dir: string) -> Expanded is
