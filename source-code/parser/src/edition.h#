@@ -249,10 +249,10 @@ end
 
 ;; EditionFeature names:
 ;;   2026: FileMemMode StdImport BitImport HlibImport WorkspaceImport
-;;   2027: PosixImport Defer ErrType WritelnCall EwriteCall GetImport UsingColon
+;;   2027: PosixImport Defer ErrType WritelnCall EwriteCall GetImport UsingColon Static
 ;;   removed in 2027 (valid in 2026 only): PrintlnCall EprintCall UseImport UsingString SafetyAnnotation
 pub fn feature_since(feature: string) -> int is
-    if feature == "PosixImport" || feature == "Defer" || feature == "Errdefer" || feature == "ErrType" || feature == "WritelnCall" || feature == "EwriteCall" || feature == "GetImport" || feature == "UsingColon" is
+    if feature == "PosixImport" || feature == "Defer" || feature == "Errdefer" || feature == "ErrType" || feature == "WritelnCall" || feature == "EwriteCall" || feature == "GetImport" || feature == "UsingColon" || feature == "Static" is
         return 2027
     end
     return 2026
@@ -280,6 +280,7 @@ pub fn feature_name(feature: string) -> string is
     if feature == "BitImport" is return "`use \"bit -> …\"` imports" end
     if feature == "HlibImport" is return "`use \"hlib -> …\"` imports" end
     if feature == "PosixImport" is return "`use \"std -> posix\"` (native POSIX syscalls)" end
+    if feature == "Static" is return "`static` items (process-wide variables)" end
     if feature == "Defer" is return "the `defer` statement" end
     if feature == "Errdefer" is return "the `errdefer` statement" end
     if feature == "ErrType" is return "the `err` type" end
@@ -404,6 +405,8 @@ fn gate_walk(n: ast::Node, year: int, out: [FeatureViolation], user: map::Set<st
         if !supports(year, "Errdefer") is out.push(viol("Errdefer", year, here, false)) end
     elsif t == "Named" && n.text == "err" is
         if !user.has("err") && !supports(year, "ErrType") is out.push(viol("ErrType", year, here, false)) end
+    elsif t == "StaticDef" is
+        if !supports(year, "Static") is out.push(viol("Static", year, here, false)) end
     elsif t == "Import" is
         if is_posix_import(n) && !supports(year, "PosixImport") is out.push(viol("PosixImport", year, here, false)) end
     elsif t == "Fn" && n.kids.len() > 6 && n.kids[6].text == "Safety" is
