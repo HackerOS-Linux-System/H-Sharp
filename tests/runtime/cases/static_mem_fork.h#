@@ -1,0 +1,24 @@
+using: 2027
+
+static Z: mem[64, atfork_zero]
+static K: mem[64]
+
+extern static [c] is
+    fn fork() -> int
+    fn waitpid(pid: int, status: int, options: int) -> int
+    fn _exit(code: int) -> int
+end
+
+fn main() is
+    ptr_write_i64(Z, 0, 99)
+    ptr_write_i64(K, 0, 7)
+    let pid: int = fork()
+    if pid == 0 is
+        _exit(ptr_read_i64(Z, 0) + 10 * ptr_read_i64(K, 0))
+    end
+    waitpid(pid, Z + 16, 0)
+    let st: int = (ptr_read_i32(Z + 16, 0) >> 8) & 255
+    writeln("parent " + to_string(ptr_read_i64(Z, 0)))
+    writeln("child saw " + to_string(st % 10))
+    writeln("kept " + to_string(st / 10))
+end
