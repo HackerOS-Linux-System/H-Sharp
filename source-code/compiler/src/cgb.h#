@@ -752,7 +752,7 @@ pub fn expr_h(g: cg::Gen, e: ast::Node, hint: ast::Node) -> string is
         end
         return "hs::tup(" + cg::jc(xs) + ")"
     end
-    if t == "Closure" is return closure(g, e) end
+    if t == "Closure" is return closure(g, e, hint) end
     if t == "Cast" is
         let tt: string = cg::ty(g, e.kids[1])
         let cx: string = expr(g, e.kids[0])
@@ -1055,9 +1055,11 @@ fn idents_of(n: ast::Node, out: map::Set<string>) is
 end
 
 
-fn closure(g: cg::Gen, e: ast::Node) -> string is
+fn closure(g: cg::Gen, e: ast::Node, hint: ast::Node) -> string is
     let params: [ast::Node] = e.kids[0].kids
-    let ret: ast::Node = e.kids[1]
+    let mut ret: ast::Node = e.kids[1]
+    ;; a block closure without `-> T` returns what the expected function type says, else its `return x` would be dropped
+    if cg::is_none(ret) && hint.tag == "Fn" && hint.kids[1].tag != "Void" && !cg::is_none(hint.kids[1]) is ret = hint.kids[1] end
     let body: [ast::Node] = e.kids[2].kids
     let assigned: map::Set<string> = map::Set::new()
     let local: map::Set<string> = map::Set::new()
@@ -1356,6 +1358,11 @@ fn call_named_h(g: cg::Gen, n: string, args: [ast::Node], hint: ast::Node, at: a
         let ex: ast::Node = g.externs.get(n).unwrap_or(none())
         let a: string = args_with_hints(g, args, ex.kids[0].kids, [])
         return "{cg::fname(n)}({a})"
+    end
+    ;; `fn_addr(f)` of an `#[export_c]` function is the address of its C wrapper: a ready-made C callback
+    if n == "fn_addr" && args.len() == 1 && args[0].tag == "Ident" && g.exports.has(args[0].text) is
+        let sym: string = g.exports.get(args[0].text).unwrap_or("")
+        return "((int64_t)(intptr_t)&{sym})"
     end
     if cg::builtin_known(g, n) is
         let r: string = cg::resolve_builtin_c(g, n)
