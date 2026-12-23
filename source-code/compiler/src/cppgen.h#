@@ -1,4 +1,6 @@
 use "std -> map" from "map"
+use "std -> fs" from "fs"
+use "std -> env" from "env"
 use "std -> strbuf" from "strbuf"
 use "workspace -> parser" from "lib -> *"
 use "workspace -> typecheck" from "lib -> *"
@@ -409,8 +411,317 @@ fn byval_from_c(g: cg::Gen, name: string, v: string) -> string is
 end
 
 ;; ── externs ───────────────────────────────────────────────────────────────────
+fn child_tag(f: ast::Node, tag: string) -> ast::Node is
+    for k in f.kids is
+        if k.tag == tag is return k end
+    end
+    return ast::nn()
+end
+
+;; C value -> H# value of C++ type `hty`
+fn from_c(cty: string, hty: string, v: string) -> string is
+    if cty == "const char*" is return "[&]{{ const char* r_ = {v}; return hs::Str(strdup(r_ ? r_ : \"\")); }}()" end
+    if cty == "void*" is return "({hty})(intptr_t)({v})" end
+    if cty == "int64_t" is return "hs::unpack<{hty}>({v})" end
+    return "hs::cv<{hty}>({v})"
+end
+
+;; H# value -> C value of type `cty`
+fn to_c(cty: string, v: string) -> string is
+    if cty == "int64_t" is return "hs::pack({v})" end
+    if cty == "void*" is return "(void*)(intptr_t)({v})" end
+    return "hs::cv<{cty}>({v})"
+end
+
+;; a value handed back to C by a callback or an exported function (a string is a fresh malloc'd copy the C side owns)
+fn ret_to_c(cty: string, v: string) -> string is
+    if cty == "const char*" is return "strdup(({v}).p)" end
+    if cty == "void*" is return "(void*)(intptr_t)({v})" end
+    return "({cty})({v})"
+end
+
+;; a panic may not unwind through C frames: report it and end the process
+pub fn c_boundary(body: string) -> string is
+    return "try {{ hs::PanicGuard pg_; {body} }} catch (hs::Panic& pn_) {{ fflush(stdout); std::_Exit(hs::panic_exit(pn_)); }}"
+end
+
+;; edition 2027: `= "C body"`, `env` closure callbacks and `..` varargs
+fn gen_c_extern(g: cg::Gen, name: string, f: ast::Node) -> string is
+    let params: [ast::Node] = f.kids[0].kids
+    let ret: ast::Node = f.kids[1]
+    let variadic: bool = f.kids[2].text == "true"
+    let body_n: ast::Node = child_tag(f, "CBody")
+    let layout_n: ast::Node = child_tag(f, "CLayout")
+    let mut cret: string = "void"
+    if !cg::is_none(ret) is cret = cg::c_abi_ty(ret) end
+    let hret: string = cg::ret_ty(g, ret)
+    let mut out: string = ""
+    let mut layout: [ast::Node] = []
+    if !cg::is_none(layout_n) is layout = layout_n.kids
+    else
+        let mut k: int = 0
+        while k < params.len() is
+            layout.push(ast::lf("Arg", "{k}"))
+            k += 1
+        end
+    end
+    let mut ctys: [string] = []      ;; C parameter types, in C order
+    let mut cnames: [string] = []    ;; their names
+    let mut cargs: [string] = []     ;; what the wrapper passes
+    let mut pre: string = ""
+    let mut cb_index: int = -1
+    for slot in layout is
+        if slot.tag == "Arg" is
+            let i: int = __builtin_conv_str_to_int(slot.text)
+            let pm: ast::Node = params[i]
+            let ty: ast::Node = pm.kids[1]
+            if pm.kids.len() > 2 && pm.kids[2].tag == "Callback" is
+                cb_index = i
+                let envpos: int = __builtin_conv_str_to_int(pm.kids[2].text)
+                let ftys: [ast::Node] = ty.kids[0].kids
+                let fret: ast::Node = ty.kids[1]
+                let mut cfr: string = "void"
+                if fret.tag != "Void" is cfr = cg::c_abi_ty(fret) end
+                let mut tps: [string] = []
+                let mut dps: [string] = []
+                let mut call: [string] = []
+                let mut j: int = 0
+                while j <= ftys.len() is
+                    if j == envpos is
+                        tps.push("void*")
+                        dps.push("void* env_")
+                    end
+                    if j < ftys.len() is
+                        let c: string = cg::c_abi_ty(ftys[j])
+                        tps.push(c)
+                        dps.push("{c} c{j}")
+                        call.push(from_c(c, cg::ty(g, ftys[j]), "c{j}"))
+                    end
+                    j += 1
+                end
+                let hfn: string = cg::ty(g, ty)
+                let mut inv: string = "(*static_cast<{hfn}*>(env_))({cg::jc(call)})"
+                if cfr == "void" is inv = inv + "; return;" else inv = "return " + ret_to_c(cfr, inv) + ";" end
+                out = out + "static {cfr} hxcb_{name}({cg::jc(dps)}) {{ " + c_boundary(inv) + " }}\n"
+                out = out + "using hxft_{name} = {cfr}(*)({cg::jc(tps)});\n"
+                ctys.push("hxft_{name}")
+                cnames.push(pm.text)
+                cargs.push("&hxcb_{name}")
+            else
+                let c: string = cg::c_abi_ty(ty)
+                ctys.push(c)
+                cnames.push(pm.text)
+                cargs.push(to_c(c, "a{i}"))
+            end
+        else
+            ctys.push("void*")
+            cnames.push(slot.text)
+            cargs.push("hxenv_")
+        end
+    end
+    if cb_index >= 0 is
+        let hfn: string = cg::ty(g, params[cb_index].kids[1])
+        if layout_n.text == "env_keep" is pre = "void* hxenv_ = new {hfn}(a{cb_index}); "
+        else pre = "{hfn} hxcbv_ = a{cb_index}; void* hxenv_ = &hxcbv_; " end
+    end
+    let mut sym: string = name
+    if f.kids.len() > 3 && f.kids[3].tag == "S" is sym = f.kids[3].text end
+    let mut inner: string = "hx_{name}"
+    if !cg::is_none(body_n) is
+        inner = "hxi_{name}"
+        let mut dps: [string] = []
+        let mut i: int = 0
+        while i < ctys.len() is
+            dps.push("{ctys[i]} {cnames[i]}")
+            i += 1
+        end
+        let code: string = body_n.text
+        let mut body: string = code
+        if code.len() == 0 || byte_at(code, 0) != 123 is
+            if cret == "void" is body = "{{ {code}; }}" else body = "{{ return ({code}); }}" end
+        end
+        out = out + "static inline {cret} {inner}({cg::jc(dps)}) {body}\n"
+    else
+        let mut vd: string = ""
+        if variadic is vd = ", ..." end
+        out = out + "extern \"C\" {cret} hx_{name}({cg::jc(ctys)}{vd}) __asm__(\"{sym}\");\n"
+    end
+    let mut hps: [string] = []
+    let mut i: int = 0
+    while i < params.len() is
+        hps.push("{cg::ty(g, params[i].kids[1])} a{i}")
+        i += 1
+    end
+    let mut tmpl: string = ""
+    if variadic is
+        tmpl = "template<class... V> "
+        hps.push("const V&... va_")
+        cargs.push("hxva(va_)...")
+    end
+    let call: string = "{inner}({cg::jc(cargs)})"
+    let mut wbody: string = call + ";"
+    if hret != "void" is wbody = "return " + from_c(cret, hret, call) + ";" end
+    out = out + "{tmpl}inline {hret} {cg::fname(name)}({cg::jc(hps)}) {{ {pre}{wbody} }}\n"
+    return out
+end
+
+;; `include` / own `struct` declarations of every `extern` block (recursively through `mod`)
+fn collect_c_prelude(items: [ast::Node], incs: [string], decls: [string]) is
+    for it in items is
+        if it.tag == "Extern" is
+            for k in it.kids is
+                if k.tag == "CIncs" is
+                    for c in k.kids is
+                        let line: string = include_line(c)
+                        if !cg::in_list(incs, line) is incs.push(line) end
+                    end
+                elsif k.tag == "CDecls" is
+                    for c in k.kids is
+                        if !cg::in_list(decls, c.text) is decls.push(c.text) end
+                    end
+                end
+            end
+        elsif it.tag == "ModDecl" && it.kids[1].tag == "Inline" is
+            collect_c_prelude(it.kids[1].kids, incs, decls)
+        end
+    end
+end
+
+;; a header that exists next to the H# source is included by absolute path, anything else is a system header
+fn include_line(c: ast::Node) -> string is
+    let h: string = c.text
+    if h.len() > 0 && byte_at(h, 0) == 60 is return "#include " + h end
+    let mut dir: string = ""
+    let mut i: int = c.fl.len() - 1
+    while i >= 0 && dir == "" is
+        if byte_at(c.fl, i) == 47 is dir = c.fl[0..i + 1] end
+        i -= 1
+    end
+    let mut cand: string = dir + h
+    if h.len() > 0 && byte_at(h, 0) == 47 is cand = h end
+    if fs::is_file(cand) is
+        if byte_at(cand, 0) != 47 is cand = env::cwd() + "/" + cand end
+        return "#include \"" + cand + "\""
+    end
+    return "#include <" + h + ">"
+end
+
+;; ── `#[export_c]` ─────────────────────────────────────────────────────────────
+fn export_symbol(f: ast::Node) -> string is
+    for a in f.kids[0].kids is
+        if a.text == "export_c" is
+            for k in a.kids is
+                if k.tag == "AKV" && cg::has_prefix(k.text, "name=") is return k.text[5..k.text.len()] end
+            end
+            return f.text
+        end
+    end
+    return ""
+end
+
+fn exportable(t: ast::Node) -> bool is
+    if t.tag == "Void" || cg::is_none(t) is return true end
+    if t.tag != "Named" is return false end
+    let n: string = t.text
+    return n == "int" || n == "uint" || n == "i8" || n == "i16" || n == "i32" || n == "i64" || n == "u8" || n == "u16" || n == "u32" || n == "u64" || n == "f32" || n == "f64" || n == "bool" || n == "string"
+end
+
+;; [prototype, definition] of the C wrapper of an exported function
+fn gen_export(g: cg::Gen, f: ast::Node, sym: string) -> [string] is
+    let ret: ast::Node = f.kids[3]
+    let mut cret: string = "void"
+    if !cg::is_none(ret) && ret.tag != "Void" is cret = cg::c_abi_ty(ret) end
+    let mut dps: [string] = []
+    let mut tys: [string] = []
+    let mut call: [string] = []
+    let mut i: int = 0
+    for p in f.kids[2].kids is
+        if !exportable(p.kids[1]) is
+            cg::fail_at(g, f, "`#[export_c]` function `{f.text}`: parameter `{p.text}` has no C type (use an integer, float, bool, string or ptr)")
+            return ["", ""]
+        end
+        let c: string = cg::c_abi_ty(p.kids[1])
+        dps.push("{c} c{i}")
+        tys.push(c)
+        call.push(from_c(c, cg::ty(g, p.kids[1]), "c{i}"))
+        i += 1
+    end
+    if !exportable(ret) is
+        cg::fail_at(g, f, "`#[export_c]` function `{f.text}`: the return type has no C type (use an integer, float, bool, string or ptr)")
+        return ["", ""]
+    end
+    let mut inv: string = "{cg::fname(f.text)}({cg::jc(call)})"
+    if cret == "void" is inv = inv + "; return;" else inv = "return " + ret_to_c(cret, inv) + ";" end
+    let attr: string = "extern \"C\" __attribute__((used, visibility(\"default\"))) "
+    return ["{attr}{cret} {sym}({cg::jc(tys)});\n", "{attr}{cret} {sym}({cg::jc(dps)}) {{ " + c_boundary(inv) + " }}\n"]
+end
+
+;; `#[inline]` / `#[inline(never)]` (edition 2027): a C++ attribute on the prototype, so it also holds across modules
+fn inline_attr(f: ast::Node) -> string is
+    for a in f.kids[0].kids is
+        if a.text == "inline" || a.text == "always_inline" is
+            if a.kids.len() > 0 && a.kids[0].text == "never" is return "__attribute__((noinline)) " end
+            if calls_self(f.kids[4], f.text) is return "inline " end
+            return "inline __attribute__((always_inline)) "
+        end
+    end
+    return ""
+end
+
+fn calls_self(n: ast::Node, name: string) -> bool is
+    if n.tag == "Ident" && n.text == name is return true end
+    for k in n.kids is
+        if calls_self(k, name) is return true end
+    end
+    return false
+end
+
+;; declaration order of the `static` items
+fn static_order(items: [ast::Node], out: [string]) is
+    for it in items is
+        if it.tag == "StaticDef" is out.push(it.text)
+        elsif it.tag == "ModDecl" && it.kids[1].tag == "Inline" is static_order(it.kids[1].kids, out) end
+    end
+end
+
+;; `#[atfork(prepare | parent | child)]` registrations, then the `#[init]` functions
+fn gen_hooks(g: cg::Gen, fns: [FnEnt]) -> string is
+    let mut atfork: string = ""
+    let mut inits: string = ""
+    for fe in fns is
+        for a in fe.f.kids[0].kids is
+            if a.text != "init" && a.text != "atfork" is continue end
+            let ret: ast::Node = fe.f.kids[3]
+            if fe.f.kids[2].kids.len() > 0 || (!cg::is_none(ret) && ret.tag != "Void") || fe.gens.len() > 0 || has_flag_async(fe.f) is
+                cg::fail_at(g, fe.f, "`#[{a.text}]` needs a plain function without parameters and result: fn {fe.f.text}() is ... end")
+                return ""
+            end
+            if a.text == "init" is
+                inits = inits + "    {cg::fname(fe.f.text)}();\n"
+            else
+                let mut when: string = ""
+                if a.kids.len() > 0 is when = a.kids[0].text end
+                let h: string = cg::fname(fe.f.text)
+                let mut args: string = ""
+                if when == "prepare" is args = "{h}, nullptr, nullptr"
+                elsif when == "parent" is args = "nullptr, {h}, nullptr"
+                elsif when == "child" is args = "nullptr, nullptr, {h}"
+                else
+                    cg::fail_at(g, fe.f, "write `#[atfork(prepare)]`, `#[atfork(parent)]` or `#[atfork(child)]`")
+                    return ""
+                end
+                atfork = atfork + "    pthread_atfork({args});\n"
+            end
+        end
+    end
+    if atfork != "" is atfork = "#if !defined(__EMSCRIPTEN__)\n" + atfork + "#endif\n" end
+    return atfork + inits
+end
+
 fn gen_extern(g: cg::Gen, name: string) -> string is
     let f: ast::Node = g.externs.get(name).unwrap_or(ast::nn())
+    let variadic27: bool = f.kids[2].text == "true" && edition::stamped_year(g.module) >= 2027 && !g.extern_py.has(name)
+    if variadic27 || !cg::is_none(child_tag(f, "CBody")) || !cg::is_none(child_tag(f, "CLayout")) is return gen_c_extern(g, name, f) end
     let params: [ast::Node] = f.kids[0].kids
     let ret: ast::Node = f.kids[1]
     let variadic: bool = f.kids[2].text == "true"
@@ -472,7 +783,7 @@ fn gen_extern(g: cg::Gen, name: string) -> string is
     let mut vd: string = ""
     if variadic is vd = ", ..." end
     let mut sym: string = name
-    if f.kids.len() > 3 is sym = f.kids[3].text end
+    if f.kids.len() > 3 && f.kids[3].tag == "S" is sym = f.kids[3].text end
     let mut out: string = mirrors + "extern \"C\" {cret} hx_{name}({cg::jc(cps)}{vd}) __asm__(\"{sym}\");\n"
     let mut args: [string] = []
     i = 0
@@ -594,6 +905,36 @@ pub fn generate(module: ast::Node, test_mode: bool) -> GenOut is
     ;; edition 2027 (entry file): function values are non-allocating `hs::FnBox`, not std::function
     if edition::stamped_year(module) >= 2027 is head_sb.push("#define HS_LOWERED_FN 1\n") end
     head_sb.push("#include \"hsharp_rt.hpp\"\n\n")
+    let c_incs: [string] = []
+    let c_decls: [string] = []
+    collect_c_prelude(g.module.kids[3].kids, c_incs, c_decls)
+    for x in c_incs is head_sb.push(x + "\n") end
+    if c_decls.len() > 0 || c_incs.len() > 0 is head_sb.push("#include <cstddef>\n#include <cstdlib>\n#include <cstdio>\n") end
+    for x in c_decls is head_sb.push(x + "\n") end
+    ;; default argument promotions of C varargs
+    head_sb.push("inline const char* hxva(const hs::Str& s) {{ return s.p; }}\ninline int hxva(bool b) {{ return b; }}\ntemplate<class T> inline T hxva(const T& v) {{ return v; }}\n")
+
+    ;; `copy(x)` / `#[copy]` (edition 2027): a shallow copy of a struct or an array; every other value is already a value
+    head_sb.push("template<class T> inline T hs_b___builtin_copy(const T& v) {{\n    if constexpr (std::is_pointer_v<T> && std::is_base_of_v<hs::StructBase, std::remove_pointer_t<T>>) {{\n        if (!v) return v;\n        auto* q = hs::mk<std::remove_pointer_t<T>>(); *q = *v; return q;\n    }} else if constexpr (hs::is_arr<T>::value) {{\n        if (!v.a) return v;\n        HshArray* n = hsh_array_new();\n        for (int64_t i = 0; i < v.a->len; i++) n = hsh_array_push(n, v.a->data[i]);\n        return T(n);\n    }} else return v;\n}}\ntemplate<class T> inline T hs_b_copy(const T& v) {{ return hs_b___builtin_copy(v); }}\n")
+    ;; automatic release of block-local structs that never escape (parser/src/drop_lower.h#): only memory that is not an arena's
+    head_sb.push("inline int64_t hs_b___builtin_heap_owned() {{ return hsh_arena_capacity() == 0 ? 1 : 0; }}\ntemplate<class T> inline void hs_b___builtin_release(T* p, int64_t owned) {{ if (owned && p) free((void*)p); }}\ntemplate<class T> inline void hs_b___builtin_release(const T&, int64_t) {{}}\n")
+    ;; `h# test|run|compile --asan / --leaks`: live-byte counter for the per-test leak report, and the runtime's own one-time allocations
+    ;; (the fatal-signal handler stack) are not leaks
+    if env::get_or("HSHARP_ASAN", "") == "1" is
+        head_sb.push("extern \"C\" size_t __sanitizer_get_current_allocated_bytes(void);\nstatic inline long hs_live_bytes() {{ return (long)__sanitizer_get_current_allocated_bytes(); }}\nextern \"C\" const char* __lsan_default_suppressions() {{ return \"leak:install_fatal_handlers\\n\"; }}\n")
+    end
+
+    let exp_protos = strbuf::new()
+    let exp_defs = strbuf::new()
+    for fe in fns is
+        let sym: string = export_symbol(fe.f)
+        if sym == "" is continue end
+        if fe.gens.len() > 0 || fe.is_method || has_flag_async(fe.f) || fe.f.text == "main" is
+            cg::fail_at(g, fe.f, "`#[export_c]` needs a plain function (not `main`, generic, async or a method)")
+            return fail_out(g)
+        end
+        g.exports.put(fe.f.text, sym)
+    end
     let defs_sb = strbuf::new()
 
     ;; forward declarations + definitions of types
@@ -635,12 +976,22 @@ pub fn generate(module: ast::Node, test_mode: bool) -> GenOut is
         by_name.put(fe.f.text, fe)
     end
     names = cg::sort_strs(names)
+    for n in names is
+        if !g.exports.has(n) is continue end
+        let fe: FnEnt = by_name.get(n).unwrap_or(fns[0])
+        g.tparams = fe.gens
+        let parts: [string] = gen_export(g, fe.f, g.exports.get(n).unwrap_or(""))
+        if g.err != "" is return fail_out(g) end
+        exp_protos.push(parts[0])
+        exp_defs.push(parts[1])
+    end
     let protos_sb = strbuf::new()
     let dispatch_sb = strbuf::new()
     for n in names is
         let fe: FnEnt = by_name.get(n).unwrap_or(fns[0])
         g.tparams = fe.gens
         let sig: string = fn_sig_text(g, fe.f, cg::fname(n), fe.gens)
+        if edition::stamped_year(module) >= 2027 && n != "main" && !has_flag_async(fe.f) is protos_sb.push(inline_attr(fe.f)) end
         protos_sb.push(sig)
         protos_sb.push(";\n")
         if g.fns.has(n) is
@@ -679,7 +1030,15 @@ pub fn generate(module: ast::Node, test_mode: bool) -> GenOut is
             continue
         end
         let cty: string = cg::ty(g, sd.kids[1])
-        st_sb.push("static {cty} {cg::static_cname(n)} = []() -> {cty} {{ return {cgb::expr_h(g, sd.kids[2], sd.kids[1])}; }}();\n")
+        if sd.kids[2].tag == "CExpr" is
+            let expr: string = sd.kids[2].text
+            if cty == "hs::Str" is st_sb.push("static {cty} {cg::static_cname(n)} = hs::Str(strdup({expr}));\n")
+            else st_sb.push("static {cty} {cg::static_cname(n)} = ({cty})({expr});\n") end
+        elsif parser::is_const_init(sd.kids[2]) is
+            st_sb.push("static {cty} {cg::static_cname(n)} = []() -> {cty} {{ return {cgb::expr_h(g, sd.kids[2], sd.kids[1])}; }}();\n")
+        else
+            st_sb.push("static {cty} {cg::static_cname(n)}{{}};\n")
+        end
     end
     ;; bodies
     for n in names is
@@ -687,26 +1046,56 @@ pub fn generate(module: ast::Node, test_mode: bool) -> GenOut is
         defs_sb.push(cgb::gen_fn(g, fe.f, fe.gens))
         defs_sb.push("\n")
     end
+    ;; what has to happen before `main`: non-constant statics (declaration order), atfork handlers, `#[init]`
+    let order: [string] = []
+    static_order(g.module.kids[3].kids, order)
+    let mut start: string = ""
+    for n in order is
+        let sd: ast::Node = g.statics.get(n).unwrap_or(ast::nn())
+        if cg::is_none(sd) || sd.kids.len() > 4 || sd.kids[2].tag == "CExpr" || parser::is_const_init(sd.kids[2]) is continue end
+        start = start + "    {cg::static_cname(n)} = {cgb::expr_h(g, sd.kids[2], sd.kids[1])};\n"
+    end
+    start = start + gen_hooks(g, fns)
+    let mut run_inits: string = ""
+    if start != "" is
+        defs_sb.push("static void hs_run_inits() {{\n" + start + "}}\n")
+        run_inits = "hs_run_inits(); "
+    end
     if g.err != "" is return fail_out(g) end
     ;; main / tests
     let has_main: bool = g.fns.has("main")
     let mut tail: string = ""
+    let leaks: bool = env::get_or("HSHARP_LEAKS", "") != "" && env::get_or("HSHARP_ASAN", "") == "1"
+    let mut deny: string = "false"
+    if env::get_or("HSHARP_LEAKS", "") == "deny" is deny = "true" end
     if g.test_mode is
         let mut tests: [string] = []
         for fe in fns is
             if has_attr(fe.f, "test") is tests.push(fe.f.text) end
         end
         tail = "int main(int argc, char** argv) {{\n    _hsh_argc = argc; _hsh_argv = argv;\n    setenv(\"HSH_HASH_SEED\", \"0\", 0);   // tests iterate maps in a reproducible order unless a seed is given\n"
+        if leaks is tail = tail + "    long lk_tests_ = 0, lk_bytes_ = 0;\n" end
+        if run_inits != "" is tail = tail + "    try {{ hs::PanicGuard pg_; hs_run_inits(); }} catch (hs::Panic& pn_) {{ return hs::panic_exit(pn_); }}\n" end
         for t in cg::sort_strs(tests) is
-            tail = tail + "    hsh_tharness_begin({cg::cpp_str_lit(t)});\n    try {{ hs::PanicGuard pg_; {cg::fname(t)}(); }} catch (hs::Panic& pn_) {{ hs::panic_report(pn_); hsh_tharness_mark_failed(); }}\n    hsh_tharness_end();\n"
+            if leaks is
+                tail = tail + "    {{ long lk0_ = hs_live_bytes();\n    hsh_tharness_begin({cg::cpp_str_lit(t)});\n    try {{ hs::PanicGuard pg_; {cg::fname(t)}(); }} catch (hs::Panic& pn_) {{ hs::panic_report(pn_); hsh_tharness_mark_failed(); }}\n    hsh_tharness_end();\n    long lk1_ = hs_live_bytes() - lk0_; if (lk1_ > 0) {{ lk_tests_++; lk_bytes_ += lk1_; fprintf(stderr, \"      leaks: test %s kept %ld bytes alive\\n\", {cg::cpp_str_lit(t)}, lk1_); }} }}\n"
+            else
+                tail = tail + "    hsh_tharness_begin({cg::cpp_str_lit(t)});\n    try {{ hs::PanicGuard pg_; {cg::fname(t)}(); }} catch (hs::Panic& pn_) {{ hs::panic_report(pn_); hsh_tharness_mark_failed(); }}\n    hsh_tharness_end();\n"
+            end
         end
-        tail = tail + "    return (int)hsh_tharness_summary();\n}}\n"
+        if leaks is
+            tail = tail + "    int rc_ = (int)hsh_tharness_summary();\n    fprintf(stderr, \"leaks: %ld test(s) kept %ld bytes alive after they finished (std::leaks, Drop and arenas free memory; plain structs / strings are not freed)\\n\", lk_tests_, lk_bytes_);\n    if (lk_tests_ > 0 && {deny} && rc_ == 0) rc_ = 1;\n    return rc_;\n}}\n"
+        else
+            tail = tail + "    return (int)hsh_tharness_summary();\n}}\n"
+        end
     elsif has_main is
         let msig: cg::FnSig = g.fns.get("main").unwrap_or(fns_empty())
         let ret_int: bool = !cg::is_none(msig.ret) && msig.ret.tag != "Void"
-        let mut call: string = "hs::PanicGuard pg_; try {{ f_main(); fflush(stdout); return 0; }} catch (hs::Panic& pn_) {{ return hs::panic_exit(pn_); }}"
-        if ret_int is call = "hs::PanicGuard pg_; try {{ int rc = (int)f_main(); fflush(stdout); return rc; }} catch (hs::Panic& pn_) {{ return hs::panic_exit(pn_); }}" end
+        let mut call: string = "hs::PanicGuard pg_; try {{ {run_inits}f_main(); fflush(stdout); return 0; }} catch (hs::Panic& pn_) {{ return hs::panic_exit(pn_); }}"
+        if ret_int is call = "hs::PanicGuard pg_; try {{ {run_inits}int rc = (int)f_main(); fflush(stdout); return rc; }} catch (hs::Panic& pn_) {{ return hs::panic_exit(pn_); }}" end
         tail = "int main(int argc, char** argv) {{\n    _hsh_argc = argc; _hsh_argv = argv;\n    {call}\n}}\n"
+    elsif run_inits != "" is
+        tail = "static const int hs_inits_once = (hs_run_inits(), 0);\n"
     end
 
     ;; C-ABI facade (`h# lib build --ffi`): extern "C" wrappers appended to the same translation unit
@@ -730,6 +1119,7 @@ pub fn generate(module: ast::Node, test_mode: bool) -> GenOut is
     out.push(head_sb.build())
     out.push(ty_sb.build())
     out.push("\n")
+    out.push(exp_protos.build())
     out.push(ext_sb.build())
     out.push("\n")
     out.push(wrappers)
@@ -740,6 +1130,7 @@ pub fn generate(module: ast::Node, test_mode: bool) -> GenOut is
     out.push("\n")
     out.push(st_sb.build())
     out.push("\n")
+    out.push(exp_defs.build())
     out.push(defs_sb.build())
     out.push("\n")
     out.push(facade)
