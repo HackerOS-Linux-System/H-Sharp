@@ -31,12 +31,14 @@ pub struct Audit is
     pub locals: map::Set<string>                 ;; names bound by `let` (not params), for M008
     pub arcs: map::Map<string, string>           ;; arc_alloc local -> "live" | "gone"
     pub lseed: map::Set<string>                  ;; names moved by an earlier loop iteration (M003 wording)
+    pub aliases: map::Map<string, string>        ;; `let mut x = y` where `y` is a parameter / borrow: x -> y (M010)
+    pub alias_warned: map::Set<string>
 end
 
 pub fn new_audit(full: bool) -> Audit is
     return Audit { msgs: [], full: full, moves_calls: full, fn_name: "", owned_structs: map::Set::new(),
         fn_params: map::Map::new(), tys: map::Map::new(), muts: map::Map::new(), locals: map::Set::new(),
-        arcs: map::Map::new(), lseed: map::Set::new() }
+        arcs: map::Map::new(), lseed: map::Set::new(), aliases: map::Map::new(), alias_warned: map::Set::new() }
 end
 
 ;; code, whether it needs the "full" level, text
@@ -158,6 +160,12 @@ fn block(a: Audit, body: [ast::Node], moved_in: map::Map<string, string>, fn_nam
                 end
                 if e.tag == "Call" && e.kids[0].tag == "Ident" && e.kids[0].text == "arc_alloc" is a.arcs.put(s.text, "live") end
             end
+            a.aliases.remove(s.text)
+            if s.kids[0].text == "true" && !silent && !cg::is_none(s.kids[2]) && s.kids[2].tag == "Ident" is
+                let y: string = s.kids[2].text
+                let yk: string = a.tys.get(y).unwrap_or("")
+                if (yk == "owned" && !a.locals.has(y)) || yk == "ref" is a.aliases.put(s.text, y) end
+            end
             moved.remove(s.text)
             a.lseed.remove(s.text)
             a.locals.add(s.text)
@@ -198,6 +206,18 @@ fn check_return_borrow(a: Audit, r: ast::Node) is
     end
 end
 
+;; M010: `let mut x = y` (y a parameter or a borrow) and then `x.f = ..`: x is the caller's object, not a copy of it
+fn check_alias_write(a: Audit, l: ast::Node, e: ast::Node, silent: bool) is
+    if silent is return end
+    let mut r: ast::Node = l
+    while r.tag == "FieldAccess" || r.tag == "IndexAccess" is r = r.kids[0] end
+    if r.tag != "Ident" || !a.aliases.has(r.text) || a.alias_warned.has(r.text) is return end
+    a.alias_warned.add(r.text)
+    let y: string = a.aliases.get(r.text).unwrap_or("")
+    let here: string = at(e)
+    emit(a, "M010", false, "{here}: `{r.text}` was bound with `let mut {r.text} = {y}` and `{y}` is a parameter or a borrow, so `{r.text}` is the SAME object: this write changes the caller's `{y}` too (in `{a.fn_name}`) — use `let mut {r.text} = copy({y})`, or mark the struct `#[copy]`")
+end
+
 fn use_ident(a: Audit, e: ast::Node, moved: map::Map<string, string>, fn_name: string, key: string) is
     let v: string = moved.get(key).unwrap_or("")
     if v == "" is return end
@@ -236,8 +256,10 @@ fn expr(a: Audit, e: ast::Node, moved: map::Map<string, string>, fn_name: string
             end
             if a.moves_calls && is_owned_ident(a, e.kids[1]) is mark_moved(a, moved, e.kids[1].text, at(e)) end
             moved.remove(l.text)
+            a.aliases.remove(l.text)
         else
             expr(a, l, moved, fn_name, silent)
+            check_alias_write(a, l, e, silent)
             if a.moves_calls && is_owned_ident(a, e.kids[1]) is mark_moved(a, moved, e.kids[1].text, at(e)) end
             let lk: string = field_move_key(l)
             if lk != "" is moved.remove(lk) end
@@ -246,6 +268,7 @@ fn expr(a: Audit, e: ast::Node, moved: map::Map<string, string>, fn_name: string
         expr(a, e.kids[0], moved, fn_name, silent)
         expr(a, e.kids[1], moved, fn_name, silent)
         let l: ast::Node = e.kids[0]
+        if l.tag != "Ident" is check_alias_write(a, l, e, silent) end
         if l.tag == "Ident" && a.muts.get(l.text).unwrap_or("") == "imm" && !silent is
             let here: string = at(e)
             emit(a, "M004", true, "{here}: cannot assign twice to immutable `{l.text}` in `{fn_name}` — declare it `let mut` (Rust E0384)")
@@ -520,9 +543,26 @@ pub fn audit_fn(f: ast::Node, strict: bool, c: Ctx) -> int is
     return 0
 end
 
+;; M011: a shallow copy of a `#[copy]` struct shares whatever its array / map / struct-pointer fields point to
+fn copy_struct_fields(it: ast::Node) is
+    for f in it.kids[1].kids is
+        let t: ast::Node = f.kids[1]
+        if t.tag == "Array" || (t.tag == "Named" && cg::has_prefix(t.text, "map::")) is
+            let here: string = at(f)
+            eprint("warning[M011]: {here}: `#[copy]` struct `{it.text}`: field `{f.text}` is an array or map, so a copy shares it with the original — keep `#[copy]` structs to numbers, bools, strings and other `#[copy]` structs\n")
+        end
+    end
+end
+
 fn collect_ctx(items: [ast::Node], c: Ctx) is
     for it in items is
-        if it.tag == "Struct" is c.owned_structs.add(it.text) end
+        if it.tag == "Struct" is
+            let mut is_copy: bool = false
+            for k in it.kids is
+                if k.tag == "Copy" is is_copy = true end
+            end
+            if is_copy is copy_struct_fields(it) else c.owned_structs.add(it.text) end
+        end
         if it.tag == "ModDecl" && it.kids[1].tag == "Inline" is collect_ctx(it.kids[1].kids, c) end
     end
     let a: Audit = new_audit(false)
