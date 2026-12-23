@@ -1,10 +1,23 @@
-|| getit
-// curl
+[metadata]
+-> name    => h-sharp
+-> version => 1.1
+-> authors => HackerOS Team
+-> license => see upstream
+-> tags    => "language"
+-> bins.h# => "bin/h#"
 
-;; the H# main tool
-^> curl -L https://github.com/HackerOS-Linux-System/H-Sharp/releases/download/v1.1/hsharp -o /usr/bin/h#
-^> chmod a+x /usr/bin/h#
+[description]
+-> summary => H# (H-Sharp) — kompilator i biblioteka std
 
-;; std libs
-^> mkdir /usr/lib/HackerOS/H#
-^> cd /usr/lib/HackerOS/H# && getit dir https://github.com/HackerOS-Linux-System/H-Sharp/tree/main/std
+[specs]
+-> arch => x86_64
+
+[sandbox]
+-> disabled => true
+
+[recipe]
+-> manifest => "H#"
+-> upstream.n1 => "H-Sharp hsharp bin/h#"
+-> upstream_git.std => "H-Sharp.git std std"
+-> asset.n1 => "https://github.com/HackerOS-Linux-System/H-Sharp/releases/download/v1.0/hsharp e7814184a68d54e523e4bbfd5f4ac78c8c69d0cb4e057bc787b467aac9682712 bin/h#"
+-> git.std => "https://github.com/HackerOS-Linux-System/H-Sharp.git v1.1 std std"
