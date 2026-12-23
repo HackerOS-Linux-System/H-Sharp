@@ -1,0 +1,45 @@
+using: 2027
+
+;; std -> leaks — leak checks for tests.  H# does not check leaks in the compiler: what keeps memory alive is verified by tests,
+;; `Drop`, arenas and AddressSanitizer.  This module is the "assert it in a test" part.
+;;
+;;     get [std::leaks] from [*]
+;;     #[test]
+;;     fn test_parse_does_not_leak() is
+;;         leaks::assert_no_leak("parse", || is parse_config(text) end)
+;;     end
+;;
+;; The byte counter exists when the program is built with `--asan` / `--leaks` (AddressSanitizer's allocator) or runs on glibc;
+;; otherwise `available()` is false and the checks pass without checking.   h# test --leaks file.h#   reports it for every test.
+
+extern static [c] is
+    include "stdlib.h"
+    include "malloc.h"
+    include "dlfcn.h"
+    ;; AddressSanitizer's allocator counter is looked up at run time, so the same code links with and without --asan
+    fn hs_live_bytes_c() -> int = "{\ntypedef size_t (*cnt_t)(void);\nstatic cnt_t cnt = (cnt_t)dlsym(RTLD_DEFAULT, \"__sanitizer_get_current_allocated_bytes\");\nif (cnt) return (long long)cnt();\n#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)\n#if __GLIBC_PREREQ(2, 33)\nreturn (long long)mallinfo2().uordblks;\n#endif\n#endif\nreturn -1;\n}"
+end
+
+;; bytes the process has allocated and not freed, or -1 when this build cannot tell
+pub fn live_bytes() -> int is return hs_live_bytes_c() end
+
+pub fn available() -> bool is return hs_live_bytes_c() >= 0 end
+
+;; bytes still allocated after `f` ran, minus those before it (-1 when `available()` is false)
+pub fn retained(f: fn()) -> int is
+    let before: int = hs_live_bytes_c()
+    if before < 0 is return -1 end
+    f()
+    return hs_live_bytes_c() - before
+end
+
+;; runs `f` once to warm up (one-time runtime allocations are not leaks), then once more measured; panics when the second run kept
+;; memory alive.  `f` therefore runs TWICE.
+pub fn assert_no_leak(label: string, f: fn()) is
+    if !available() is return end
+    f()
+    let n: int = retained(f)
+    if n > 0 is
+        panic("leak in `{label}`: {n} bytes still allocated after the call (free them: arena, Drop, or restructure)")
+    end
+end
