@@ -1,0 +1,103 @@
+using: 2027
+
+;; `#[copy]` structs and explicit copy(): a plain struct is an object (a second name is the same object), a #[copy] struct is a value.
+
+struct Cell is
+    n: int
+end
+
+#[copy]
+struct Point is
+    x: int
+    y: int
+end
+
+struct Shape is
+    origin: Point
+    cell: Cell
+end
+
+fn bump_point(p: Point) -> int is
+    p.x += 100
+    return p.x
+end
+
+fn bump_cell(c: Cell) is
+    c.n += 100
+end
+
+fn origin_of(s: Shape) -> Point is
+    return s.origin
+end
+
+fn alias_then_write(c: Cell) is
+    let mut local: Cell = c
+    local.n = 7
+end
+
+fn copy_then_write(c: Cell) is
+    let mut local: Cell = copy(c)
+    local.n = 7
+end
+
+#[test]
+fn test_plain_struct_parameter_is_the_callers_object() is
+    let a: Cell = Cell { n: 1 }
+    bump_cell(a)
+    assert_eq(a.n, 101)
+    alias_then_write(a)
+    assert_eq(a.n, 7)
+end
+
+#[test]
+fn test_copy_struct_assignment_is_a_value() is
+    let a: Point = Point { x: 1, y: 2 }
+    let mut b: Point = a
+    b.x = 50
+    assert_eq(a.x, 1)
+    assert_eq(b.x, 50)
+end
+
+#[test]
+fn test_copy_struct_argument_is_a_value() is
+    let a: Point = Point { x: 1, y: 2 }
+    assert_eq(bump_point(a), 101)
+    assert_eq(a.x, 1)
+end
+
+#[test]
+fn test_copy_struct_field_and_return() is
+    let s: Shape = Shape { origin: Point { x: 3, y: 4 }, cell: Cell { n: 0 } }
+    let mut o: Point = origin_of(s)
+    o.x = 99
+    assert_eq(s.origin.x, 3)
+    let mut p: Point = s.origin
+    p.y = -1
+    assert_eq(s.origin.y, 4)
+end
+
+#[test]
+fn test_copy_struct_in_arrays_and_literals() is
+    let a: Point = Point { x: 1, y: 1 }
+    let mut xs: [Point] = []
+    xs.push(a)
+    xs[0].x = 42
+    assert_eq(a.x, 1)
+    let s: Shape = Shape { origin: a, cell: Cell { n: 0 } }
+    s.origin.y = 77
+    assert_eq(a.y, 1)
+end
+
+#[test]
+fn test_explicit_copy_of_plain_struct_and_array() is
+    let c: Cell = Cell { n: 1 }
+    copy_then_write(c)
+    assert_eq(c.n, 1)
+    let src: [int] = [1, 2, 3]
+    let mut dup: [int] = copy(src)
+    dup[0] = 100
+    dup.push(4)
+    assert_eq(src[0], 1)
+    assert_eq(src.len(), 3)
+    assert_eq(dup.len(), 4)
+end
