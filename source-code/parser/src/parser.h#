@@ -14,6 +14,7 @@ pub struct Parser is
     pub errs: [error::ParseError]
     pub cur_ret: ast::Node        ;; declared result type of the fn / closure being parsed (`None` when absent)
     pub closure_depth: int        ;; > 0 while inside a closure body
+    pub cfg27: [ast::Node]        ;; spans of `#[cfg]` predicates that need edition 2027 (os / arch / family / sanitize ...)
 end
 
 ;; ── wrappers ──────────────────────────────────────────────────────────────────
@@ -942,6 +943,11 @@ fn cfg_on(p: Parser, attrs: ast::Node) -> bool is
         report(p, err_at(p, "Custom", r.sp, r.err, [r.hint]))
         return true
     end
+    if conditional::needs_2027(attrs) is
+        for a in attrs.kids is
+            if a.text == "cfg" is p.cfg27.push(spn(lf("Cfg27", ""), sp_of(a))) end
+        end
+    end
     return r.on
 end
 
@@ -1224,7 +1230,7 @@ fn parse_mod_decl(p: Parser, pub_: bool) -> option::Result<ast::Node, error::Par
             if at_kw(p, "end") || at_eof(p) is break end
             match parse_item(p) is
                 option::Result::Ok(i) => is
-                    if i.tag != "CfgOff" is inner.push(i) end
+                    if i.tag != "CfgOff" is push_item(inner, i) end
                 end
                 option::Result::Err(em) => is
                     report(p, em)
@@ -1282,6 +1288,7 @@ fn parse_struct(p: Parser, pub_: bool, attrs: ast::Node) -> option::Result<ast::
     ;; `#[repr(C)]`: kept as a 4th child `Repr(C)`; the 2027 lowering (edition.h#) turns it into `ReprC`, which the code generator checks
     for a in attrs.kids is
         if a.text == "repr" && a.kids.len() > 0 && a.kids[0].text == "C" is st.kids.push(nd("Repr", "C", [])) end
+        if a.text == "copy" is st.kids.push(nd("Copy", "", [])) end
     end
     return ok(st)
 end
@@ -1459,9 +1466,10 @@ end
 ;;   static mut NAME: T = <const expr>      the same, and assignable (`NAME = v`, `NAME += v`)
 ;; `static` is a contextual keyword: only at the start of a top-level item (where nothing else could begin with that word), so a file
 ;; that calls something `static` elsewhere still parses.  The edition gate (edition.h#) rejects the item in 2026.  The initializer must be
-;; a constant expression (literals, `-x`, arithmetic on constants, array literals of constants): it runs before `main` (the order between statics is unspecified).
+;; any expression.  A constant one (literals, `-x`, arithmetic on constants, array literals of constants) is set before anything runs; other
+;; initialisers run before `main`, in declaration order.  The value is destroyed at exit like any C++ static.
 ;; Node: StaticDef(name; B pub, type, value, B mut)
-fn is_const_init(n: ast::Node) -> bool is
+pub fn is_const_init(n: ast::Node) -> bool is
     let t: string = n.tag
     if t == "Int" || t == "Float" || t == "Bool" || t == "Str" || t == "Nil" || t == "Bytes" is return true end
     if t == "UnOp" || t == "BinOp" || t == "ArrayLit" || t == "Paren" is
@@ -1526,9 +1534,6 @@ fn parse_static_item(p: Parser, pub_: bool) -> option::Result<ast::Node, error::
     end
     p_adv(p)
     let value: ast::Node = parse_expr(p, 0)?
-    if !is_const_init(value) is
-        return fail(perr(p, "the initializer of `static {name}` must be a constant expression", ["use a literal, arithmetic on literals, or an array literal of constants; assign anything else at the start of `main`"]))
-    end
     let span: ast::Sp = mrg(start, cur_sp(p))
     return ok(spn(nd("StaticDef", name, [bn(pub_), ty, value, bn(is_mut)]), span))
 end
@@ -1578,43 +1583,257 @@ fn parse_extern_block_inline(p: Parser) -> option::Result<ast::Node, error::Pars
     if at_kw(p, "is") is p_adv(p) end
     skip_nl(p)
     let mut fns: [ast::Node] = []
+    let mut consts: [ast::Node] = []
+    let mut incs: [ast::Node] = []
+    let mut decls: [ast::Node] = []
     while !at_kw(p, "end") && !at_eof(p) is
         skip_nl(p)
         if at_kw(p, "end") || at_eof(p) is break end
         if at_kw(p, "fn") is
             p_adv(p)
-            let fspan: ast::Sp = cur_sp(p)
-            let name: string = expect_ident(p)?
-            p_expect_op(p, "(")?
-            let mut params: [ast::Node] = []
-            let mut variadic: bool = false
-            while !at_op(p, ")") && !at_eof(p) is
-                if at_op(p, "..") is
-                    variadic = true
-                    p_adv(p)
-                    break
-                end
-                let pname: string = expect_ident(p)?
-                p_expect_op(p, ":")?
-                let ty: ast::Node = parse_type(p)?
-                params.push(spn(nd("Param", pname, [bn(false), ty]), fspan))
-                if at_op(p, ",") is p_adv(p) end
+            fns.push(parse_extern_fn(p)?)
+        elsif at_ident_text(p, "include") is
+            let ispan: ast::Sp = cur_sp(p)
+            p_adv(p)
+            if !at_kind(p, "str") is
+                return fail(perr(p, "`include` needs a header name", ["write: include \"sys/epoll.h\""]))
             end
-            p_expect_op(p, ")")?
-            let mut ret: ast::Node = nn()
-            if at_op(p, "->") is
-                p_adv(p)
-                ret = parse_type(p)?
-            end
-            fns.push(spn(nd("ExternFn", name, [nd("Params", "", params), ret, bn(variadic)]), fspan))
+            incs.push(spn(lf("CInc", p_cur(p).text), ispan))
+            p_adv(p)
+        elsif at_kw(p, "const") is
+            consts.push(parse_extern_const(p)?)
+        elsif at_kw(p, "struct") is
+            parse_extern_struct(p, fns, decls)?
         else
             let found: string = p_cur(p).disp
-            return fail(perr(p, "unexpected token `{found}` inside `extern` block — expected `fn <name>(...) -> Type` or `end`", ["only `fn` declarations are allowed inside an `extern` block body"]))
+            return fail(perr(p, "unexpected token `{found}` inside `extern` block", ["allowed: `fn`, `include \"header.h\"`, `const NAME: T`, `struct Name ... end`"]))
         end
         skip_nl(p)
     end
     p_expect_kw(p, "end")?
-    return ok(spn(nd("Extern", "", [lf("Lang", lang), lf("Link", link), opt_s(has_lib, lib), nd("Fns", "", fns)]), span))
+    let mut kids: [ast::Node] = [lf("Lang", lang), lf("Link", link), opt_s(has_lib, lib), nd("Fns", "", fns)]
+    if consts.len() > 0 is kids.push(nd("CConsts", "", consts)) end
+    if incs.len() > 0 is kids.push(nd("CIncs", "", incs)) end
+    if decls.len() > 0 is kids.push(nd("CDecls", "", decls)) end
+    return ok(spn(nd("Extern", "", kids), span))
+end
+
+;; ── edition 2027: C interop inside `extern` blocks ──────────────────────────────────────────────────────────────────────
+;;   fn name(a: T, ...) [-> R] [as "c_symbol"]            a C function
+;;   fn name(a: T, ...) [-> R] = "C expression"           the body is C (no C shim file needed); params are visible by name
+;;   fn f(cmp: fn(ptr, ptr, env) -> i32, arg: env)        an H# closure passed as { function pointer, user data } (`env_keep`: heap, stays alive)
+;;   const NAME: T [= "C expression"]                     a value from a C header
+;;   struct Name [as "struct tm"] ... end                 accessors Name_size/new/free/at, Name_<field>, Name_set_<field>, Name_offset_<field>
+
+;; one or more adjacent string literals (a C body may span several lines); "" when there is none
+fn parse_c_text(p: Parser) -> option::Result<ast::Node, error::ParseError> is
+    skip_nl(p)
+    if !at_kind(p, "str") && !at_kind(p, "interp") is
+        return fail(perr(p, "expected a string with C code", ["write: = \"errno\""]))
+    end
+    let mut out: string = p_cur(p).text
+    p_adv(p)
+    while true is
+        let save: int = p.pos
+        skip_nl(p)
+        if at_kind(p, "str") || at_kind(p, "interp") is
+            out = out + "\n" + p_cur(p).text
+            p_adv(p)
+        else
+            p.pos = save
+            break
+        end
+    end
+    return ok(lf("CText", out))
+end
+
+fn word_at(p: Parser) -> string is
+    let c: lexer::Token = p_cur(p)
+    if c.kind == "ident" || c.kind == "kw" is return c.text end
+    return ""
+end
+
+fn parse_extern_fn(p: Parser) -> option::Result<ast::Node, error::ParseError> is
+    let fspan: ast::Sp = cur_sp(p)
+    let name: string = expect_ident(p)?
+    p_expect_op(p, "(")?
+    let mut params: [ast::Node] = []
+    let mut layout: [ast::Node] = []
+    let mut variadic: bool = false
+    let mut env_param: string = ""
+    let mut callbacks: int = 0
+    skip_nl(p)
+    while !at_op(p, ")") && !at_eof(p) is
+        if at_op(p, "..") is
+            variadic = true
+            p_adv(p)
+            break
+        end
+        let pname: string = expect_path_segment(p)?
+        p_expect_op(p, ":")?
+        let mut ty: ast::Node = parse_type(p)?
+        if ty.tag == "Named" && (ty.text == "env" || ty.text == "env_keep") is
+            if env_param != "" is return fail(perr(p, "only one `env` parameter per extern function", ["one callback, one user-data pointer"])) end
+            env_param = ty.text
+            layout.push(lf("Env", pname))
+        else
+            let mut extra: ast::Node = nn()
+            if ty.tag == "Fn" is
+                let mut at: int = -1
+                let mut vis: [ast::Node] = []
+                let mut i: int = 0
+                for x in ty.kids[0].kids is
+                    if x.tag == "Named" && x.text == "env" is at = i else vis.push(x) end
+                    i += 1
+                end
+                if at >= 0 is
+                    callbacks += 1
+                    extra = lf("Callback", "{at}")
+                    ty = nd("Fn", "", [nd("Params", "", vis), ty.kids[1]])
+                end
+            end
+            layout.push(lf("Arg", "{params.len()}"))
+            let mut pk: [ast::Node] = [bn(false), ty]
+            if extra.tag != "None" is pk.push(extra) end
+            params.push(spn(nd("Param", pname, pk), fspan))
+        end
+        if at_op(p, ",") is p_adv(p) end
+        skip_nl(p)
+    end
+    p_expect_op(p, ")")?
+    if (env_param != "") != (callbacks == 1) || callbacks > 1 is
+        return fail(perr(p, "a C closure callback needs exactly one `fn(..., env, ...)` parameter and one parameter of type `env` or `env_keep`", ["fn qsort_r(base: ptr, n: int, size: int, cmp: fn(ptr, ptr, env) -> i32, arg: env)"]))
+    end
+    let mut ret: ast::Node = nn()
+    if at_op(p, "->") is
+        p_adv(p)
+        ret = parse_type(p)?
+    end
+    let mut kids: [ast::Node] = [nd("Params", "", params), ret, bn(variadic)]
+    if word_at(p) == "as" is
+        p_adv(p)
+        if !at_kind(p, "str") is return fail(perr(p, "`as` needs the C symbol name", ["fn close_fd(fd: i32) -> i32 as \"close\""])) end
+        kids.push(lf("S", p_cur(p).text))
+        p_adv(p)
+    end
+    if at_op(p, "=") is
+        p_adv(p)
+        let body: ast::Node = parse_c_text(p)?
+        kids.push(lf("CBody", body.text))
+    end
+    if env_param != "" is kids.push(nd("CLayout", env_param, layout)) end
+    return ok(spn(nd("ExternFn", name, kids), fspan))
+end
+
+;; `const NAME: T [= "C expr"]`  ->  a `static` whose initialiser is C
+fn parse_extern_const(p: Parser) -> option::Result<ast::Node, error::ParseError> is
+    let start: ast::Sp = cur_sp(p)
+    p_adv(p)
+    let name: string = expect_path_segment(p)?
+    p_expect_op(p, ":")?
+    let ty: ast::Node = parse_type(p)?
+    let mut expr: string = name
+    if at_op(p, "=") is
+        p_adv(p)
+        let e: ast::Node = parse_c_text(p)?
+        expr = e.text
+    end
+    return ok(spn(nd("StaticDef", name, [bn(true), ty, lf("CExpr", expr), bn(false)]), mrg(start, cur_sp(p))))
+end
+
+fn c_member_fn(name: string, params: [ast::Node], ret: ast::Node, body: string, sp: ast::Sp) -> ast::Node is
+    return spn(nd("ExternFn", name, [nd("Params", "", params), ret, bn(false), lf("CBody", body)]), sp)
+end
+
+fn c_param(name: string, ty: string, sp: ast::Sp) -> ast::Node is
+    return spn(nd("Param", name, [bn(false), lf("Named", ty)]), sp)
+end
+
+fn c_field_type(t: string) -> string is
+    if t == "int" || t == "i64" is return "int64_t" end
+    if t == "uint" || t == "u64" is return "uint64_t" end
+    if t == "i8" is return "int8_t" end
+    if t == "u8" is return "uint8_t" end
+    if t == "i16" is return "int16_t" end
+    if t == "u16" is return "uint16_t" end
+    if t == "i32" || t == "c_int" is return "int32_t" end
+    if t == "u32" || t == "c_uint" is return "uint32_t" end
+    if t == "f32" is return "float" end
+    if t == "f64" is return "double" end
+    if t == "bool" is return "bool" end
+    if t == "ptr" is return "void*" end
+    if t == "string" is return "const char*" end
+    return ""
+end
+
+fn parse_extern_struct(p: Parser, fns: [ast::Node], decls: [ast::Node]) -> option::Result<ast::Node, error::ParseError> is
+    let start: ast::Sp = cur_sp(p)
+    p_adv(p)
+    let name: string = expect_ident(p)?
+    let mut ct: string = ""
+    if word_at(p) == "as" is
+        p_adv(p)
+        if !at_kind(p, "str") is return fail(perr(p, "`as` needs the C type name", ["struct timespec as \"struct timespec\""])) end
+        ct = p_cur(p).text
+        p_adv(p)
+    end
+    let own: bool = ct == ""
+    if own is ct = "hxc_" + name end
+    skip_nl(p)
+    if at_kw(p, "is") is p_adv(p) end
+    skip_nl(p)
+    let mut layout: string = ""
+    while !at_kw(p, "end") && !at_eof(p) is
+        let fsp: ast::Sp = cur_sp(p)
+        let fname: string = word_at(p)
+        if fname == "" is return fail(perr(p, "expected a field name in extern struct `{name}`", ["write: tv_sec: i64"])) end
+        p_adv(p)
+        p_expect_op(p, ":")?
+        let ty: ast::Node = parse_type(p)?
+        let mut path: string = fname
+        if at_op(p, "=") is
+            p_adv(p)
+            let pt: ast::Node = parse_c_text(p)?
+            path = pt.text
+        end
+        let mut cty: string = ""
+        if ty.tag == "Named" is cty = c_field_type(ty.text) end
+        if cty == "" is return fail(perr(p, "field `{fname}` of extern struct `{name}` has a type without a C layout", ["use an integer, float, bool, ptr or string"])) end
+        layout = layout + "    " + cty + " " + path + ";\n"
+        let tn: string = ty.text
+        let ptr: ast::Node = c_param("p", "ptr", fsp)
+        let member: string = "((" + ct + "*)p)->" + path
+        fns.push(c_member_fn(name + "_" + fname, [ptr], lf("Named", tn), member, fsp))
+        let mut set: string = "(void)(" + member + " = v)"
+        if tn == "string" is
+            if own is set = "(void)(" + member + " = v)"
+            else set = "(void)snprintf(" + member + ", sizeof(" + member + "), \"%s\", v)" end
+        end
+        if tn == "ptr" is set = "(void)(" + member + " = (decltype(" + member + "))v)" end
+        fns.push(c_member_fn(name + "_set_" + fname, [c_param("p", "ptr", fsp), c_param("v", tn, fsp)], nn(), set, fsp))
+        fns.push(c_member_fn(name + "_offset_" + fname, [], lf("Named", "int"), "offsetof(" + ct + ", " + path + ")", fsp))
+        if at_op(p, ",") is p_adv(p) end
+        skip_nl(p)
+    end
+    p_expect_kw(p, "end")?
+    if own is decls.push(spn(lf("CDecl", "struct " + ct + " {\n" + layout + "};"), start)) end
+    fns.push(c_member_fn(name + "_size", [], lf("Named", "int"), "sizeof(" + ct + ")", start))
+    fns.push(c_member_fn(name + "_new", [], lf("Named", "ptr"), "calloc(1, sizeof(" + ct + "))", start))
+    fns.push(c_member_fn(name + "_free", [c_param("p", "ptr", start)], nn(), "free(p)", start))
+    fns.push(c_member_fn(name + "_at", [c_param("p", "ptr", start), c_param("i", "int", start)], lf("Named", "ptr"), "(void*)((" + ct + "*)p + i)", start))
+    return ok(nn())
+end
+
+;; a top-level (or `mod`) item; the constants of an `extern` block become `static` items of their own
+fn push_item(items: [ast::Node], it: ast::Node) is
+    items.push(it)
+    if it.tag == "Extern" is
+        for k in it.kids is
+            if k.tag == "CConsts" is
+                for c in k.kids is items.push(c) end
+            end
+        end
+    end
 end
 
 ;; An item switched off by `#[cfg(...)]` is still parsed (it has to be well-formed) and then dropped: it comes back as a
@@ -2722,7 +2941,7 @@ fn parse_interp_expr(src: string, span: ast::Sp) -> ast::Node is
     let sub: string = "fn __interp__() is\n    return " + src + "\nend"
     let lx: lexer::Lexed = lexer::lex(sub, "<interp>")
     if lx.errs.len() == 0 is
-        let sp: Parser = Parser { toks: lx.toks, pos: 0, file: "<interp>", errs: [], cur_ret: ast::nn(), closure_depth: 0 }
+        let sp: Parser = Parser { toks: lx.toks, pos: 0, file: "<interp>", errs: [], cur_ret: ast::nn(), closure_depth: 0, cfg27: [] }
         let m: ast::Node = parse_module(sp)
         if sp.errs.len() == 0 is
             let mut found: ast::Node = first_return_expr(m)
@@ -2952,7 +3171,7 @@ pub fn parse_module(p: Parser) -> ast::Node is
         item_seen = true
         match parse_item(p) is
             option::Result::Ok(it) => is
-                if it.tag != "CfgOff" is items.push(it) end
+                if it.tag != "CfgOff" is push_item(items, it) end
             end
             option::Result::Err(em) => is
                 report(p, em)
@@ -2966,6 +3185,7 @@ pub fn parse_module(p: Parser) -> ast::Node is
     ;; syntax the file was written in: the form of its `using`, which imports were `get [...]`, which names they picked
     if using_form != "" is ed.kids.push(lf("Form", using_form)) end
     for g in gets is ed.kids.push(g) end
+    for c in p.cfg27 is ed.kids.push(c) end
     for pk in picks is ed.kids.push(pk) end
     return nd("Module", "", [ed, lf("FileMem", file_mem), nd("Imports", "", imports), nd("Items", "", items)])
 end
