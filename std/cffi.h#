@@ -1,0 +1,39 @@
+using: 2027
+
+;; std -> cffi — the small things C interop needs, written in H# with C bodies (no shim files).
+;;
+;;     get [std::cffi] from [*]
+;;     if close(fd) != 0 is write(cffi::error_text(cffi::errno())) end
+
+extern static [c] is
+    include "errno.h"
+    include "string.h"
+    include "stdlib.h"
+
+    fn hs_errno_c() -> i32 = "errno"
+    fn hs_errno_set_c(e: i32) = "errno = e"
+    fn hs_strerror_c(e: i32) -> string = "strerror(e)"
+    fn hs_alloc_c(n: int) -> ptr = "calloc(1, (size_t)(n > 0 ? n : 1))"
+    fn hs_free_c(p: ptr) = "free(p)"
+    fn hs_text_c(p: ptr) -> string = "(const char*)p"
+    fn hs_cstr_c(s: string) -> ptr = "(void*)strdup(s)"
+    fn hs_rd8_c(p: ptr) -> int = "{ long long v_; memcpy(&v_, p, 8); return v_; }"
+    fn hs_wr8_c(p: ptr, v: int) = "{ long long v_ = v; memcpy(p, &v_, 8); }"
+end
+
+;; the calling thread's errno (read it right after the failing call)
+pub fn errno() -> int is return hs_errno_c() end
+pub fn set_errno(e: int) is hs_errno_set_c(e) end
+pub fn error_text(e: int) -> string is return hs_strerror_c(e) end
+
+;; n zeroed bytes from the C heap; release with free
+pub fn alloc(n: int) -> int is return hs_alloc_c(n) end
+pub fn free(p: int) is hs_free_c(p) end
+
+;; copy of the NUL-terminated C string at p ("" for NULL)
+pub fn text_at(p: int) -> string is return hs_text_c(p) end
+;; a malloc'd NUL-terminated copy of s; release with free
+pub fn cstr(s: string) -> int is return hs_cstr_c(s) end
+
+pub fn read_i64(p: int) -> int is return hs_rd8_c(p) end
+pub fn write_i64(p: int, v: int) is hs_wr8_c(p, v) end
