@@ -11,6 +11,7 @@ mod conditional
 mod migrate
 mod strings_lower
 mod drop_lower
+mod value_lower
 
 pub struct ParseResult is
     pub module: ast::Node
@@ -80,7 +81,7 @@ pub fn parse_with_default(source: string, file: string, file_default_year: int, 
         toks = [eof]
     end
     let doc_comments: ast::Node = group_doc_comments(docs, toks)
-    let p: parser::Parser = parser::Parser { toks: toks, pos: 0, file: file, errs: [], cur_ret: ast::nn(), closure_depth: 0 }
+    let p: parser::Parser = parser::Parser { toks: toks, pos: 0, file: file, errs: [], cur_ret: ast::nn(), closure_depth: 0, cfg27: [] }
     let module: ast::Node = parser::parse_module(p)
     ast::stamp_file(module, file)
     let mut errors: [error::ParseError] = lex_errors
