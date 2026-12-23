@@ -593,3 +593,11 @@ end
 ## Licencja
 
 MPL 2.0 — HackerOS Team
+
+## Edition 2027: C interop without shim files
+
+`extern` blocks can `include` headers, import constants and structs, contain C bodies (`fn f(x: i32) -> i32 = "..."`), pass H# closures to C as callbacks, and `#[export_c]` functions back. Also `#[init]`, `#[atfork]`, `#[inline]` across modules, `#[cfg(os/arch/...)]`, statics with any initialiser, `std::atomic`, `std::cffi`. See [docs/edition-2027-c-interop.md](docs/edition-2027-c-interop.md) and `examples/c-interop`.
+
+## Edition 2027: aliasing, `#[copy]`, fewer leaks
+
+Warning M010 for `let mut x = param` + write through `x`; `copy(x)` and `#[copy]` structs; block-local structs that never escape are released automatically; `h# test --leaks`, `--deny-leaks`, `h# run --leaks`; `std::leaks`. See [docs/edition-2027-memory.md](docs/edition-2027-memory.md).
