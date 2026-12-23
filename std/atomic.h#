@@ -1,0 +1,60 @@
+using: 2027
+
+;; std -> atomic — typed atomic operations on 64-bit cells, with named memory orders instead of magic integers.
+;; Written entirely in H#: the `= "..."` bodies are C, compiled into the caller's translation unit (no shim file).
+;;
+;;     get [std::atomic] from [*]
+;;     let c: int = atomic::cell_new(0)
+;;     atomic::fetch_add(c, 1, atomic::Order::Relaxed)
+;;     let v: int = atomic::load(c, atomic::Order::Acquire)
+;;
+;; An order that is not valid for an operation (a releasing load, an acquiring store) is strengthened to SeqCst.
+
+pub enum Order is
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst
+end
+
+extern static [c] is
+    fn hs_atomic_load_c(p: ptr, o: i32) -> int = "o == 0 ? __atomic_load_n((long long*)p, __ATOMIC_RELAXED) : o == 1 ? __atomic_load_n((long long*)p, __ATOMIC_ACQUIRE) : __atomic_load_n((long long*)p, __ATOMIC_SEQ_CST)"
+    fn hs_atomic_store_c(p: ptr, v: int, o: i32) = "{ if (o == 0) __atomic_store_n((long long*)p, v, __ATOMIC_RELAXED); else if (o == 2) __atomic_store_n((long long*)p, v, __ATOMIC_RELEASE); else __atomic_store_n((long long*)p, v, __ATOMIC_SEQ_CST); }"
+    fn hs_atomic_add_c(p: ptr, v: int, o: i32) -> int = "o == 0 ? __atomic_fetch_add((long long*)p, v, __ATOMIC_RELAXED) : o == 1 ? __atomic_fetch_add((long long*)p, v, __ATOMIC_ACQUIRE) : o == 2 ? __atomic_fetch_add((long long*)p, v, __ATOMIC_RELEASE) : o == 3 ? __atomic_fetch_add((long long*)p, v, __ATOMIC_ACQ_REL) : __atomic_fetch_add((long long*)p, v, __ATOMIC_SEQ_CST)"
+    fn hs_atomic_swap_c(p: ptr, v: int, o: i32) -> int = "o == 0 ? __atomic_exchange_n((long long*)p, v, __ATOMIC_RELAXED) : o == 1 ? __atomic_exchange_n((long long*)p, v, __ATOMIC_ACQUIRE) : o == 2 ? __atomic_exchange_n((long long*)p, v, __ATOMIC_RELEASE) : o == 3 ? __atomic_exchange_n((long long*)p, v, __ATOMIC_ACQ_REL) : __atomic_exchange_n((long long*)p, v, __ATOMIC_SEQ_CST)"
+    fn hs_atomic_cas_c(p: ptr, expected: int, desired: int) -> bool = "{ long long e_ = expected; return __atomic_compare_exchange_n((long long*)p, &e_, (long long)desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }"
+    fn hs_atomic_fence_c(o: i32) = "{ if (o == 1) __atomic_thread_fence(__ATOMIC_ACQUIRE); else if (o == 2) __atomic_thread_fence(__ATOMIC_RELEASE); else if (o == 3) __atomic_thread_fence(__ATOMIC_ACQ_REL); else if (o == 4) __atomic_thread_fence(__ATOMIC_SEQ_CST); }"
+    fn hs_atomic_new_c(v: int) -> ptr = "{ long long* p_ = (long long*)malloc(sizeof(long long)); if (p_) *p_ = v; return (void*)p_; }"
+    fn hs_atomic_free_c(p: ptr) = "free(p)"
+end
+
+fn code(o: Order) -> int is
+    match o is
+        Order::Relaxed => is return 0 end
+        Order::Acquire => is return 1 end
+        Order::Release => is return 2 end
+        Order::AcqRel => is return 3 end
+        Order::SeqCst => is return 4 end
+    end
+    return 4
+end
+
+;; a fresh heap cell holding `v` (free it with cell_free)
+pub fn cell_new(v: int) -> int is return hs_atomic_new_c(v) end
+pub fn cell_free(p: int) is hs_atomic_free_c(p) end
+
+#[inline]
+pub fn load(p: int, o: Order) -> int is return hs_atomic_load_c(p, code(o)) end
+#[inline]
+pub fn store(p: int, v: int, o: Order) is hs_atomic_store_c(p, v, code(o)) end
+;; returns the value BEFORE the addition
+#[inline]
+pub fn fetch_add(p: int, v: int, o: Order) -> int is return hs_atomic_add_c(p, v, code(o)) end
+#[inline]
+pub fn swap(p: int, v: int, o: Order) -> int is return hs_atomic_swap_c(p, v, code(o)) end
+;; sequentially consistent: true when the cell held `expected` and now holds `desired`
+#[inline]
+pub fn compare_exchange(p: int, expected: int, desired: int) -> bool is return hs_atomic_cas_c(p, expected, desired) end
+#[inline]
+pub fn fence(o: Order) is hs_atomic_fence_c(code(o)) end
