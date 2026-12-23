@@ -77,6 +77,7 @@ pub fn uring_new(entries: int) -> int is
     wr(b, 88, cq_size)
     wr(b, 96, sqes_size)
     if single is wr(b, 104, 1) end
+    wr(b, 184, u32at(params, L(9)))                                     ;; IORING_FEAT_* (uring_ctl 17)
     wr(b, 120, u32at(params, L(1)))
     wr(b, 128, u32at(params, L(2)))
     wr(b, 136, u32at(params, L(3)))
@@ -115,7 +116,118 @@ pub fn uring_queue(h: int, op: int, fd: int, addr: int, len: int, off: int, flag
     rt_ptr::ptr_write_i32(sq + rd(h, 144) + idx * 4, 0, idx)          ;; slot -> SQE index (identity)
     wr(h, 48, tail + 1)
     wr(h, 112, rd(h, 112) + 1)
+    wr(h, 200, idx + 1)                                                 ;; the entry queued last (uring_ctl 3 / 15)
     return 1
+end
+
+;; ── uring_ctl: the less frequent operations behind std -> uring ──────────────
+;; The timespec of a queued (link) timeout must stay valid until the kernel reads it at submit time: one 16-byte slot per
+;; submission entry, kept with the ring.
+fn queue_timer(h: int, op: int, ms: int, count: int, tflags: int, ud: int) -> int is
+    if rd(h, 192) == 0 is wr(h, 192, calloc(rd(h, 32), 16)) end
+    let ts: int = rd(h, 192) + (rd(h, 48) & (rd(h, 32) - 1)) * 16
+    ;; absolute times are CLOCK_MONOTONIC milliseconds, so the same split works for both kinds
+    let room: int = rd(h, 32) - ((rd(h, 48) - hsrt_atomic_load32(rd(h, 8) + rd(h, 120), 1)) & 4294967295)
+    if room < 1 is return 0 end
+    wr(ts, 0, ms / 1000)
+    wr(ts, 8, (ms % 1000) * 1000000)
+    return uring_queue(h, op, -1, ts, 1, count, tflags, ud)
+end
+
+fn last_sqe(h: int) -> int is
+    let i: int = rd(h, 200)
+    if i == 0 is return 0 end
+    return rd(h, 24) + (i - 1) * L(13)
+end
+
+;; io_uring_register(2); 0 or a negative errno
+fn ring_register(h: int, opcode: int, arg: int, n: int) -> int is
+    let r: int = hsrt_syscall6(427, rd(h, 0), opcode, arg, n, 0, 0)
+    if r < 0 is return r end
+    return 0
+end
+
+;; submit and wait for `min` completions, at most `ms` milliseconds (kernel 5.11: IORING_ENTER_EXT_ARG)
+fn wait_timeout(h: int, min: int, ms: int) -> int is
+    if (rd(h, 184) & 256) == 0 is return -95 end
+    hsrt_atomic_store32(rd(h, 8) + rd(h, 128), rd(h, 48), 2)
+    let ts: int = calloc(1, 16)
+    let arg: int = calloc(1, 24)                                        ;; struct io_uring_getevents_arg
+    wr(ts, 0, ms / 1000)
+    wr(ts, 8, (ms % 1000) * 1000000)
+    wr(arg, 16, ts)
+    let r: int = hsrt_syscall6(426, rd(h, 0), rd(h, 112), min, L(19) | 8, arg, 24)
+    free(arg)
+    free(ts)
+    if r >= 0 is
+        wr(h, 112, rd(h, 112) - r)
+        wr(h, 200, 0)
+        return r
+    end
+    if r == -62 || r == -4 is
+        wr(h, 112, 0)
+        wr(h, 200, 0)
+        return 0
+    end
+    return r
+end
+
+;; cmd: 1 timeout(ms, count, abs) 2 link timeout(ms) 3 flag bits on the last entry 4 cancel(user_data) 5 remove timeout(user_data)
+;;      6 wait(min, ms) 7/8/9/10 buffer table new / set / register / unregister 11/12/13/14 the same for files
+;;      15 buffer index of the last entry 16 free a table 17 feature bits 18 room for n entries
+pub fn uring_ctl(h: int, cmd: int, a: int, b: int, c: int, d: int, e: int) -> int is
+    if h == 0 is
+        if cmd == 16 && a != 0 is free(a) end
+        if cmd == 7 || cmd == 11 || cmd == 17 || cmd == 18 || cmd == 1 || cmd == 2 || cmd == 3 || cmd == 4 || cmd == 5 || cmd == 15 is return 0 end
+        return -22
+    end
+    if cmd == 1 is
+        let mut flags: int = 0
+        if c != 0 is flags = 1 end                                      ;; IORING_TIMEOUT_ABS
+        return queue_timer(h, 11, a, b, flags, d)
+    end
+    if cmd == 2 is return queue_timer(h, 15, a, 0, 0, d) end
+    if cmd == 3 is
+        let s: int = last_sqe(h)
+        if s == 0 is return 0 end
+        rt_ptr::ptr_write_i8(s, 1, (rt_ptr::ptr_read_i8(s, 1) | a) & 255)
+        return 1
+    end
+    if cmd == 4 is return uring_queue(h, 14, -1, a, 0, 0, 0, d) end
+    if cmd == 5 is return uring_queue(h, 12, -1, a, 0, 0, 0, d) end
+    if cmd == 6 is return wait_timeout(h, a, b) end
+    if cmd == 7 is return calloc(a, 16) end                             ;; struct iovec[a]
+    if cmd == 8 is
+        wr(a, b * 16, c)
+        wr(a, b * 16 + 8, d)
+        return 0
+    end
+    if cmd == 9 is return ring_register(h, 0, a, b) end
+    if cmd == 10 is return ring_register(h, 1, 0, 0) end
+    if cmd == 11 is return calloc(a, 4) end                             ;; int fds[a]
+    if cmd == 12 is
+        rt_ptr::ptr_write_i32(a, b * 4, c & 4294967295)
+        return 0
+    end
+    if cmd == 13 is return ring_register(h, 2, a, b) end
+    if cmd == 14 is return ring_register(h, 3, 0, 0) end
+    if cmd == 15 is
+        let s: int = last_sqe(h)
+        if s == 0 is return 0 end
+        rt_ptr::ptr_write_i16(s, 40, a)
+        return 1
+    end
+    if cmd == 16 is
+        if a != 0 is free(a) end
+        return 0
+    end
+    if cmd == 17 is return rd(h, 184) end
+    if cmd == 18 is
+        let used: int = (rd(h, 48) - hsrt_atomic_load32(rd(h, 8) + rd(h, 120), 1)) & 4294967295
+        if rd(h, 32) - used >= a is return 1 end
+        return 0
+    end
+    return -22
 end
 
 ;; entries queued but not yet submitted
@@ -128,7 +240,10 @@ pub fn uring_submit(h: int, wait_nr: int) -> int is
     let mut flags: int = 0
     if wait_nr > 0 is flags = L(19) end
     let r: int = hsrt_syscall6(426, rd(h, 0), rd(h, 112), wait_nr, flags, 0, 0)
-    if r >= 0 is wr(h, 112, rd(h, 112) - r) end
+    if r >= 0 is
+        wr(h, 112, rd(h, 112) - r)
+        wr(h, 200, 0)
+    end
     if r == -4 is return 0 end                                          ;; EINTR
     return r
 end
@@ -159,5 +274,6 @@ pub fn uring_close(h: int) is
     if rd(h, 104) == 0 is munmap(rd(h, 16), rd(h, 88)) end
     munmap(rd(h, 8), rd(h, 80))
     close(rd(h, 0))
+    if rd(h, 192) != 0 is free(rd(h, 192)) end
     free(h)
 end
