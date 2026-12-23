@@ -1,0 +1,115 @@
+using: 2027
+
+;; Memory is checked in tests: arenas and Drop give memory back, std::leaks measures it, `h# test --leaks` reports it per test.
+;; Without --asan / --leaks (musl) `leaks::available()` is false and these tests only check the behaviour.
+
+get [std::leaks] from [*]
+
+struct Node is
+    n: int
+    label: string
+end
+
+struct Guard is
+    id: int
+end
+
+static mut dropped: int = 0
+
+impl Guard : Drop is
+    fn drop(self) is
+        dropped += 1
+    end
+end
+
+static mut kept: [Node] = []
+
+;; the structs are stored in a global: they escape, so they stay allocated
+fn leaky(count: int) is
+    let mut i: int = 0
+    while i < count is
+        let n: Node = Node { n: i, label: "x" }
+        kept.push(n)
+        i += 1
+    end
+end
+
+;; the structs are only read through their fields: each one is given back when its block ends
+fn local_only(count: int) -> int is
+    let mut sum: int = 0
+    let mut i: int = 0
+    while i < count is
+        let n: Node = Node { n: i, label: "z" }
+        n.n += 1
+        sum += n.n
+        i += 1
+    end
+    return sum
+end
+
+fn made(v: int) -> Node is
+    let n: Node = Node { n: v, label: "made" }
+    n.n += 1
+    return n
+end
+
+fn through_method(v: int) -> int is
+    let n: Node = Node { n: v, label: "m" }
+    kept.push(n)
+    return n.n
+end
+
+@arena
+fn arena_scoped(count: int) -> int is
+    let mut sum: int = 0
+    let mut i: int = 0
+    while i < count is
+        let n: Node = Node { n: i, label: "y" }
+        sum += n.n
+        i += 1
+    end
+    return sum
+end
+
+fn use_guard() is
+    let g: Guard = Guard { id: 1 }
+    assert_eq(g.id, 1)
+end
+
+#[test]
+fn test_negative_control_plain_structs_stay_allocated() is
+    if leaks::available() is
+        let kept: int = leaks::retained(|| is leaky(50) end)
+        assert_true(kept >= 50 * 16)
+    end
+end
+
+#[test]
+fn test_struct_that_stays_in_its_block_is_released() is
+    assert_eq(local_only(100), 5050)
+    leaks::assert_no_leak("local_only", || is local_only(100) end)
+end
+
+#[test]
+fn test_struct_that_escapes_is_left_alone() is
+    let a: Node = made(41)
+    let b: Node = made(1)
+    assert_eq(a.n, 42)
+    assert_eq(b.n, 2)
+    assert_eq(through_method(5), 5)
+    assert_eq(kept[kept.len() - 1].n, 5)
+end
+
+#[test]
+fn test_arena_returns_its_memory() is
+    assert_eq(arena_scoped(100), 4950)
+    leaks::assert_no_leak("arena_scoped", || is arena_scoped(100) end)
+end
+
+#[test]
+fn test_drop_runs_when_the_owner_leaves_its_block() is
+    let before: int = dropped
+    use_guard()
+    use_guard()
+    assert_eq(dropped - before, 2)
+end
