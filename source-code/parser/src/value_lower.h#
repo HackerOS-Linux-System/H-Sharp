@@ -1,0 +1,203 @@
+use "std -> map" from "map"
+
+mod ast
+mod strings_lower
+
+;; ── edition 2027: `#[copy]` structs have value semantics ────────────────────────────────────────────────────────────────
+;; Structs are heap objects, so `let b = a` makes `b` ANOTHER NAME for the same object, and `b.x = 1` changes `a`.  A struct marked
+;; `#[copy]` behaves like a number instead: every place that would alias it gets an explicit shallow copy,
+;;
+;;     #[copy]
+;;     struct Point is x: int  y: int end
+;;
+;;     let mut b = a              ->   let mut b = __builtin_copy(a)
+;;     p.pos = a.pos              ->   p.pos = __builtin_copy(a.pos)
+;;     draw(a.pos)                ->   draw(__builtin_copy(a.pos))          (arguments: callers keep their own value)
+;;     points.push(p)             ->   points.push(__builtin_copy(p))
+;;     return self.pos            ->   return __builtin_copy(self.pos)
+;;     Point { x: a.x, next: q }  ->   the field value `q` is copied too
+;;
+;; The pass is syntactic: it knows a name's struct type from a parameter / `let` annotation, a struct literal, a constructor call or a
+;; function's declared result, and the type of `a.f` / `xs[i]` from the struct and array types it has seen.  What it cannot type is left
+;; as it was (use `copy(x)` there).  Only *places* (a name, `a.f`, `xs[i]`) are copied; fresh values (literals, call results) are not.
+;; A `#[copy]` struct should only hold numbers, bools, strings and other `#[copy]` structs (`h# check` warns about arrays and maps: M011).
+
+pub struct Ctx is
+    pub copy: map::Set<string>                    ;; `#[copy]` struct names
+    pub fields: map::Map<string, ast::Node>       ;; "Struct.field" -> declared type
+    pub fn_ret: map::Map<string, string>          ;; "f" / "Type::f" -> type name of the result
+    pub self_ty: string
+    pub env: map::Map<string, string>             ;; local -> type name ("[T]" for arrays)
+end
+
+fn type_name(t: ast::Node, self_ty: string) -> string is
+    if t.tag == "Named" is
+        if t.text == "Self" is return self_ty end
+        return t.text
+    end
+    if t.tag == "Array" && t.kids.len() > 0 is
+        let inner: string = type_name(t.kids[0], self_ty)
+        if inner == "" is return "" end
+        return "[" + inner + "]"
+    end
+    return ""
+end
+
+fn collect(items: [ast::Node], c: Ctx) is
+    for it in items is
+        if it.tag == "Struct" is
+            for k in it.kids is
+                if k.tag == "Copy" is c.copy.add(it.text) end
+            end
+            for f in it.kids[1].kids is c.fields.put(it.text + "." + f.text, f.kids[1]) end
+        elsif it.tag == "Fn" is
+            let r: string = type_name(it.kids[3], "")
+            if r != "" is c.fn_ret.put(it.text, r) end
+        elsif it.tag == "Impl" is
+            for m in it.kids[1].kids is
+                if m.tag == "Fn" is
+                    let r: string = type_name(m.kids[3], it.text)
+                    if r != "" is c.fn_ret.put(it.text + "::" + m.text, r) end
+                end
+            end
+        elsif it.tag == "ModDecl" && it.kids.len() > 1 && it.kids[1].tag == "Inline" is
+            collect(it.kids[1].kids, c)
+        end
+    end
+end
+
+fn is_place(e: ast::Node) -> bool is
+    return e.tag == "Ident" || e.tag == "FieldAccess" || e.tag == "IndexAccess"
+end
+
+fn type_of(e: ast::Node, c: Ctx) -> string is
+    let t: string = e.tag
+    if t == "Ident" is
+        if e.text == "self" is return c.self_ty end
+        return c.env.get(e.text).unwrap_or("")
+    end
+    if t == "FieldAccess" is
+        let bt: string = type_of(e.kids[0], c)
+        if bt == "" is return "" end
+        let ft: ast::Node = c.fields.get(bt + "." + e.text).unwrap_or(ast::nn())
+        if (ft.tag == "None") is return "" end
+        return type_name(ft, bt)
+    end
+    if t == "IndexAccess" is
+        let bt: string = type_of(e.kids[0], c)
+        if bt.len() > 2 && bt[0..1] == "[" is return bt[1..bt.len() - 1] end
+        return ""
+    end
+    if t == "StructLit" is return e.text end
+    if t == "Call" && e.kids.len() > 1 is
+        let f: ast::Node = e.kids[0]
+        if f.tag == "Ident" is
+            if f.text == "copy" || f.text == "__builtin_copy" is
+                if e.kids[1].kids.len() == 1 is return type_of(e.kids[1].kids[0], c) end
+                return ""
+            end
+            return c.fn_ret.get(f.text).unwrap_or("")
+        end
+        if f.tag == "Path" is return c.fn_ret.get(f.text).unwrap_or("") end
+    end
+    if t == "MethodCall" && e.kids.len() > 1 is
+        let rt: string = type_of(e.kids[0], c)
+        if rt != "" is return c.fn_ret.get(rt + "::" + e.text).unwrap_or("") end
+    end
+    return ""
+end
+
+fn is_copy_place(e: ast::Node, c: Ctx) -> bool is
+    if !is_place(e) is return false end
+    let t: string = type_of(e, c)
+    return t != "" && c.copy.has(t)
+end
+
+fn wrap(e: ast::Node, c: Ctx) -> ast::Node is
+    if is_copy_place(e, c) is return strings_lower::call_of("__builtin_copy", [e], e) end
+    return e
+end
+
+fn is_copy_call(n: ast::Node) -> bool is
+    if n.tag != "Call" || n.kids.len() < 1 || n.kids[0].tag != "Ident" is return false end
+    return n.kids[0].text == "copy" || n.kids[0].text == "__builtin_copy"
+end
+
+fn walk(n: ast::Node, c: Ctx) is
+    let t: string = n.tag
+    if t == "Fn" is
+        let saved: map::Map<string, string> = c.env
+        let fresh: map::Map<string, string> = map::Map::new()
+        c.env = fresh
+        for p in n.kids[2].kids is
+            let tn: string = type_name(p.kids[1], c.self_ty)
+            if tn != "" is c.env.put(p.text, tn) end
+        end
+        for k in n.kids is walk(k, c) end
+        c.env = saved
+        return
+    end
+    if t == "Impl" is
+        let saved_self: string = c.self_ty
+        c.self_ty = n.text
+        for k in n.kids is walk(k, c) end
+        c.self_ty = saved_self
+        return
+    end
+    if is_copy_call(n) is return end
+    if t == "Let" && n.kids.len() > 2 && !(n.kids[2].tag == "None") is
+        walk(n.kids[2], c)
+        n.kids[2] = wrap(n.kids[2], c)
+        let mut tn: string = type_name(n.kids[1], c.self_ty)
+        if tn == "" is tn = type_of(n.kids[2], c) end
+        if tn != "" is c.env.put(n.text, tn) else c.env.remove(n.text) end
+        return
+    end
+    if t == "Assign" is
+        walk(n.kids[0], c)
+        walk(n.kids[1], c)
+        n.kids[1] = wrap(n.kids[1], c)
+        return
+    end
+    if t == "Return" && n.kids.len() > 0 && !(n.kids[0].tag == "None") is
+        walk(n.kids[0], c)
+        let r: ast::Node = n.kids[0]
+        if r.tag != "Ident" is n.kids[0] = wrap(r, c) end
+        return
+    end
+    if t == "Call" || t == "MethodCall" is
+        for k in n.kids is walk(k, c) end
+        let args: ast::Node = n.kids[1]
+        let mut i: int = 0
+        while i < args.kids.len() is
+            args.kids[i] = wrap(args.kids[i], c)
+            i += 1
+        end
+        return
+    end
+    if t == "StructLit" is
+        for f in n.kids is
+            walk(f, c)
+            if f.kids.len() > 0 is f.kids[0] = wrap(f.kids[0], c) end
+        end
+        return
+    end
+    if t == "ArrayLit" is
+        for k in n.kids is walk(k, c) end
+        let mut i: int = 0
+        while i < n.kids.len() is
+            n.kids[i] = wrap(n.kids[i], c)
+            i += 1
+        end
+        return
+    end
+    for k in n.kids is walk(k, c) end
+end
+
+pub fn run(module: ast::Node) is
+    if module.kids.len() < 4 is return end
+    let c: Ctx = Ctx { copy: map::Set::new(), fields: map::Map::new(), fn_ret: map::Map::new(), self_ty: "", env: map::Map::new() }
+    collect(module.kids[3].kids, c)
+    if c.copy.len() == 0 is return end
+    walk(module.kids[3], c)
+end
