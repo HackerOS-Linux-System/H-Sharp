@@ -83,8 +83,8 @@ fn drop_guard(id: string, x: string, like: ast::Node) -> ast::Node is
     return strings_lower::let_of("__drop_" + id, strings_lower::call_of("defer_guard", [clo], like), like)
 end
 
-fn proc(n: ast::Node, drops: map::Set<string>, ctors: map::Map<string, string>, count: [int]) is
-    for k in n.kids is proc(k, drops, ctors, count) end
+fn proc(n: ast::Node, drops: map::Set<string>, ctors: map::Map<string, string>, structs: map::Set<string>, count: [int]) is
+    for k in n.kids is proc(k, drops, ctors, structs, count) end
     if n.tag != "Block" is return end
     let mut out: [ast::Node] = []
     let mut i: int = 0
@@ -92,6 +92,11 @@ fn proc(n: ast::Node, drops: map::Set<string>, ctors: map::Map<string, string>, 
         let st: ast::Node = n.kids[i]
         out.push(st)
         let t: string = owner_type(st, drops, ctors)
+        let rel: bool = releasable(st, structs) && !later_mentions_bad(n, i, st.text)
+        if rel is
+            count[0] += 1
+            for g in release_guard("{st.sl}_{st.so}_{count[0]}", st.text, st) is out.push(g) end
+        end
         if t != "" is
             let mut ok: bool = true
             let mut j: int = i + 1
@@ -109,10 +114,65 @@ fn proc(n: ast::Node, drops: map::Set<string>, ctors: map::Map<string, string>, 
     n.kids = out
 end
 
+;; ── automatic release of a struct that never leaves its block ────────────────────────────────────────────────────────────
+;; `let n = Node { .. }` whose every later use is a plain field access (`n.x`, `n.x = v`, `n.a.b`) cannot be reached from anywhere
+;; else: when its block ends, the object's memory is given back (after its `Drop`, if it has one).  Any other use — passing it on,
+;; calling a method (which could keep `self`), returning it, taking `&n.f`, capturing it in a closure, matching on it, assigning
+;; the name — keeps the old behaviour (the object lives on).  Objects made while an arena is current are the arena's: not freed here.
+;; Only the object itself is freed; strings and arrays it points to are managed by the rules that already exist for them.
+;; Switch off with HSHARP_NO_RELEASE=1.
+
+fn releasable(st: ast::Node, structs: map::Set<string>) -> bool is
+    if st.tag != "Let" || st.kids.len() != 3 is return false end
+    let init: ast::Node = st.kids[2]
+    if init.tag != "StructLit" || !structs.has(init.text) is return false end
+    let ty: ast::Node = st.kids[1]
+    if ty.tag != "None" && !(ty.tag == "Named" && ty.text == init.text) is return false end
+    return env_get("HSHARP_NO_RELEASE") != "1"
+end
+
+fn only_fields(n: ast::Node, x: string) -> bool is
+    let tag: string = n.tag
+    if tag == "Closure" is return !strings_lower::mentions(n, x) end
+    if (tag == "Let" || tag == "Param" || tag == "PIdent") && n.text == x is return false end
+    if tag == "Ident" is return n.text != x end
+    if tag == "UnOp" && (n.text == "Ref" || n.text == "RefMut") is return !strings_lower::mentions(n, x) end
+    if tag == "FieldAccess" && n.kids.len() == 1 && n.kids[0].tag == "Ident" && n.kids[0].text == x is return true end
+    for k in n.kids is
+        if !only_fields(k, x) is return false end
+    end
+    return true
+end
+
+fn later_mentions_bad(block: ast::Node, i: int, x: string) -> bool is
+    let mut j: int = i + 1
+    while j < block.kids.len() is
+        if !only_fields(block.kids[j], x) is return true end
+        j += 1
+    end
+    return false
+end
+
+;; let __own_N = __builtin_heap_owned()                                  (was it a heap object, not an arena's?)
+;; let __rel_N = defer_guard(|| is __builtin_release(x, __own_N) end)    (runs on every way out of the block)
+fn release_guard(id: string, x: string, like: ast::Node) -> [ast::Node] is
+    let own: ast::Node = strings_lower::let_of("__own_" + id, strings_lower::call_of("__builtin_heap_owned", [], like), like)
+    let rel: ast::Node = strings_lower::call_of("__builtin_release", [strings_lower::ident(x, like), strings_lower::ident("__own_" + id, like)], like)
+    let clo: ast::Node = strings_lower::at(ast::nd("Closure", "", [ast::nd("Params", "", []), ast::lf("Void", ""), ast::nd("Block", "", [strings_lower::stmt_of(rel, like)])]), like)
+    return [own, strings_lower::let_of("__rel_" + id, strings_lower::call_of("defer_guard", [clo], like), like)]
+end
+
 fn drop_trait() -> ast::Node is
     let selfp: ast::Node = ast::nd("Param", "self", [ast::bn(false), ast::lf("Named", "Self")])
     let m: ast::Node = ast::nd("Method", "drop", [ast::nd("Params", "", [selfp]), ast::nn(), ast::nn()])
     return ast::nd("Trait", "Drop", [ast::nd("TypeParams", "", []), ast::nd("Methods", "", [m]), ast::bn(false)])
+end
+
+fn collect_structs(items: [ast::Node], out: map::Set<string>) is
+    for it in items is
+        if it.tag == "Struct" is out.add(it.text)
+        elsif it.tag == "ModDecl" && it.kids.len() > 1 && it.kids[1].tag == "Inline" is collect_structs(it.kids[1].kids, out) end
+    end
 end
 
 pub fn run(module: ast::Node, user: map::Set<string>) is
@@ -121,15 +181,19 @@ pub fn run(module: ast::Node, user: map::Set<string>) is
     let drops: map::Set<string> = map::Set::new()
     let ctors: map::Map<string, string> = map::Map::new()
     collect(items, drops, ctors)
-    if drops.len() == 0 is return end
-    let mut has_trait: bool = false
-    for it in items is
-        if it.tag == "Trait" && it.text == "Drop" is has_trait = true end
+    let structs: map::Set<string> = map::Set::new()
+    collect_structs(items, structs)
+    if drops.len() > 0 is
+        let mut has_trait: bool = false
+        for it in items is
+            if it.tag == "Trait" && it.text == "Drop" is has_trait = true end
+        end
+        if !has_trait is
+            let mut with_trait: [ast::Node] = [drop_trait()]
+            for it in items is with_trait.push(it) end
+            module.kids[3].kids = with_trait
+        end
     end
-    if !has_trait is
-        let mut with_trait: [ast::Node] = [drop_trait()]
-        for it in items is with_trait.push(it) end
-        module.kids[3].kids = with_trait
-    end
-    proc(module.kids[3], drops, ctors, [0])
+    if drops.len() == 0 && structs.len() == 0 is return end
+    proc(module.kids[3], drops, ctors, structs, [0])
 end
