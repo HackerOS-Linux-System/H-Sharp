@@ -1,0 +1,280 @@
+using: 2027
+
+;; Edition 2027 C interop: every check below calls real libc — there is no .c / .h shim in this directory except
+;; the header `point.h`, which stands for "an existing C library header".
+
+get [std::atomic] from [*]
+get [std::cffi] from [*]
+
+extern static [c] is
+    include "time.h"
+    include "fcntl.h"
+    include "unistd.h"
+    include "pthread.h"
+    include "limits.h"
+    include "point.h"
+
+    const O_RDONLY: int
+    const PATH_MAX: int
+    const CLOCK_MONOTONIC: int
+    const DOUBLED_PAGE: int = "4096 * 2"
+
+    struct timespec as "struct timespec"
+        tv_sec: i64
+        tv_nsec: i64
+    end
+
+    struct point as "point_t"
+        x: i32
+        y: i32
+        name: string
+        inner_flag: i32 = "extra.flag"
+    end
+
+    struct pair
+        a: u8
+        b: i32
+        c: f64
+    end
+
+    fn clock_gettime(clk: i32, ts: ptr) -> i32
+    fn c_open(path: string, flags: i32) -> i32 = "open(path, flags)"
+    fn close(fd: i32) -> i32
+    fn snprintf(out: ptr, n: int, fmt: string, ..) -> i32
+    fn length_of(s: string) -> int as "strlen"
+    fn point_sum(p: ptr) -> int = "((point_t*)p)->x + ((point_t*)p)->y"
+    fn abs_c(v: i32) -> i32 = "{ if (v < 0) return -v; return v; }"
+
+    fn qsort_r(base: ptr, n: int, size: int, cmp: fn(ptr, ptr, env) -> i32, arg: env)
+    fn pthread_create(t: ptr, attr: ptr, start: fn(env) -> ptr, arg: env_keep) -> i32
+    fn pthread_join(t: int, ret: ptr) -> i32
+    fn qsort(base: ptr, n: int, size: int, cmp: ptr)
+end
+
+#[export_c(name = "hsh_compare_ints")]
+fn compare_ints(a: ptr, b: ptr) -> i32 is
+    let x: int = cffi::read_i64(a)
+    let y: int = cffi::read_i64(b)
+    if x < y is return -1 end
+    if x > y is return 1 end
+    return 0
+end
+
+#[export_c]
+fn hsh_greet(name: string, loud: bool) -> string is
+    if loud is return "HI " + name end
+    return "hi " + name
+end
+
+extern static [c] is
+    fn call_greet(name: string) -> string = "hsh_greet(name, 1)"
+end
+
+static mut init_order: string = ""
+static GREETING: string = make_greeting()
+static mut atfork_seen: int = 0
+
+fn make_greeting() -> string is return "set before main" end
+
+#[init]
+fn first_init() is
+    init_order += "a(" + GREETING + ")"
+end
+
+#[init]
+fn second_init() is
+    init_order += "b"
+end
+
+#[atfork(child)]
+fn in_child() is
+    atfork_seen = 1
+end
+
+#[inline]
+fn twice(x: int) -> int is
+    let y: int = x + x
+    return y
+end
+
+#[inline]
+fn fact(n: int) -> int is
+    if n <= 1 is return 1 end
+    return n * fact(n - 1)
+end
+
+#[cfg(all(os = "linux", pointer_width = "64"))]
+fn platform_word() -> string is return "linux64" end
+
+#[cfg(not(all(os = "linux", pointer_width = "64")))]
+fn platform_word() -> string is return "other" end
+
+fn read_array(buf: int, n: int) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < n is
+        out += to_string(cffi::read_i64(buf + i * 8)) + " "
+        i += 1
+    end
+    return out
+end
+
+fn filled(values: [int]) -> int is
+    let buf: int = cffi::alloc(values.len() * 8)
+    let mut i: int = 0
+    while i < values.len() is
+        cffi::write_i64(buf + i * 8, values[i])
+        i += 1
+    end
+    return buf
+end
+
+#[test]
+fn test_constants_from_headers() is
+    assert_true(O_RDONLY == 0)
+    assert_true(PATH_MAX == 4096)
+    assert_true(DOUBLED_PAGE == 8192)
+end
+
+#[test]
+fn test_header_struct() is
+    let ts: int = timespec_new()
+    assert_true(clock_gettime(CLOCK_MONOTONIC, ts) == 0)
+    assert_true(timespec_tv_sec(ts) > 0)
+    assert_true(timespec_size() == 16)
+    assert_true(timespec_offset_tv_nsec() == 8)
+    timespec_free(ts)
+end
+
+#[test]
+fn test_local_header_struct_and_nested_field() is
+    let p: int = point_new()
+    point_set_x(p, 3)
+    point_set_y(p, 4)
+    point_set_name(p, "abcdefghijklmnop")
+    point_set_inner_flag(p, 9)
+    assert_true(point_sum(p) == 7)
+    assert_true(point_name(p) == "abcdefg")
+    assert_true(point_inner_flag(p) == 9)
+    point_free(p)
+end
+
+#[test]
+fn test_own_layout_struct() is
+    let arr: int = cffi::alloc(pair_size() * 2)
+    let second: int = pair_at(arr, 1)
+    pair_set_a(second, 300)
+    pair_set_b(second, -5)
+    pair_set_c(second, 2.5)
+    assert_true(pair_size() == 16)
+    assert_true(pair_offset_b() == 4)
+    assert_true(pair_a(second) == 44)
+    assert_true(pair_b(second) == -5)
+    assert_true(pair_c(second) == 2.5)
+    cffi::free(arr)
+end
+
+#[test]
+fn test_varargs_and_symbol_rename() is
+    let out: int = cffi::alloc(128)
+    let n: int = snprintf(out, 128, "%lld-%s-%.1f", 42, "x", 1.5)
+    assert_true(cffi::text_at(out) == "42-x-1.5")
+    assert_true(n == 8)
+    assert_true(length_of("four") == 4)
+    assert_true(abs_c(-7) == 7)
+    cffi::free(out)
+end
+
+#[test]
+fn test_errno() is
+    let fd: int = c_open("/definitely/not/here", O_RDONLY)
+    let e: int = cffi::errno()
+    assert_true(fd == -1)
+    assert_true(e == 2)
+    assert_true(cffi::error_text(e) == "No such file or directory")
+end
+
+#[test]
+fn test_closure_callback_with_env() is
+    let buf: int = filled([5, 1, 4, 2, 3])
+    let sign: int = -1
+    let mut calls: int = 0
+    qsort_r(buf, 5, 8, |a, b| is
+        calls += 1
+        let x: int = cffi::read_i64(a)
+        let y: int = cffi::read_i64(b)
+        if x < y is return -sign end
+        if x > y is return sign end
+        return 0
+    end)
+    assert_true(read_array(buf, 5) == "5 4 3 2 1 ")
+    assert_true(calls > 0)
+    cffi::free(buf)
+end
+
+#[test]
+fn test_export_c_as_callback() is
+    let buf: int = filled([9, 7, 8])
+    qsort(buf, 3, 8, fn_addr(compare_ints))
+    assert_true(read_array(buf, 3) == "7 8 9 ")
+    assert_true(call_greet("bob") == "HI bob")
+    cffi::free(buf)
+end
+
+#[test]
+fn test_thread_with_kept_closure() is
+    let counter: int = atomic::cell_new(0)
+    let tid: int = cffi::alloc(8)
+    let by: int = 5
+    let rc: int = pthread_create(tid, 0, || is
+        atomic::fetch_add(counter, by, atomic::Order::SeqCst)
+        return 0
+    end)
+    assert_true(rc == 0)
+    pthread_join(cffi::read_i64(tid), 0)
+    assert_true(atomic::load(counter, atomic::Order::Acquire) == 5)
+    cffi::free(tid)
+    atomic::cell_free(counter)
+end
+
+#[test]
+fn test_typed_atomics() is
+    let c: int = atomic::cell_new(10)
+    assert_true(atomic::swap(c, 20, atomic::Order::AcqRel) == 10)
+    assert_true(atomic::compare_exchange(c, 20, 30))
+    assert_false(atomic::compare_exchange(c, 20, 40))
+    atomic::store(c, 7, atomic::Order::Release)
+    atomic::fence(atomic::Order::SeqCst)
+    assert_true(atomic::load(c, atomic::Order::Relaxed) == 7)
+    atomic::cell_free(c)
+end
+
+#[test]
+fn test_static_and_init_order() is
+    assert_true(GREETING == "set before main")
+    assert_true(init_order == "a(set before main)b")
+end
+
+extern static [c] is
+    include "sys/wait.h"
+    fn c_fork() -> i32 = "fork()"
+    fn c_exit(code: i32) = "_exit(code)"
+    fn wait_exit_code(pid: i32) -> i32 = "{ int st = 0; waitpid(pid, &st, 0); return WIFEXITED(st) ? WEXITSTATUS(st) : -1; }"
+end
+
+#[test]
+fn test_atfork_child_handler() is
+    let pid: int = c_fork()
+    if pid == 0 is
+        c_exit(40 + atfork_seen)
+    end
+    assert_true(wait_exit_code(pid) == 41)
+    assert_true(atfork_seen == 0)
+end
+
+#[test]
+fn test_inline_and_cfg() is
+    assert_true(twice(21) == 42)
+    assert_true(fact(5) == 120)
+    assert_true(platform_word() == "linux64")
+end
