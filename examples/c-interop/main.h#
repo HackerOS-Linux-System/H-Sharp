@@ -1,0 +1,55 @@
+using: 2027
+
+;; C interop with no shim file: every C call below is declared right here.
+;;   h# run main.h#
+
+get [std::cffi] from [*]
+
+extern static [c] is
+    include "time.h"
+    include "stdlib.h"
+    include "unistd.h"
+
+    struct tm as "struct tm"
+        tm_year: i32
+        tm_mon: i32
+        tm_mday: i32
+    end
+
+    fn time(out: ptr) -> int
+    fn gmtime_r(t: ptr, out: ptr) -> ptr
+    fn getpid() -> i32
+    fn getenv_c(name: string) -> string = "getenv(name) ? getenv(name) : \"(unset)\""
+    fn qsort_r(base: ptr, n: int, size: int, cmp: fn(ptr, ptr, env) -> i32, arg: env)
+    fn snprintf(out: ptr, n: int, fmt: string, ..) -> i32
+end
+
+fn main() is
+    let secs: int = cffi::alloc(8)
+    cffi::write_i64(secs, time(0))
+    let tm: int = tm_new()
+    gmtime_r(secs, tm)
+    writeln("year  = " + to_string(1900 + tm_tm_year(tm)))
+    writeln("pid>0 = " + to_string(getpid() > 0))
+    writeln("HOME  = " + getenv_c("HOME"))
+
+    ;; an H# closure as a C callback: { function pointer, user data } is built by the compiler
+    let n: int = 5
+    let buf: int = cffi::alloc(n * 8)
+    let mut i: int = 0
+    while i < n is
+        cffi::write_i64(buf + i * 8, (i * 7) % 5)
+        i += 1
+    end
+    let descending: bool = true
+    qsort_r(buf, n, 8, |a, b| is
+        let x: int = cffi::read_i64(a)
+        let y: int = cffi::read_i64(b)
+        if x == y is return 0 end
+        if (x < y) == descending is return 1 end
+        return -1
+    end)
+    let line: int = cffi::alloc(64)
+    snprintf(line, 64, "first=%lld last=%lld", cffi::read_i64(buf), cffi::read_i64(buf + (n - 1) * 8))
+    writeln(cffi::text_at(line))
+end
