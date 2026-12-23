@@ -424,7 +424,7 @@ fn collect_inline_fns(items: [ast::Node]) -> Inl is
         if it.tag != "Fn" is continue end
         let mut is_inline: bool = false
         for a in it.kids[0].kids is
-            if a.text == "inline" || a.text == "always_inline" is is_inline = true end
+            if (a.text == "inline" || a.text == "always_inline") && !(a.kids.len() > 0 && a.kids[0].text == "never") is is_inline = true end
         end
         if !is_inline is continue end
         let body: [ast::Node] = it.kids[4].kids
