@@ -84,6 +84,57 @@ pub fn is_active(name: string) -> bool is
     return false
 end
 
+;; ── target (edition 2027) ────────────────────────────────────────────────────
+;; The CLI publishes the compilation target in HSHARP_CFG_OS / HSHARP_CFG_ARCH; without them it is the host (linux x86_64).
+fn target_os() -> string is
+    let v: string = env_get("HSHARP_CFG_OS")
+    if v == "" is return "linux" end
+    return v
+end
+
+fn target_arch() -> string is
+    let v: string = env_get("HSHARP_CFG_ARCH")
+    if v == "" is return "x86_64" end
+    return v
+end
+
+pub fn target_matches(key: string, val: string) -> bool is
+    let os: string = target_os()
+    let arch: string = target_arch()
+    if key == "os" is return val == os end
+    if key == "arch" is return val == arch end
+    if key == "family" is
+        if os == "windows" is return val == "windows" end
+        if os == "emscripten" is return val == "wasm" end
+        return val == "unix"
+    end
+    if key == "pointer_width" is
+        if arch == "wasm32" is return val == "32" end
+        return val == "64"
+    end
+    ;; sanitize = "address" (h# compile --asan)
+    return val == "address" && env_get("HSHARP_ASAN") == "1"
+end
+
+fn uses_target_key(n: ast::Node) -> bool is
+    if n.tag == "AKV" is
+        let eq: int = find_eq(n.text)
+        return n.text[0..eq] != "feature"
+    end
+    for k in n.kids is
+        if uses_target_key(k) is return true end
+    end
+    return false
+end
+
+;; true when a `#[cfg]` of these attributes asks about the target (those keys exist since edition 2027)
+pub fn needs_2027(attrs: ast::Node) -> bool is
+    for a in attrs.kids is
+        if a.tag == "Attr" && a.text == "cfg" && uses_target_key(a) is return true end
+    end
+    return false
+end
+
 ;; ── predicates ───────────────────────────────────────────────────────────────
 
 pub struct Eval is
@@ -120,8 +171,11 @@ fn pred(n: ast::Node) -> Eval is
         let eq: int = find_eq(n.text)
         let key: string = n.text[0..eq]
         let val: string = n.text[eq + 1..n.text.len()]
+        if key == "os" || key == "arch" || key == "family" || key == "pointer_width" || key == "sanitize" is
+            return good(target_matches(key, val))
+        end
         if key != "feature" is
-            return bad("unknown `cfg` key `" + key + "`", "the only key is `feature = \"name\"`")
+            return bad("unknown `cfg` key `" + key + "`", "keys: `feature`, and since edition 2027 `os`, `arch`, `family`, `pointer_width`, `sanitize`")
         end
         if val.len() == 0 is
             return bad("`feature = \"\"` names no feature", "write the feature name between the quotes: `feature = \"fast\"`")
