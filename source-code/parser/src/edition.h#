@@ -4,6 +4,7 @@ use "std -> map" from "map"
 mod ast
 mod strings_lower
 mod drop_lower
+mod value_lower
 
 pub fn toolchain_version() -> string is
     return "1.1.0"
@@ -209,7 +210,7 @@ end
 
 pub fn edition_summary(year: int) -> string is
     if year >= 2027 is
-        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), `get [...] from [...]` imports, `using: 2027`, native `get [std::posix]` syscalls, monomorphized generics, `op_*` operator methods, closure-free `defer` lowering"
+        return "2026 + `defer`, `(T, err)` error tuples, `writeln`/`ewrite` (replace `println`), `get [...] from [...]` imports, `using: 2027`, native `get [std::posix]` syscalls, monomorphized generics, `op_*` operator methods, closure-free `defer` lowering, C interop without shim files (`include`, header `const` / `struct`, `= \"C body\"`, `env` closure callbacks, `ptr`, varargs, `#[export_c]`), `#[init]` / `#[atfork]`, `#[inline]` across modules, `#[cfg(os / arch / family / pointer_width / sanitize)]`, statics with any initialiser"
     end
     return "baseline syntax: `is … end` blocks, `use \"std -> x\"`, `using \"2026\"`, `@: mode`, hlib/bit/workspace imports"
 end
@@ -249,10 +250,10 @@ end
 
 ;; EditionFeature names:
 ;;   2026: FileMemMode StdImport BitImport HlibImport WorkspaceImport
-;;   2027: PosixImport Defer ErrType WritelnCall EwriteCall GetImport UsingColon Static
+;;   2027: PosixImport Defer ErrType WritelnCall EwriteCall GetImport UsingColon Static CInterop FnAttr CfgTarget CopyStruct
 ;;   removed in 2027 (valid in 2026 only): PrintlnCall EprintCall UseImport UsingString SafetyAnnotation
 pub fn feature_since(feature: string) -> int is
-    if feature == "PosixImport" || feature == "Defer" || feature == "Errdefer" || feature == "ErrType" || feature == "WritelnCall" || feature == "EwriteCall" || feature == "GetImport" || feature == "UsingColon" || feature == "Static" is
+    if feature == "PosixImport" || feature == "Defer" || feature == "Errdefer" || feature == "ErrType" || feature == "WritelnCall" || feature == "EwriteCall" || feature == "GetImport" || feature == "UsingColon" || feature == "Static" || feature == "CInterop" || feature == "FnAttr" || feature == "CfgTarget" || feature == "CopyStruct" is
         return 2027
     end
     return 2026
@@ -282,6 +283,10 @@ pub fn feature_name(feature: string) -> string is
     if feature == "PosixImport" is return "`use \"std -> posix\"` (native POSIX syscalls)" end
     if feature == "Static" is return "`static` items (process-wide variables)" end
     if feature == "Defer" is return "the `defer` statement" end
+    if feature == "CInterop" is return "C interop in `extern` blocks (`include`, `const`, `struct`, C bodies, `env` callbacks, `ptr`)" end
+    if feature == "FnAttr" is return "the `#[export_c]`, `#[init]` and `#[atfork]` function attributes" end
+    if feature == "CopyStruct" is return "`#[copy]` structs (value semantics)" end
+    if feature == "CfgTarget" is return "`#[cfg(os / arch / family / pointer_width / sanitize = ...)]`" end
     if feature == "Errdefer" is return "the `errdefer` statement" end
     if feature == "ErrType" is return "the `err` type" end
     if feature == "WritelnCall" is return "`writeln`" end
@@ -387,6 +392,43 @@ fn span_key(n: ast::Node) -> string is
     return "{n.so}:{n.eo}"
 end
 
+fn has_kid_tag(n: ast::Node, tag: string) -> bool is
+    for k in n.kids is
+        if k.tag == tag is return true end
+    end
+    return false
+end
+
+fn is_c_interop_fn(n: ast::Node) -> bool is
+    for k in n.kids is
+        if k.tag == "CBody" || k.tag == "CLayout" is return true end
+    end
+    return false
+end
+
+fn has_2027_attr(n: ast::Node) -> bool is
+    if n.kids.len() == 0 is return false end
+    for a in n.kids[0].kids is
+        if a.text == "export_c" || a.text == "init" || a.text == "atfork" is return true end
+    end
+    return false
+end
+
+;; `ptr` in an `extern` / `#[export_c]` signature: an `int` to H#, a `void*` to C
+fn lower_ptr_type(t: ast::Node) is
+    if t.tag == "Named" && t.text == "ptr" && t.kids.len() == 0 is
+        t.text = "int"
+        t.kids = [ast::lf("CType", "void*")]
+        return
+    end
+    for k in t.kids is lower_ptr_type(k) end
+end
+
+fn lower_c_types(n: ast::Node, user: map::Set<string>) is
+    if user.has("ptr") is return end
+    lower_ptr_type(n)
+end
+
 fn gate_walk(n: ast::Node, year: int, out: [FeatureViolation], user: map::Set<string>, cur: ast::Sp) is
     let mut here: ast::Sp = cur
     if n.sp is here = ast::sp_of(n) end
@@ -405,6 +447,16 @@ fn gate_walk(n: ast::Node, year: int, out: [FeatureViolation], user: map::Set<st
         if !supports(year, "Errdefer") is out.push(viol("Errdefer", year, here, false)) end
     elsif t == "Named" && n.text == "err" is
         if !user.has("err") && !supports(year, "ErrType") is out.push(viol("ErrType", year, here, false)) end
+    elsif t == "ExternFn" && is_c_interop_fn(n) is
+        if !supports(year, "CInterop") is out.push(viol("CInterop", year, here, false)) end
+    elsif t == "CInc" || t == "CDecls" is
+        if !supports(year, "CInterop") is out.push(viol("CInterop", year, here, false)) end
+    elsif t == "Fn" && has_2027_attr(n) is
+        if !supports(year, "FnAttr") is out.push(viol("FnAttr", year, here, false)) end
+    elsif t == "Struct" && has_kid_tag(n, "Copy") is
+        if !supports(year, "CopyStruct") is out.push(viol("CopyStruct", year, here, false)) end
+    elsif t == "Cfg27" is
+        if !supports(year, "CfgTarget") is out.push(viol("CfgTarget", year, here, false)) end
     elsif t == "StaticDef" is
         if !supports(year, "Static") is out.push(viol("Static", year, here, false)) end
     elsif t == "Import" is
@@ -484,8 +536,10 @@ pub fn lower_module(module: ast::Node, from: int) is
         lower_picks(module)
         strings_lower::run(module, user)
         drop_lower::run(module, user)
+        value_lower::run(module)
         lower_operators(module, user)
         lower_repr(module)
+        lower_c_types(module, user)
         stamp_edition(module, from)
     end
     return
