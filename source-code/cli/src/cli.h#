@@ -1834,6 +1834,37 @@ fn build_and_run(file: string, prog_args: [string], test_mode: bool, quiet: bool
     return (status / 256) % 256
 end
 
+;; `--leaks` / `--deny-leaks` (edition 2027 tooling): the leak check lives in tests and --asan, not in the compiler.
+;;   h# run  --leaks        AddressSanitizer + LeakSanitizer: every block still allocated at exit is listed with its allocation stack
+;;   h# test --leaks        per test: how many bytes it kept alive after it finished (stderr), no failure
+;;   h# test --deny-leaks   the same, and the run fails when any test kept memory (also LeakSanitizer at exit)
+fn enable_leaks(deny: bool, testing: bool) is
+    env::set("HSHARP_ASAN", "1")
+    if deny is env::set("HSHARP_LEAKS", "deny") else env::set("HSHARP_LEAKS", "1") end
+    let mut opts: string = "detect_leaks=1:abort_on_error=0"
+    if testing && !deny is opts = "detect_leaks=0:abort_on_error=0" end
+    env::set("ASAN_OPTIONS", opts)
+    if !deny is env::set("LSAN_OPTIONS", "exitcode=0") end
+end
+
+;; `--target X` / `--target=X` / `-t X` -> HSHARP_CFG_OS, HSHARP_CFG_ARCH (read by the parser's `cfg` predicates)
+fn publish_cfg_target(args: [string]) is
+    let mut name: string = ""
+    let mut i: int = 0
+    while i < args.len() is
+        let a: string = args[i]
+        if a == "--" is break end
+        if (a == "--target" || a == "-t") && i + 1 < args.len() is name = args[i + 1] end
+        if a.len() > 9 && a[0..9] == "--target=" is name = a[9..a.len()] end
+        i += 1
+    end
+    if name == "" is return end
+    let tl: target::TargetLookup = target::from_str(name)
+    if !tl.found is return end
+    env::set("HSHARP_CFG_OS", tl.target.os)
+    env::set("HSHARP_CFG_ARCH", tl.target.arch)
+end
+
 fn cmd_compile_native(cmd: string, rest: [string], info: EditionInfo) -> int is
     let mut year: int = 0
     if info.edition != "" is year = str_to_int_cli(info.edition) end
@@ -1855,6 +1886,7 @@ fn cmd_compile_native(cmd: string, rest: [string], info: EditionInfo) -> int is
                 elsif a == "--asan" is
                 env::set("HSHARP_ASAN", "1")
                 if env::get_or("ASAN_OPTIONS", "") == "" is env::set("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0") end
+            elsif a == "--leaks" || a == "--deny-leaks" is enable_leaks(a == "--deny-leaks", false)
             elsif file != "" is
                 prog.push(a)
             elsif a == "--" is
@@ -1881,13 +1913,14 @@ fn cmd_compile_native(cmd: string, rest: [string], info: EditionInfo) -> int is
             elsif a == "--asan" is
                 env::set("HSHARP_ASAN", "1")
                 if env::get_or("ASAN_OPTIONS", "") == "" is env::set("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0") end
+            elsif a == "--leaks" || a == "--deny-leaks" is enable_leaks(a == "--deny-leaks", true)
             elsif starts_with(a, "-") || tfile != "" is
-                eprint("error: the following required arguments were not provided:\n  <FILE>\n\nUsage: h# test [--asan] [--mem-stats] <FILE>\n\nFor more information, try '--help'.\n")
+                eprint("error: the following required arguments were not provided:\n  <FILE>\n\nUsage: h# test [--asan] [--leaks] [--deny-leaks] [--mem-stats] <FILE>\n\nFor more information, try '--help'.\n")
                 return 2
             else tfile = a end
         end
         if tfile == "" is
-            eprint("error: the following required arguments were not provided:\n  <FILE>\n\nUsage: h# test [--asan] [--mem-stats] <FILE>\n\nFor more information, try '--help'.\n")
+            eprint("error: the following required arguments were not provided:\n  <FILE>\n\nUsage: h# test [--asan] [--leaks] [--deny-leaks] [--mem-stats] <FILE>\n\nFor more information, try '--help'.\n")
             return 2
         end
         return build_and_run(tfile, [], true, false, year)
@@ -1930,6 +1963,7 @@ fn cmd_compile_native(cmd: string, rest: [string], info: EditionInfo) -> int is
         elsif a == "--asan" is
             env::set("HSHARP_ASAN", "1")
             if env::get_or("ASAN_OPTIONS", "") == "" is env::set("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=0") end
+        elsif a == "--leaks" || a == "--deny-leaks" is enable_leaks(a == "--deny-leaks", false)
         elsif a == "-v" || a == "--verbose" is ca.verbose = true
         elsif starts_with(a, "-") && a != "-" is return unexpected(a, "Usage: h# compile [OPTIONS] <FILE>")
         else ca.file = a end
@@ -1998,6 +2032,8 @@ pub fn run(argv: [string]) -> int is
         end
     end
     if features_given || feat_list.len() > 0 is env::set("HSHARP_FEATURES", cli_join(feat_list, ",")) end
+    ;; edition 2027 `#[cfg(os / arch / ...)]`: the target travels to the front end the same way
+    publish_cfg_target(args)
     if cmd == "-V" || cmd == "--version" is
         out_line("h# " + version())
         return 0
