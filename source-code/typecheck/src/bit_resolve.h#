@@ -1197,7 +1197,7 @@ fn hk_lang_includes_hsharp(hk: [HkEntry]) -> bool is
     return false
 end
 
-;; Edition::parse for the editions this toolchain knows ({2026}); returns "" on success else the error pair
+;; Edition::parse for the editions this toolchain knows (2026, 2027; keep in step with parser/src/edition.h#); returns "" on success else the error pair
 pub struct EditionParse is
     pub ok: bool
     pub edition: string
@@ -1218,22 +1218,22 @@ pub fn parse_edition(s: string) -> EditionParse is
         year = year * 10 + (c - 48)
         i += 1
     end
-    let latest: string = "2026"
+    let latest: string = "2027"
     if !four_digits is
         return EditionParse { ok: false, edition: "",
             message: "invalid edition `" + s + "` in `using` declaration (expected a four-digit year, e.g. `using: " + latest + "`)",
-            hints: ["write it as `using: " + latest + "`", "supported editions: " + latest] }
+            hints: ["write it as `using: " + latest + "`", "supported editions: 2026, 2027"] }
     end
-    if year == 2026 is return EditionParse { ok: true, edition: "2026", message: "", hints: [] } end
-    if year > 2026 is
+    if year == 2026 || year == 2027 is return EditionParse { ok: true, edition: to_string(year), message: "", hints: [] } end
+    if year > 2027 is
         return EditionParse { ok: false, edition: "",
             message: "edition \"" + to_string(year) + "\" is newer than this H# toolchain (v" + toolchain_version() + ") understands",
             hints: ["upgrade H# (`hsharp --version` shows v" + toolchain_version() + "), or change the file to `using: " + latest + "`",
-                    "this file was written for edition " + to_string(year), "supported editions: " + latest] }
+                    "this file was written for edition " + to_string(year), "supported editions: 2026, 2027"] }
     end
     return EditionParse { ok: false, edition: "",
         message: "edition \"" + to_string(year) + "\" is no longer supported by this H# toolchain (v" + toolchain_version() + ")",
-        hints: ["migrate the file to `using: " + latest + "`", "supported editions: " + latest] }
+        hints: ["migrate the file to `using: " + latest + "`", "supported editions: 2026, 2027"] }
 end
 
 ;; Result<Option<Edition>, String>
@@ -1290,6 +1290,10 @@ pub fn edition_for_file(file: string, has_root: bool, entry_root: string) -> str
     end
     let me: ManifestEdition = manifest_edition(owner)
     if me.ok && me.has is return me.edition end
+    ;; an INSTALLED dependency without [edition] was written for the default edition: it must not silently follow
+    ;; the edition of the program that imports it (`--edition 2027`, Bit.hk)
+    let dir: string = canonical(owner)
+    if dir.contains("/cache/libs/") || dir.contains("/.hackeros/libs/") is return "2026" end
     return ""
 end
 
