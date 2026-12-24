@@ -543,6 +543,64 @@ fn build_memstats(tc: Toolchain, work: string) -> string is
     return run(tc.cxx, a, "compiling the --mem-stats counters")
 end
 
+;; ── static TLS ─────────────────────────────────────────────────────────────
+;; The runtime normally finds libssl with dlopen(), which a static executable cannot do.  When the static OpenSSL
+;; archives are installed, a tiny object resolves the same entry points at link time instead (see hsrt_dlsym in
+;; hsharp_rt.hpp), so https:// / wss:// / tls work in a fully static binary.
+fn find_archive(cxx: string, extra: [string], name: string) -> bool is
+    let mut a: [string] = []
+    for e in extra is a.push(e) end
+    a.push("-print-file-name=" + name)
+    if run_cmd_exec(quote_all(cxx, a), 30) != 0 is return false end
+    let p: string = trim(run_cmd_last_stdout())
+    return starts_with(p, "/") && fs::is_file(p)
+end
+
+fn static_tls_source() -> string is
+    let mut decls: string = ""
+    let mut cases: string = ""
+    for n in str::split_whitespace("TLS_client_method SSL_CTX_new SSL_CTX_set_verify SSL_CTX_set_default_verify_paths SSL_CTX_load_verify_locations SSL_CTX_ctrl SSL_new SSL_free SSL_set_fd SSL_ctrl SSL_set1_host SSL_get0_param X509_VERIFY_PARAM_set1_ip_asc SSL_connect SSL_read SSL_write SSL_shutdown SSL_get_verify_result SSL_get_error ERR_get_error ERR_error_string_n X509_verify_cert_error_string") is
+        decls = decls + "extern \"C\" void " + n + "();\n"
+        cases = cases + "    if (!strcmp(n, \"" + n + "\")) return reinterpret_cast<void*>(&" + n + ");\n"
+    end
+    return "#include <cstring>\n" + decls + "extern \"C\" void* hsh_static_tls_sym(const char* n) {{\n" + cases + "    return nullptr;\n}}\n"
+end
+
+pub struct TlsLink is
+    pub err: string
+    pub args: [string]
+end
+
+;; compiles the resolver object and returns the linker arguments that go with it
+fn build_static_tls(tc: Toolchain, work: string) -> TlsLink is
+    let src: string = work + "/hs_static_tls.cpp"
+    let ob: string = work + "/hs_static_tls.o"
+    fs::write(src, static_tls_source())
+    let mut a: [string] = []
+    for e in tc.extra is a.push(e) end
+    for x in ["-O1", "-w", "-c", src, "-o", ob] is a.push(x) end
+    let e: string = run(tc.cxx, a, "compiling the static TLS resolver")
+    if e != "" is return TlsLink { err: e, args: [] } end
+    let mut out: [string] = [ob]
+    ;; pkg-config knows what libcrypto.a itself needs (zlib, zstd, ... depending on the distro)
+    let mut libs: [string] = []
+    if run_cmd_exec("pkg-config --static --libs libssl libcrypto 2>/dev/null", 30) == 0 is
+        libs = str::split_whitespace(run_cmd_last_stdout())
+    end
+    if libs.len() == 0 is libs = ["-lssl", "-lcrypto", "-ldl", "-lpthread"] end
+    for x in libs is out.push(x) end
+    return TlsLink { err: "", args: out }
+end
+
+;; drops the flags that force archives into a link (they cannot go into a shared object unless built with -fPIC)
+fn without_static_flags(xs: [string]) -> [string] is
+    let mut out: [string] = []
+    for x in xs is
+        if x != "-static" && x != "-static-pie" && x != "-Wl,-Bstatic" && x != "-Wl,-Bdynamic" is out.push(x) end
+    end
+    return out
+end
+
 ;; returns "" on success, otherwise the error text (Toolchain error in the Rust version)
 pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
     let rp: string = runtime_problem()
@@ -570,7 +628,9 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
     ;; TLS loads libssl with dlopen, which a statically linked executable cannot do safely (glibc brings in a second copy of libc: random
     ;; crashes, found with the https/websocket tests): a program that uses TLS is linked dynamically instead
     let uses_tls: bool = contains(inp.cpp, "https://") || contains(inp.cpp, "wss://") || contains(inp.cpp, "hs_b___builtin_tls_open")
-    let use_static: bool = o.static_link && !asan && !uses_tls
+    let can_static: bool = o.static_link && !asan && !target::is_wasm(o.target)
+    let wants_tls: bool = uses_tls || contains(inp.cpp, "hs_b___builtin_http_do")     ;; the URL may only be known at run time
+    let is_exe: bool = o.output_kind == "Binary" && inp.has_main
     let hpp: string = rt_hpp()
     let work: string = cache_root() + "/" + stem + "-" + hex8(hash_str([inp.cpp, hpp, o.target.llvm_triple]))
     write_headers(work)
@@ -615,7 +675,19 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
     elsif o.target.os == "macos" is linux_libs = ["-lm"] end
     let lf: ffi_linker::LinkFlags = inp.link
     if !o.static_link && !wasm is ffi_linker::resolve_missing_static_libs(lf) end
-    let ext_args: [string] = ffi_linker::to_cc_args_ex(lf, use_static)
+    let static_tls: bool = can_static && is_exe && wants_tls && o.target.os == "linux" && find_archive(tc.cxx, tc.extra, "libssl.a") && find_archive(tc.cxx, tc.extra, "libcrypto.a")
+    let use_static: bool = can_static && (!uses_tls || static_tls)
+    if can_static && is_exe && uses_tls && !static_tls && o.target.os == "linux" is
+        write("warning: this program uses TLS but libssl.a / libcrypto.a were not found, so it is linked DYNAMICALLY (install libssl-dev for a static binary)")
+    end
+    let mut tls_args: [string] = []
+    if static_tls is
+        let t: TlsLink = build_static_tls(tc, work)
+        if t.err != "" is return t.err end
+        tls_args = t.args
+    end
+    ;; a shared library never forces archives in: system .a files are usually not position independent
+    let ext_args: [string] = ffi_linker::to_cc_args_ex(lf, use_static || (o.static_link && o.output_kind == "SharedLib"))
     let mut diag_args: [string] = []
     if asan is diag_args.push("-fsanitize=address") end
     if mstats is
@@ -655,6 +727,10 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
         for a in runtime_libs(inp.cpp) is l.push(a) end
         for a in rt_link_flags(o.target) is l.push(a) end
         result = run(tc.cxx, l, "linking shared library")
+        ;; HSHARP_LDFLAGS / pkg-config can still ask for archives: retry with shared system libraries
+        if result != "" && contains(result, "-fPIC") is
+            result = run(tc.cxx, without_static_flags(l), "linking shared library")
+        end
     else
         if !inp.has_main is
             fs::copy(main_o, o.output + ".o")
@@ -670,6 +746,7 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
         l.push(out)
         if on_linux is l.push("-no-pie") end
         for a in ext_args is l.push(a) end
+        for a in tls_args is l.push(a) end
         for a in linux_libs is l.push(a) end
         for a in user_ldflags() is l.push(a) end
         for a in runtime_libs(inp.cpp) is l.push(a) end
@@ -693,6 +770,7 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
             l2.push("-o")
             l2.push(out)
             if on_linux is l2.push("-no-pie") end
+            for a in tls_args is l2.push(a) end
             if o.target.os == "linux" is
                 for a in ext_args is
                     if a != "-static" is l2.push(a) end
@@ -708,6 +786,10 @@ pub fn build(inp: BuildInput, o: options::CompileOptions) -> string is
             if e2 != "" && sqlite_missing_from_link(e2, l2) is
                 l2.push("-lsqlite3")
                 e2 = run(tc.cxx, l2, "linking")
+            end
+            if e2 == "" is
+                let shown: string = if first.len() > 1500 then first[0..1500] else first
+                write("warning: static linking failed, the binary was linked DYNAMICALLY instead:\n" + shown)
             end
             if e2 != "" is
                 let mut hint: string = ""
