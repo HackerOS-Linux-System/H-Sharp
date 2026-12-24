@@ -1359,10 +1359,13 @@ template<class T> inline bool hs_m_is_none(const hs::Opt<T>& o) { return !o.has;
 // Not available in fully static builds (dlopen), where https:// reports a clear error.
 // ── TLS: the client itself is H# (rt_tls.h#); this is the thin C++ face the HTTP client and the tls builtins use, plus the platform helpers it needs ──
 #include <dlfcn.h>
-extern "C" __attribute__((used)) inline int64_t hsrt_dlopen(const char* name) { return (int64_t)(intptr_t)dlopen(name, RTLD_NOW | RTLD_GLOBAL); }
-extern "C" __attribute__((used)) inline int64_t hsrt_dlsym(int64_t h, const char* name) { return (int64_t)(intptr_t)dlsym((void*)(intptr_t)h, name); }
+// H# static TLS: when the compiler links OpenSSL into the executable it also links hsh_static_tls_sym (cpp_build.h#)
+extern "C" void* hsh_static_tls_sym(const char* name) __attribute__((weak));
+extern "C" __attribute__((used)) inline int64_t hsrt_dlopen(const char* name) { if (hsh_static_tls_sym) return 1; return (int64_t)(intptr_t)dlopen(name, RTLD_NOW | RTLD_GLOBAL); }
+extern "C" __attribute__((used)) inline int64_t hsrt_dlsym(int64_t h, const char* name) { if (hsh_static_tls_sym) return (int64_t)(intptr_t)hsh_static_tls_sym(name); return (int64_t)(intptr_t)dlsym((void*)(intptr_t)h, name); }
 // a statically linked executable cannot dlopen libssl safely (a second copy of libc gets loaded next to the static one)
 extern "C" __attribute__((used)) inline int64_t hsrt_exe_is_static() {
+    if (hsh_static_tls_sym) return 0;      // OpenSSL is inside the binary: nothing is dlopen()ed
 #if defined(__linux__)
     static const bool v = [] {
         const ElfW(Phdr)* ph = (const ElfW(Phdr)*)getauxval(AT_PHDR); unsigned long n = getauxval(AT_PHNUM);
