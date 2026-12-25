@@ -258,6 +258,21 @@ pub fn resolve_bit_import(r: Resolver, name: string, has_version: bool, version:
 end
 
 ;; ── hlib ────────────────────────────────────────────────────────────────────
+;; The triple of the native code H# really links.  `target::host()` is labelled musl on every platform, but the C++
+;; compiler used for the link is the system one — on Debian / HackerOS / Ubuntu a glibc one.  A musl C-ABI facade does
+;; not belong in a glibc link, so ask the compiler itself.  Only for the native build: a cross target
+;; (`--target linux-aarch64` …) uses its own cross compiler and is taken as is.
+fn linked_triple(host: string) -> string is
+    if host != target::host().llvm_triple is return host end
+    let cxx: string = env::get_or("CXX", "g++")
+    if run_cmd_exec(cxx + " -dumpmachine 2>/dev/null", 30) != 0 is return host end
+    let machine: string = str::trim(run_cmd_last_stdout())
+    if contains_sub(machine, "linux-gnu") && contains_sub(host, "-linux-musl") is
+        return host[0..host.len() - 4] + "gnu"
+    end
+    return host
+end
+
 fn find_hlib_file(name: string, has_version: bool, version: string, start_dir: string) -> string is
     let project_root: string = bit_resolve::find_bit_project_root(start_dir)
     let mut dirs: [string] = [bit_resolve::pjoin(start_dir, "hlibs"), start_dir, bit_resolve::pjoin(project_root, "hlibs")]
@@ -358,23 +373,20 @@ pub fn resolve_hlib_import(r: Resolver, name: string, has_version: bool, version
     let mut sys_libs: [string] = []
     let mut targets: [string] = []
     for a in m.artifacts is
-        if a.kind == "static_lib" is
-            targets.push(a.target + " (static)")
-            if a.target == host && lib_kind != "static_lib" is
-                lib_path_in = a.path
-                lib_kind = "static_lib"
-                lib_sha = a.sha256
-                sys_libs = a.link_libs
-            end
-        end
+        if a.kind == "static_lib" is targets.push(a.target + " (static)") end
+        if a.kind == "shared_object" is targets.push(a.target) end
     end
-    for a in m.artifacts is
-        if a.kind == "shared_object" is
-            targets.push(a.target)
-            if a.target == host && lib_kind == "" is
-                lib_path_in = a.path
-                lib_kind = "shared_object"
-                lib_sha = a.sha256
+    ;; static before shared; within a kind the triple of the real C++ compiler before the nominal host
+    let native: string = linked_triple(host)
+    for kind in ["static_lib", "shared_object"] is
+        for want in [native, host] is
+            for a in m.artifacts is
+                if lib_kind == "" && a.kind == kind && a.target == want is
+                    lib_path_in = a.path
+                    lib_kind = kind
+                    lib_sha = a.sha256
+                    if kind == "static_lib" is sys_libs = a.link_libs end
+                end
             end
         end
     end
