@@ -150,6 +150,7 @@ inline std::string json_esc(const std::string& s) {
 }
 
 struct BtState { void* pcs[48]; int n; };
+#if !defined(__EMSCRIPTEN__)   // Emscripten has no native unwinder (_Unwind_GetIP is undefined at link time)
 inline _Unwind_Reason_Code bt_cb(struct _Unwind_Context* c, void* arg) {
     BtState* s = (BtState*)arg;
     uintptr_t pc = _Unwind_GetIP(c);
@@ -158,6 +159,7 @@ inline _Unwind_Reason_Code bt_cb(struct _Unwind_Context* c, void* arg) {
     s->pcs[s->n++] = (void*)pc;
     return _URC_NO_REASON;
 }
+#endif
 // ── backtrace: what stays in C++ ───────────────────────────────────────────────────────────────────────────────────────────
 // The symbol table reader (src/rt_symtab.h#), the load bias (auxv + ELF program headers, no dl_iterate_phdr), which frames are H# frames, the folding of
 // runtime/libc frames and the text of the trace and of the panic report (src/rt_panicreport.h#) are H#.  C++ keeps the unwinder (`_Unwind_Backtrace` below)
@@ -182,7 +184,9 @@ inline std::string capture_trace() {
     }
 #endif
     BtState s; s.n = 0;
+#if !defined(__EMSCRIPTEN__)
     _Unwind_Backtrace(bt_cb, &s);
+#endif
     hsh_string t = hsh_trace_text((int64_t)(intptr_t)s.pcs, (int64_t)s.n);   // src/rt_panicreport.h#
     std::string out = t ? t : "";
     if (t) hsh_string_free(t);
