@@ -572,7 +572,13 @@ fn contains_sub(s: string, p: string) -> bool is
 end
 
 fn collect_mentions(n: ast::Node, seen: map::Set<string>) is
-    if n.text != "" is seen.add(n.text) end
+    if n.text != "" is
+        seen.add(n.text)
+        ;; `alias::name(..)` is one Path node: the facade exports `name`, so the last segment is a mention too
+        let mut i: int = n.text.len() - 2
+        while i >= 0 && n.text[i..i + 2] != "::" is i -= 1 end
+        if i >= 0 is seen.add(n.text[i + 2..n.text.len()]) end
+    end
     for k in n.kids is collect_mentions(k, seen) end
 end
 
@@ -630,6 +636,28 @@ fn contains_str(xs: [string], s: string) -> bool is
     return false
 end
 
+;; `mod pkg_file` from a package that sits next to other packages (`<base>/pkg/Bit.hk` + `<base>/pkg/src/file.h#`,
+;; e.g. `mod parser_ast` -> `../parser/src/ast.h#`).  Consulted only after every ordinary location has failed.
+fn sibling_package_module(mod_name: string, from_dir: string) -> string is
+    let mut cut: int = 0
+    while cut < mod_name.len() && mod_name[cut..cut + 1] != "_" is cut += 1 end
+    if cut == 0 || cut + 1 >= mod_name.len() is return "" end
+    let pkg: string = mod_name[0..cut]
+    let file: string = mod_name[cut + 1..mod_name.len()] + ".h#"
+    let mut base: string = bit_resolve::canonical(from_dir)
+    let mut depth: int = 0
+    while depth < 4 is
+        let up: bit_resolve::Parent = bit_resolve::parent_of(base)
+        if !up.has || up.path == "" is break end
+        base = up.path
+        let pkg_dir: string = bit_resolve::pjoin(base, pkg)
+        let path: string = bit_resolve::pjoin(bit_resolve::pjoin(pkg_dir, "src"), file)
+        if fs::is_file(bit_resolve::pjoin(pkg_dir, "Bit.hk")) && fs::is_file(path) is return path end
+        depth += 1
+    end
+    return ""
+end
+
 fn load(r: Resolver, mod_name: string, from_dir: string) -> Loaded is
     let cands: [string] = [mod_name + ".h#", mod_name + "/mod.h#", mod_name + "/main.h#"]
     let mut dirs: [string] = [from_dir]
@@ -660,9 +688,13 @@ fn load(r: Resolver, mod_name: string, from_dir: string) -> Loaded is
         end
         if !seen is dirs.push(d) end
     end
+    let mut paths: [string] = []
     for dir in dirs is
-        for c in cands is
-            let path: string = bit_resolve::pjoin(dir, c)
+        for c in cands is paths.push(bit_resolve::pjoin(dir, c)) end
+    end
+    let sibling: string = sibling_package_module(mod_name, from_dir)
+    if sibling != "" is paths.push(sibling) end
+    for path in paths is
             if fs::exists(path) is
                 let src: string = fs::read(path)
                 let res: parser::ParseResult = parse_file(r, src, path, false)
@@ -682,7 +714,6 @@ fn load(r: Resolver, mod_name: string, from_dir: string) -> Loaded is
                 end
                 return Loaded { ok: true, err: "", items: sub.kids[3].kids, imports: sub.kids[2].kids, path: bit_resolve::canonical(path) }
             end
-        end
     end
     let mut searched: [string] = [from_dir]
     for p in r.search_paths is searched.push(p) end
