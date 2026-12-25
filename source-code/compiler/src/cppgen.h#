@@ -785,6 +785,13 @@ fn gen_extern(g: cg::Gen, name: string) -> string is
     let mut sym: string = name
     if f.kids.len() > 3 && f.kids[3].tag == "S" is sym = f.kids[3].text end
     let mut out: string = mirrors + "extern \"C\" {cret} hx_{name}({cg::jc(cps)}{vd}) __asm__(\"{sym}\");\n"
+    ;; wasm32: libc's `exit` is `void exit(int)`; declaring it with H#'s 64-bit int makes wasm-ld fail with
+    ;; "function signature mismatch" — every WebAssembly program hit that, because the runtime declares it.
+    if (sym == "exit" || sym == "_exit") && cps.len() == 1 is
+        out = mirrors + "#ifdef __EMSCRIPTEN__\nextern \"C\" void hxw_{name}(int) __asm__(\"{sym}\");\n" +
+              "static inline {cret} hx_{name}({cps[0]} c) {{ hxw_{name}((int)c); return 0; }}\n#else\n" +
+              "extern \"C\" {cret} hx_{name}({cps[0]}) __asm__(\"{sym}\");\n#endif\n"
+    end
     let mut args: [string] = []
     i = 0
     while i < params.len() is
