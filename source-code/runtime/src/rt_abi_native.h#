@@ -1,0 +1,293 @@
+using: 2027
+mod rt_mem
+mod rt_ptr
+mod rt_str
+mod rt_io
+mod rt_faults
+
+;; rt_abi_native - builtins whose BODY used to be C++ in cpp/kernel/hsharp_rt.hpp.in, now written in H#.
+;; C ABI names: hsh_*; thunks in cpp/c_abi_thunks.cpp, declarations in cpp/hsh_rt_decls.h.
+
+extern static [c] is
+    fn malloc(n: int) -> int
+    fn free(p: int) -> int
+    fn memset(p: int, c: int, n: int) -> int
+    fn pthread_mutex_lock(m: int) -> int
+    fn pthread_mutex_unlock(m: int) -> int
+end
+
+;; -- integer / float math --------------------------------------------------
+pub fn hsh_math_gcd(a0: int, b0: int) -> int is
+    let mut a: int = a0
+    let mut b: int = b0
+    if a < 0 is a = 0 - a end
+    if b < 0 is b = 0 - b end
+    while b != 0 is
+        let t: int = a % b
+        a = b
+        b = t
+    end
+    return a
+end
+
+pub fn hsh_math_lcm(a: int, b: int) -> int is
+    if a == 0 || b == 0 is return 0 end
+    let r: int = a / hsh_math_gcd(a, b) * b
+    if r < 0 is return 0 - r end
+    return r
+end
+
+pub fn hsh_math_ipow(b0: int, e0: int) -> int is
+    if e0 < 0 is return 0 end
+    let mut b: int = b0
+    let mut e: int = e0
+    let mut r: int = 1
+    while e != 0 is
+        if (e & 1) != 0 is r = r * b end
+        e = e / 2
+        if e != 0 is b = b * b end
+    end
+    return r
+end
+
+pub fn hsh_math_clamp(v: int, lo: int, hi: int) -> int is
+    if v < lo is return lo end
+    if v > hi is return hi end
+    return v
+end
+
+pub fn hsh_math_fclamp(v: f64, lo: f64, hi: f64) -> f64 is
+    if v < lo is return lo end
+    if v > hi is return hi end
+    return v
+end
+
+;; -- strings ----------------------------------------------------------------
+;; isspace() of the C locale: \t \n \v \f \r and space
+fn is_space(c: int) -> bool is return c == 32 || (c >= 9 && c <= 13) end
+
+pub fn hsh_str_trim_start(s: string) -> string is
+    let n: int = s.len()
+    let mut i: int = 0
+    while i < n && is_space(byte_at(s, i)) is i += 1 end
+    return s[i..n]
+end
+
+pub fn hsh_str_trim_end(s: string) -> string is
+    let mut n: int = s.len()
+    while n > 0 && is_space(byte_at(s, n - 1)) is n -= 1 end
+    return s[0..n]
+end
+
+pub fn hsh_str_find(s: string, sub: string) -> int is return rt_str::find(s, sub) end
+
+fn hex_digit(c: int) -> int is
+    if c >= 48 && c <= 57 is return c - 48 end
+    if c >= 97 && c <= 102 is return c - 87 end
+    if c >= 65 && c <= 70 is return c - 55 end
+    return -1
+end
+
+;; strtoll(s, NULL, 16): leading spaces, sign, optional 0x, digits up to the first non-digit; saturates on overflow
+pub fn hsh_str_parse_hex(s: string) -> int is
+    let n: int = s.len()
+    let mut i: int = 0
+    while i < n && is_space(byte_at(s, i)) is i += 1 end
+    let mut neg: bool = false
+    if i < n && (byte_at(s, i) == 43 || byte_at(s, i) == 45) is
+        neg = byte_at(s, i) == 45
+        i += 1
+    end
+    if i + 2 < n && byte_at(s, i) == 48 && (byte_at(s, i + 1) == 120 || byte_at(s, i + 1) == 88) && hex_digit(byte_at(s, i + 2)) >= 0 is i += 2 end
+    let mut v: int = 0          ;; accumulated as a negative number, so that INT64_MIN fits
+    let mut over: bool = false
+    while i < n && hex_digit(byte_at(s, i)) >= 0 is
+        if v < -576460752303423488 is over = true end
+        if !over is v = v * 16 - hex_digit(byte_at(s, i)) end
+        i += 1
+    end
+    let min: int = -9223372036854775807 - 1
+    if neg is
+        if over is return min end
+        return v
+    end
+    if over || v == min is return 9223372036854775807 end
+    return 0 - v
+end
+
+;; one 1-byte string per byte; rt_mem::alloc keeps them arena-aware, like the C++ substring they replace
+pub fn hsh_str_chars(s: string) -> int is
+    let n: int = s.len()
+    let mut out: int = rt_mem::array_new()
+    let mut i: int = 0
+    while i < n is
+        let p: int = rt_mem::alloc(2)
+        rt_ptr::ptr_write_i8(p, 0, byte_at(s, i))
+        rt_ptr::ptr_write_i8(p, 1, 0)
+        out = rt_mem::array_push(out, p)
+        i += 1
+    end
+    return out
+end
+
+pub fn hsh_str_bytes(s: string) -> int is
+    let n: int = s.len()
+    let mut out: int = rt_mem::array_new()
+    let mut i: int = 0
+    while i < n is
+        out = rt_mem::array_push(out, byte_at(s, i) & 255)
+        i += 1
+    end
+    return out
+end
+
+;; -- sort_by_key: stable merge sort of an array by precomputed keys ----------
+;; keys that both look like pointers compare as C strings (unsigned bytes), anything else as signed ints
+fn looks_ptr(v: int) -> bool is return v > 65536 && v < 140737488355326 end
+
+fn key_gt(a: int, b: int) -> bool is
+    if looks_ptr(a) && looks_ptr(b) is
+        let mut i: int = 0
+        while true is
+            let x: int = rt_ptr::ptr_read_i8(a, i) & 255
+            let y: int = rt_ptr::ptr_read_i8(b, i) & 255
+            if x != y is return x > y end
+            if x == 0 is return false end
+            i += 1
+        end
+    end
+    return a > b
+end
+
+;; reorders arr (HshArray*) in place; keys[i] belongs to arr[i]
+pub fn hsh_sort_by_keys(arr: int, keys: int) is
+    if arr == 0 || keys == 0 is return end
+    let n: int = rt_ptr::ptr_read_i64(arr, 0)
+    if n < 2 is return end
+    let data: int = rt_ptr::ptr_read_i64(arr, 16)
+    let mut src: int = malloc(n * 8)
+    let mut dst: int = malloc(n * 8)
+    let out: int = malloc(n * 8)
+    if src == 0 || dst == 0 || out == 0 is
+        free(src)
+        free(dst)
+        free(out)
+        return
+    end
+    let mut i: int = 0
+    while i < n is
+        rt_ptr::ptr_write_i64(src, i * 8, i)
+        i += 1
+    end
+    let mut width: int = 1
+    while width < n is
+        let mut lo: int = 0
+        while lo < n is
+            let mid: int = hsh_math_clamp(lo + width, 0, n)
+            let hi: int = hsh_math_clamp(lo + 2 * width, 0, n)
+            let mut l: int = lo
+            let mut r: int = mid
+            let mut w: int = lo
+            while w < hi is
+                let mut take_right: bool = l >= mid
+                if l < mid && r < hi is
+                    take_right = key_gt(rt_ptr::ptr_read_i64(keys, rt_ptr::ptr_read_i64(src, l * 8) * 8), rt_ptr::ptr_read_i64(keys, rt_ptr::ptr_read_i64(src, r * 8) * 8))
+                end
+                if take_right is
+                    rt_ptr::ptr_write_i64(dst, w * 8, rt_ptr::ptr_read_i64(src, r * 8))
+                    r += 1
+                else
+                    rt_ptr::ptr_write_i64(dst, w * 8, rt_ptr::ptr_read_i64(src, l * 8))
+                    l += 1
+                end
+                w += 1
+            end
+            lo += 2 * width
+        end
+        let swap: int = src
+        src = dst
+        dst = swap
+        width *= 2
+    end
+    i = 0
+    while i < n is
+        rt_ptr::ptr_write_i64(out, i * 8, rt_ptr::ptr_read_i64(data, rt_ptr::ptr_read_i64(src, i * 8) * 8))
+        i += 1
+    end
+    i = 0
+    while i < n is
+        rt_ptr::ptr_write_i64(data, i * 8, rt_ptr::ptr_read_i64(out, i * 8))
+        i += 1
+    end
+    free(src)
+    free(dst)
+    free(out)
+end
+
+;; -- std::arena handles: base @0, capacity @8, used @16, kind @24, chain of exhausted blocks @32 ----
+pub fn hsh_arena_used_of(a: int) -> int is
+    if a == 0 is return 0 end
+    return rt_ptr::ptr_read_i64(a, 16)
+end
+
+pub fn hsh_arena_cap_of(a: int) -> int is
+    if a == 0 is return 0 end
+    return rt_ptr::ptr_read_i64(a, 8)
+end
+
+pub fn hsh_arena_rewind_of(a: int, mark: int) is
+    if a == 0 is return end
+    if mark >= 0 && mark <= rt_ptr::ptr_read_i64(a, 8) is rt_ptr::ptr_write_i64(a, 16, mark) end
+end
+
+;; releases the chained blocks, keeps the current one; HSH_MEM_DEBUG poisons what is forgotten
+pub fn hsh_arena_reset(a: int) is
+    if a == 0 is return end
+    let mut b: int = rt_ptr::ptr_read_i64(a, 32)
+    while b != 0 is
+        let next: int = rt_ptr::ptr_read_i64(b, 32)
+        free(rt_ptr::ptr_read_i64(b, 0))
+        free(b)
+        b = next
+    end
+    let base: int = rt_ptr::ptr_read_i64(a, 0)
+    if base != 0 && rt_faults::env_flag("HSH_MEM_DEBUG") != 0 is memset(base, 221, rt_ptr::ptr_read_i64(a, 16)) end
+    rt_ptr::ptr_write_i64(a, 32, 0)
+    rt_ptr::ptr_write_i64(a, 16, 0)
+end
+
+;; -- lenient-mode warnings: one line per distinct (message, note, location) ----
+;; mutex @0 (64 bytes, zero = PTHREAD_MUTEX_INITIALIZER), count @64, 64 key hashes @72
+static RT_WARN: mem[640]
+
+fn hash_more(h0: int, s: string) -> int is
+    let n: int = s.len()
+    let mut h: int = h0
+    let mut i: int = 0
+    while i < n is
+        h = (h * 131 + (byte_at(s, i) & 255)) % 1000000000039
+        i += 1
+    end
+    return (h * 131 + 1) % 1000000000039
+end
+
+pub fn hsh_fault_warn(what: string, note: string, loc: string) is
+    let key: int = hash_more(hash_more(hash_more(7, what), note), loc)
+    pthread_mutex_lock(RT_WARN)
+    let n: int = rt_ptr::ptr_read_i64(RT_WARN, 64)
+    let mut seen: bool = false
+    let mut i: int = 0
+    while i < n is
+        if rt_ptr::ptr_read_i64(RT_WARN, 72 + i * 8) == key is seen = true end
+        i += 1
+    end
+    if !seen && n < 64 is
+        rt_ptr::ptr_write_i64(RT_WARN, 72 + n * 8, key)
+        rt_ptr::ptr_write_i64(RT_WARN, 64, n + 1)
+    end
+    pthread_mutex_unlock(RT_WARN)
+    if !seen is rt_io::eprint_s("warning: " + what + " (" + note + ") (at " + loc + ")\n") end
+end
+
+;; "" when TLS can be used (the client is always present; a missing libssl is reported by the connect call)
+pub fn hsh_tls_status() -> string is return "" end
