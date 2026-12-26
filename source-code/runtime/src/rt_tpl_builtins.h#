@@ -1,5 +1,7 @@
 using: 2027
 mod rt_abi
+mod rt_abi_native
+mod rt_abi_netstate
 mod rt_abi_arrays
 mod rt_abi_indirect
 
@@ -523,4 +525,115 @@ end
 #[lower(cpp, name = "sb_clear", kinds = "any_int")]
 pub fn tpl_sb_clear(b: any) is
     rt_abi::hsh_sb_clear(b)
+end
+
+;; -- builtins whose implementation moved from C++ to H# (rt_abi_native.h#, rt_abi_netstate.h#) --
+#[lower(cpp, name = "string_find")]
+pub fn tpl_string_find(s: string, p: string) -> int is
+    return rt_abi_native::hsh_str_find(s, p)
+end
+
+#[lower(cpp, name = "string_trim_right")]
+pub fn tpl_string_trim_right(s: string) -> string is
+    return rt_abi_native::hsh_str_trim_end(s)
+end
+
+#[lower(cpp, name = "string_trim_start")]
+pub fn tpl_string_trim_start(s: string) -> string is
+    return rt_abi_native::hsh_str_trim_start(s)
+end
+
+#[lower(cpp, name = "to_int_from_hex")]
+pub fn tpl_to_int_from_hex(s: string) -> int is
+    return rt_abi_native::hsh_str_parse_hex(s)
+end
+
+#[lower(cpp, name = "math_clamp")]
+pub fn tpl_math_clamp(v: int, lo: int, hi: int) -> int is
+    return rt_abi_native::hsh_math_clamp(v, lo, hi)
+end
+
+#[lower(cpp, name = "math_fclamp")]
+pub fn tpl_math_fclamp(v: f64, lo: f64, hi: f64) -> f64 is
+    return rt_abi_native::hsh_math_fclamp(v, lo, hi)
+end
+
+#[lower(cpp, name = "math_gcd")]
+pub fn tpl_math_gcd(a: int, b: int) -> int is
+    return rt_abi_native::hsh_math_gcd(a, b)
+end
+
+#[lower(cpp, name = "math_lcm")]
+pub fn tpl_math_lcm(a: int, b: int) -> int is
+    return rt_abi_native::hsh_math_lcm(a, b)
+end
+
+#[lower(cpp, name = "math_ipow")]
+pub fn tpl_math_ipow(b: int, e: int) -> int is
+    return rt_abi_native::hsh_math_ipow(b, e)
+end
+
+#[lower(cpp, name = "__builtin_arena_used_of")]
+pub fn tpl_arena_used_of(a: int) -> int is
+    return rt_abi_native::hsh_arena_used_of(a)
+end
+
+#[lower(cpp, name = "__builtin_arena_cap_of")]
+pub fn tpl_arena_cap_of(a: int) -> int is
+    return rt_abi_native::hsh_arena_cap_of(a)
+end
+
+#[lower(cpp, name = "__builtin_arena_rewind_of")]
+pub fn tpl_arena_rewind_of(a: int, mark: int) is
+    rt_abi_native::hsh_arena_rewind_of(a, mark)
+end
+
+#[lower(cpp, name = "__builtin_arena_reset")]
+pub fn tpl_arena_reset(a: int) is
+    rt_abi_native::hsh_arena_reset(a)
+end
+
+#[lower(cpp, name = "__builtin_http_do")]
+pub fn tpl_http_do(method: string, url: string, headers: string, body: string, timeout_ms: int, max_redirects: int) -> int is
+    return rt_abi_netstate::hsh_http_do(method, url, headers, body, timeout_ms, max_redirects)
+end
+
+#[lower(cpp, name = "__builtin_http_body")]
+pub fn tpl_http_body() -> string is
+    return rt_abi_netstate::hsh_http_last_body()
+end
+
+#[lower(cpp, name = "__builtin_http_resp_headers")]
+pub fn tpl_http_resp_headers() -> string is
+    return rt_abi_netstate::hsh_http_last_headers()
+end
+
+#[lower(cpp, name = "__builtin_tls_status")]
+pub fn tpl_tls_status() -> string is
+    return rt_abi_native::hsh_tls_status()
+end
+
+#[lower(cpp, name = "__builtin_ws_err_set")]
+pub fn tpl_ws_err_set(s: string) is
+    rt_abi_netstate::hsh_ws_err_set(s)
+end
+
+#[lower(cpp, name = "__builtin_ws_err_get")]
+pub fn tpl_ws_err_get() -> string is
+    return rt_abi_netstate::hsh_ws_err_get()
+end
+
+#[lower(cpp, name = "__builtin_http_error")]
+pub fn tpl_http_error() -> string is
+    return rt_abi_netstate::hsh_http_last_error()
+end
+
+#[lower(cpp, name = "__builtin_http_header")]
+pub fn tpl_http_header(name: string) -> string is
+    return rt_abi_netstate::hsh_http_last_header(name)
+end
+
+#[lower(cpp, name = "__builtin_tls_error")]
+pub fn tpl_tls_error() -> string is
+    return rt_abi_netstate::hsh_tls_last_error()
 end
