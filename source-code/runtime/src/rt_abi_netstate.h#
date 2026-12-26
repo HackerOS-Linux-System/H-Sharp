@@ -1,0 +1,218 @@
+using: 2027
+mod rt_ptr
+mod rt_str
+mod rt_http_client
+mod rt_tls
+mod rt_bytebuf
+
+;; rt_abi_netstate - the per-thread "last HTTP response", TLS error and websocket error, and the builtins that read them.
+;; Was C++ (hs::HttpResult, three thread_local std::strings). The block of a thread is freed by a pthread key destructor.
+
+extern static [c] is
+    fn free(p: int) -> int
+    fn strdup(p: int) -> string
+    fn calloc(n: int, size: int) -> int
+    fn pthread_once(ctl: int, f: int) -> int
+    fn pthread_key_create(key: int, destructor: int) -> int
+    fn pthread_getspecific(key: int) -> int
+    fn pthread_setspecific(key: int, val: int) -> int
+end
+
+;; once control @0, pthread_key_t @16
+static NET_KEY: mem[64]
+
+;; block: status @0, error @8, headers @16, body @24, body length @32, websocket error @40, tls error @48
+fn state_free(p: int) -> int is
+    if p == 0 is return 0 end
+    free(rt_ptr::ptr_read_i64(p, 8))
+    free(rt_ptr::ptr_read_i64(p, 16))
+    free(rt_ptr::ptr_read_i64(p, 24))
+    free(rt_ptr::ptr_read_i64(p, 40))
+    free(rt_ptr::ptr_read_i64(p, 48))
+    free(p)
+    return 0
+end
+
+fn key_init() is pthread_key_create(NET_KEY + 16, fn_addr(state_free)) end
+
+fn state() -> int is
+    pthread_once(NET_KEY, fn_addr(key_init))
+    let key: int = rt_ptr::ptr_read_i32(NET_KEY, 16)
+    let mut p: int = pthread_getspecific(key)
+    if p == 0 is
+        p = calloc(1, 64)
+        pthread_setspecific(key, p)
+    end
+    return p
+end
+
+fn text(p: int) -> string is
+    if p == 0 is return "" end
+    return strdup(p)
+end
+
+fn set_text(off: int, s: string) is
+    let st: int = state()
+    free(rt_ptr::ptr_read_i64(st, off))
+    rt_ptr::ptr_write_i64(st, off, rt_str_copy(s))
+end
+
+fn rt_str_copy(s: string) -> int is
+    let n: int = s.len()
+    let p: int = calloc(n + 1, 1)
+    let mut i: int = 0
+    while i < n is
+        rt_ptr::ptr_write_i8(p, i, byte_at(s, i))
+        i += 1
+    end
+    return p
+end
+
+;; runs a request and takes ownership of the strings of the result block; returns the status, 0 when the request failed
+fn perform(method: string, url: string, headers: string, body: string, timeout_ms: int, max_redirects: int) -> int is
+    let r: int = rt_http_client::http_run(method, url, headers, body, timeout_ms, max_redirects)
+    let st: int = state()
+    free(rt_ptr::ptr_read_i64(st, 8))
+    free(rt_ptr::ptr_read_i64(st, 16))
+    free(rt_ptr::ptr_read_i64(st, 24))
+    if r == 0 is
+        rt_ptr::ptr_write_i64(st, 0, 0)
+        rt_ptr::ptr_write_i64(st, 8, rt_str_copy("http client failed"))
+        rt_ptr::ptr_write_i64(st, 16, 0)
+        rt_ptr::ptr_write_i64(st, 24, 0)
+        rt_ptr::ptr_write_i64(st, 32, 0)
+        return 0
+    end
+    let status: int = rt_ptr::ptr_read_i64(r, 0)
+    let err: int = rt_ptr::ptr_read_i64(r, 8)
+    rt_ptr::ptr_write_i64(st, 0, status)
+    rt_ptr::ptr_write_i64(st, 8, err)
+    rt_ptr::ptr_write_i64(st, 16, rt_ptr::ptr_read_i64(r, 16))
+    rt_ptr::ptr_write_i64(st, 24, rt_ptr::ptr_read_i64(r, 24))
+    rt_ptr::ptr_write_i64(st, 32, rt_ptr::ptr_read_i64(r, 32))
+    free(r)
+    if err != 0 && rt_ptr::ptr_read_i8(err, 0) != 0 is return 0 end
+    return status
+end
+
+pub fn hsh_http_do(method: string, url: string, headers: string, body: string, timeout_ms: int, max_redirects: int) -> int is
+    let mut m: string = method
+    if m.len() == 0 is m = "GET" end
+    let mut t: int = timeout_ms
+    if t <= 0 is t = 15000 end
+    return perform(m, url, headers, body, t, max_redirects)
+end
+
+fn failed(st: int) -> bool is
+    let err: int = rt_ptr::ptr_read_i64(st, 8)
+    return err != 0 && rt_ptr::ptr_read_i8(err, 0) != 0
+end
+
+;; the body, or the reason the request failed
+pub fn hsh_http_last_body() -> string is
+    let st: int = state()
+    if failed(st) is return text(rt_ptr::ptr_read_i64(st, 8)) end
+    return text(rt_ptr::ptr_read_i64(st, 24))
+end
+
+pub fn hsh_http_last_headers() -> string is return text(rt_ptr::ptr_read_i64(state(), 16)) end
+
+pub fn hsh_http_last_error() -> string is return text(rt_ptr::ptr_read_i64(state(), 8)) end
+
+;; value of header `name` (case-insensitive), "" when absent
+pub fn hsh_http_last_header(name: string) -> string is
+    let headers: string = hsh_http_last_headers()
+    let lower: string = rt_str::to_lower_h(headers)
+    let needle: string = "\r\n" + rt_str::to_lower_h(name) + ":"
+    let p: int = rt_str::find(lower, needle)
+    if p < 0 is return "" end
+    let n: int = headers.len()
+    let mut s: int = p + needle.len()
+    let mut e: int = s
+    while e + 1 < n && !(byte_at(headers, e) == 13 && byte_at(headers, e + 1) == 10) is e += 1 end
+    if e + 1 >= n is e = n end
+    while s < e && byte_at(headers, s) == 32 is s += 1 end
+    return headers[s..e]
+end
+
+;; POST a byte buffer (gRPC-Web bodies contain NUL bytes, so the pointer is handed over, not a copy of the text up to the first NUL)
+pub fn hsh_http_post_bb(url: string, content_type: string, body: int, timeout_ms: int) -> int is
+    let h: string = "Content-Type: " + content_type + "\nAccept: " + content_type
+    let n: int = rt_bytebuf::bb_len(body)
+    let src: int = rt_bytebuf::bb_data(body)
+    let copy: int = calloc(n + 1, 1)                    ;; the buffer is not NUL-terminated by itself
+    let mut i: int = 0
+    while i < n is
+        rt_ptr::ptr_write_i8(copy, i, rt_ptr::ptr_read_i8(src, i))
+        i += 1
+    end
+    let data: string = text(copy)
+    free(copy)
+    return perform("POST", url, h, data, timeout_ms, 3)
+end
+
+;; appends the raw response body to a byte buffer
+pub fn hsh_http_body_into(out: int) is
+    let st: int = state()
+    let b: int = rt_ptr::ptr_read_i64(st, 24)
+    if b != 0 is rt_bytebuf::bb_append_mem(out, b, rt_ptr::ptr_read_i64(st, 32)) end
+end
+
+;; -- rt_http.h# (https through the same client, no extra headers) ------------
+pub fn https_request(method: string, url: string, body: string) -> int is return hsh_http_do(method, url, "", body, 15000, 5) end
+
+pub fn https_body_ptr() -> int is
+    let st: int = state()
+    if failed(st) is return rt_ptr::ptr_read_i64(st, 8) end
+    return rt_ptr::ptr_read_i64(st, 24)
+end
+
+pub fn https_body_len() -> int is
+    let st: int = state()
+    if failed(st) is return rt_str::strlen(text(rt_ptr::ptr_read_i64(st, 8))) end
+    return rt_ptr::ptr_read_i64(st, 32)
+end
+
+;; -- websocket / TLS errors ---------------------------------------------------
+pub fn hsh_ws_err_set(s: string) is set_text(40, s) end
+pub fn hsh_ws_err_get() -> string is return text(rt_ptr::ptr_read_i64(state(), 40)) end
+pub fn hsh_tls_last_error() -> string is return text(rt_ptr::ptr_read_i64(state(), 48)) end
+
+;; verified TLS client on a connected socket; 0 = failure, hsh_tls_last_error() says why
+pub fn hsh_tls_open(fd: int, host: string) -> int is
+    let eb: int = calloc(512, 1)
+    let s: int = rt_tls::tls_connect(fd, host, eb, 512)
+    if s == 0 is
+        set_text(48, text(eb))
+    else
+        set_text(48, "")
+    end
+    free(eb)
+    return s
+end
+
+pub fn hsh_tls_send_bb(h: int, b: int) -> int is
+    let d: int = rt_bytebuf::bb_data(b)
+    let n: int = rt_bytebuf::bb_len(b)
+    let mut sent: int = 0
+    while sent < n is
+        let w: int = rt_tls::tls_write(h, d + sent, n - sent)
+        if w <= 0 is return -1 end
+        sent += w
+    end
+    return n
+end
+
+pub fn hsh_tls_recv_bb(h: int, b: int, max0: int) -> int is
+    let mut max: int = max0
+    if max > 16384 || max < 0 is max = 16384 end
+    let buf: int = calloc(16384, 1)
+    let n: int = rt_tls::tls_read(h, buf, max)
+    if n > 0 is rt_bytebuf::bb_append_mem(b, buf, n) end
+    free(buf)
+    return n
+end
+
+pub fn hsh_tls_close_h(h: int) is
+    if h != 0 is rt_tls::tls_close(h) end
+end
