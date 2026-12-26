@@ -217,21 +217,6 @@ inline void panic_terminate() {
 }
 inline const bool panic_terminate_installed = (std::set_terminate(panic_terminate), true);
 
-[[noreturn]] inline void die(const char* kind, const char* what, const char* loc) {
-    fprintf(stderr, "%s: %s (at %s)\n", kind, what, loc ? loc : "?");
-    fflush(stdout);
-    exit(1);
-}
-// lenient mode only: one line per distinct (message, location) pair — loops would otherwise flood stderr. Thread-safe: tasks fault concurrently.
-inline void warn(const char* what, const char* loc) {
-    static std::mutex mu; static const char* seen_what[64]; static const char* seen_loc[64]; static int n = 0;
-    {
-        std::lock_guard<std::mutex> g(mu);
-        for (int i = 0; i < n; i++) if (seen_what[i] == what && seen_loc[i] == loc) return;
-        if (n < 64) { seen_what[n] = what; seen_loc[n] = loc; n++; }
-    }
-    fprintf(stderr, "warning: %s (at %s)\n", what, loc ? loc : "?");
-}
 // the fault entry point of the checked operations: `what` names the fault, `lenient_note` says what the lenient mode did about it.
 // Panics (does not return) unless HSH_LENIENT is on, in which case it warns and the caller continues with its fallback value.
 inline void fault(const char* what, const char* lenient_note, const char* loc) {
@@ -239,15 +224,7 @@ inline void fault(const char* what, const char* lenient_note, const char* loc) {
     FaultAction act = lenient() && fault_action(cls) == FA_PANIC && !getenv("HSH_FAULTS") ? FA_WARN : fault_action(cls);
     if (act == FA_PANIC) panic_raise("panic", what, loc);
     if (act == FA_ABORT) { Panic p{ "panic", what, loc ? loc : "", "", cls }; panic_report(p); abort(); }
-    std::string line = std::string(what) + " (" + lenient_note + ")";
-    static std::mutex mu; static std::string seen[64]; static int n = 0;
-    std::string key = line + "@" + (loc ? loc : "?");
-    {
-        std::lock_guard<std::mutex> g(mu);
-        for (int i = 0; i < n; i++) if (seen[i] == key) return;
-        if (n < 64) seen[n++] = key;
-    }
-    fprintf(stderr, "warning: %s (at %s)\n", line.c_str(), loc ? loc : "?");
+    hsh_fault_warn(what, lenient_note, loc ? loc : "?");   // once per distinct site (rt_abi_native.h#)
 }
 
 // ───────────────────────────── core value types ─────────────────────────────
@@ -893,7 +870,7 @@ inline int64_t hs_b_to_int(int64_t d) { return d; }
 inline double  hs_b_to_float(int64_t i) { return (double)i; }
 inline double  hs_b_to_float(double i) { return i; }
 //@gen:tpl_to_hex
-inline int64_t hs_b_to_int_from_hex(Str s) { return (int64_t)strtoll(s.p, nullptr, 16); }
+//@gen:tpl_to_int_from_hex
 
 // math -----------------------------------------------------------------------
 inline double hs_b_sin(double x) { return std::sin(x); }
@@ -917,11 +894,11 @@ inline Str hs_b_string_slice(Str s, int64_t a, int64_t b) { return hs::idx(s, hs
 //@gen:tpl_starts_with
 //@gen:tpl_ends_with
 //@gen:tpl_contains
-inline int64_t hs_b_string_find(Str s, Str p) { const char* r = strstr(s.p, p.p); return r ? (int64_t)(r - s.p) : -1; }
+//@gen:tpl_string_find
 //@gen:tpl_string_rfind
 //@gen:tpl_string_repeat
 //@gen:tpl_string_pad_right
-inline Str hs_b_string_trim_right(Str s) { int64_t n = s.size(); while (n > 0 && isspace((unsigned char)s.p[n - 1])) n--; return Str(hsh_substr(s.p, 0, n)); }
+//@gen:tpl_string_trim_right
 
 // arrays ---------------------------------------------------------------------
 template<class T, class V> inline Arr<T> hs_b_array_push(Arr<T> a, V v) { hs::m_push_impl(a, v); return a; }
@@ -1017,8 +994,8 @@ inline int64_t hs_m_abs(int64_t d) { return d < 0 ? -d : d; }
 //@gen:aliases
 //@gen:tpl_str_join
 //@gen:tpl_env_home
-inline Arr<Str> hs_b_string_chars(Str s) { Arr<Str> r; r.a = hsh_array_new(); for (int64_t i = 0; i < s.size(); i++) r.a = hsh_array_push(r.a, hs::pack(hs::idx(s, i, "chars"))); return r; }
-inline Str hs_b_string_trim_start(Str s) { while (*s.p && isspace((unsigned char)*s.p)) s.p++; return s; }
+inline Arr<Str> hs_b_string_chars(Str s) { return Arr<Str>((HshArray*)(intptr_t)hsh_str_chars(s.p)); }
+//@gen:tpl_string_trim_start
 //@gen:tpl_string_replace
 //@gen:tpl_string_replace_all
 //@gen:tpl_exec_1
@@ -1058,35 +1035,17 @@ template<class T, class F> inline Arr<T> hs_b___builtin_sort_by_key(Arr<T> a, F 
     int64_t n = a.a->len;
     if (n < 2) return a;
     int64_t* keys = (int64_t*)malloc((size_t)n * sizeof(int64_t));
-    int64_t* idx  = (int64_t*)malloc((size_t)n * sizeof(int64_t));
-    int64_t* out  = (int64_t*)malloc((size_t)n * sizeof(int64_t));
-    if (!keys || !idx || !out) { free(keys); free(idx); free(out); return a; }
-    auto looks_ptr = [](int64_t v) { return (uint64_t)v > 0x10000ULL && (uint64_t)v < 0x7ffffffffffeULL; };
-    for (int64_t i = 0; i < n; i++) { keys[i] = hs::pack(f(hs::unpack<T>(a.a->data[i]))); idx[i] = i; }
-    for (int64_t i = 1; i < n; i++) {
-        int64_t cur = idx[i], j = i;
-        while (j > 0) {
-            int64_t k1 = keys[idx[j-1]], k2 = keys[cur];
-            bool gt = (looks_ptr(k1) && looks_ptr(k2)) ? (strcmp((const char*)(uintptr_t)k1, (const char*)(uintptr_t)k2) > 0) : (k1 > k2);
-            if (!gt) break;
-            idx[j] = idx[j-1]; j--;
-        }
-        idx[j] = cur;
-    }
-    for (int64_t i = 0; i < n; i++) out[i] = a.a->data[idx[i]];
-    memcpy(a.a->data, out, (size_t)n * sizeof(int64_t));
-    free(keys); free(idx); free(out);
+    if (!keys) return a;
+    for (int64_t i = 0; i < n; i++) keys[i] = hs::pack(f(hs::unpack<T>(a.a->data[i])));
+    hsh_sort_by_keys((int64_t)(intptr_t)a.a, (int64_t)(intptr_t)keys);   // stable merge sort (rt_abi_native.h#)
+    free(keys);
     return a;
 }
 
 // ── C++-implemented builtins that never had a C symbol ────────────────────────
 //@gen:tpl_string_upper
 //@gen:tpl_string_lower
-inline Bytes hs_b_string_to_bytes(Str s) {
-    Bytes r; r.a = hsh_array_new();
-    for (const unsigned char* c = (const unsigned char*)s.p; *c; ++c) r.a = hsh_array_push(r.a, (int64_t)*c);
-    return r;
-}
+inline Bytes hs_b_string_to_bytes(Str s) { Bytes r; r.a = (HshArray*)(intptr_t)hsh_str_bytes(s.p); return r; }
 template<class T> inline void hs_b_array_remove(Arr<T>& a, int64_t i) { hs_m_remove(a, i); }
 inline void hs_b_assert(bool c, Str msg = Str("assertion failed")) { if (!c) hsh_panic(msg.p); }
 inline double hs_b_math_pi() { return 3.14159265358979323846; }
@@ -1097,11 +1056,11 @@ inline double hs_b_math_fmin(double a, double b) { return a < b ? a : b; }
 inline double hs_b_math_fmax(double a, double b) { return a > b ? a : b; }
 inline int64_t hs_b_min_int(int64_t a, int64_t b) { return a < b ? a : b; }
 inline int64_t hs_b_max_int(int64_t a, int64_t b) { return a > b ? a : b; }
-inline int64_t hs_b_math_clamp(int64_t v, int64_t lo, int64_t hi) { return v < lo ? lo : (v > hi ? hi : v); }
-inline double hs_b_math_fclamp(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
-inline int64_t hs_b_math_gcd(int64_t a, int64_t b) { if (a < 0) a = -a; if (b < 0) b = -b; while (b) { int64_t t = a % b; a = b; b = t; } return a; }
-inline int64_t hs_b_math_lcm(int64_t a, int64_t b) { if (!a || !b) return 0; int64_t g = hs_b_math_gcd(a, b); int64_t r = a / g * b; return r < 0 ? -r : r; }
-inline int64_t hs_b_math_ipow(int64_t b, int64_t e) { int64_t r = 1; if (e < 0) return 0; while (e) { if (e & 1) r *= b; b *= b; e >>= 1; } return r; }
+//@gen:tpl_math_clamp
+//@gen:tpl_math_fclamp
+//@gen:tpl_math_gcd
+//@gen:tpl_math_lcm
+//@gen:tpl_math_ipow
 
 // ── tcp / atomics / base64url / string helpers (C++ implementations; no C symbol existed) ─────────
 #if !defined(_WIN32)
@@ -1253,23 +1212,12 @@ inline int64_t hs_b___builtin_arena_new(int64_t cap, int64_t kind) { return (int
 inline void hs_b___builtin_arena_enter(int64_t a) { if (a) hsh_arena_push_current((HshArena*)(intptr_t)a); }
 inline void hs_b___builtin_arena_leave() { hsh_arena_pop_current(); }
 inline void hs_b___builtin_arena_free(int64_t a) { if (a) hsh_arena_free((HshArena*)(intptr_t)a); }
-inline int64_t hs_b___builtin_arena_used_of(int64_t a) { return a ? ((int64_t*)(intptr_t)a)[2] : 0; }
-inline int64_t hs_b___builtin_arena_cap_of(int64_t a) { return a ? ((int64_t*)(intptr_t)a)[1] : 0; }
-inline void hs_b___builtin_arena_rewind_of(int64_t a, int64_t mark) {
-    if (!a) return;
-    int64_t* w = (int64_t*)(intptr_t)a;
-    if (mark >= 0 && mark <= w[1]) w[2] = mark;
-}
+//@gen:tpl_arena_used_of
+//@gen:tpl_arena_cap_of
+//@gen:tpl_arena_rewind_of
 // forget everything allocated in the arena without returning its memory to the system: the chained blocks of a grown arena are
 // released, the current block is kept and used from the start again
-inline void hs_b___builtin_arena_reset(int64_t a) {
-    if (!a) return;
-    int64_t* w = (int64_t*)(intptr_t)a;
-    int64_t b = w[4];
-    while (b) { int64_t* blk = (int64_t*)(intptr_t)b; int64_t nx = blk[4]; free((void*)(intptr_t)blk[0]); free(blk); b = nx; }
-    if (hs::mem_debug() && w[0]) memset((void*)(intptr_t)w[0], 0xDD, (size_t)w[2]);   // HSH_MEM_DEBUG: poison what the reset forgets
-    w[4] = 0; w[2] = 0;
-}
+//@gen:tpl_arena_reset
 // ── function addresses and indirect calls (what lets the runtime itself be written in H#) ──
 // `fn_addr(f)` is the C-callable address of the named H# function `f` (0 for anything that is not a plain function);
 // `call_ptr0..4(p, a..)` call such an address with 0..4 integer arguments and give back its integer result.
@@ -1379,50 +1327,15 @@ extern "C" __attribute__((used)) inline int64_t hsrt_exe_is_static() {
 #endif
 }
 extern "C" __attribute__((used)) inline int64_t hsrt_is_ip(const char* host) { unsigned char b[16]; return (inet_pton(AF_INET, host, b) == 1 || inet_pton(AF_INET6, host, b) == 1) ? 1 : 0; }
-namespace hs {
-inline std::mutex& tls_mu() { static std::mutex m; return m; }     // (kept for source compatibility; the H# side has its own lock)
-inline bool tls_load(std::string& err) { (void)err; return true; }
-inline void* tls_connect(int fd, const std::string& host, std::string& err) {
-    char eb[512]; eb[0] = 0;
-    int64_t s = hsh_tls_connect(fd, host.c_str(), (int64_t)(intptr_t)eb, (int64_t)sizeof eb);
-    if (!s) err = eb;
-    return (void*)(intptr_t)s;
-}
-inline ssize_t tls_read(void* s, void* b, size_t n) { return (ssize_t)hsh_tls_read((int64_t)(intptr_t)s, (int64_t)(intptr_t)b, (int64_t)n); }
-inline ssize_t tls_write(void* s, const void* b, size_t n) { return (ssize_t)hsh_tls_write((int64_t)(intptr_t)s, (int64_t)(intptr_t)b, (int64_t)n); }
-inline void tls_close(void* s) { hsh_tls_close((int64_t)(intptr_t)s); }
-}
-namespace hs {
-struct HttpResult { int status = 0; std::string body, headers, error; };
-inline HttpResult& http_last() { static thread_local HttpResult r; return r; }   // per thread: tasks issue requests concurrently
-inline std::string lower_s(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
-// The HTTP/1.1 client (http:// and https://, keep-alive pool, chunked bodies, redirects) is written in H#: src/rt_http_client.h# (hsh_http_run).
-// This is only the std::string <-> result-block marshalling for the builtins below.
-inline HttpResult http_run(const std::string& method, std::string url, const std::string& headers, std::string body, int timeout_ms, int max_redirects) {
-    HttpResult r;
-    int64_t* p = hsh_http_run(method.c_str(), url.c_str(), headers.c_str(), body.c_str(), timeout_ms, max_redirects);
-    if (!p) { r.error = "http client failed"; return r; }
-    r.status = (int)p[0];
-    if (p[1]) { r.error = (const char*)(intptr_t)p[1]; free((void*)(intptr_t)p[1]); }
-    if (p[2]) { r.headers = (const char*)(intptr_t)p[2]; free((void*)(intptr_t)p[2]); }
-    if (p[3]) { r.body.assign((const char*)(intptr_t)p[3], (size_t)p[4]); free((void*)(intptr_t)p[3]); }
-    free(p);
-    return r;
-}
-}
 // do(method, url, headers("Name: v\n..."), body, timeout_ms, max_redirects) -> status; 0 = the request itself failed (http_body() = reason)
-inline int64_t hs_b___builtin_http_do(Str method, Str url, Str headers, Str body, int64_t timeout_ms, int64_t max_redirects) {
-    hs::HttpResult r = hs::http_run(method.p[0] ? method.p : "GET", url.p, headers.p, body.p, (int)(timeout_ms > 0 ? timeout_ms : 15000), (int)max_redirects);
-    hs::http_last() = r;
-    return r.error.empty() ? r.status : 0;
-}
-inline Str hs_b___builtin_http_body() { auto& r = hs::http_last(); return Str(r.error.empty() ? r.body : r.error); }
-inline Str hs_b___builtin_http_resp_headers() { return Str(hs::http_last().headers); }
+//@gen:tpl_http_do
+//@gen:tpl_http_body
+//@gen:tpl_http_resp_headers
 // https configuration: extra CA bundle (PEM file), and the explicit dev-only switch that turns verification off
 //@gen:tpl_tls_set_ca
 inline void hs_b___builtin_tls_set_insecure(bool on) { hsh_tls_set_insecure(on ? 1 : 0); }
 // "" when TLS can be used, otherwise why not
-inline Str hs_b___builtin_tls_status() { std::string e; return hs::tls_load(e) ? Str("") : Str(e); }
+//@gen:tpl_tls_status
 #endif
 
 #if !defined(_WIN32)
@@ -1532,43 +1445,22 @@ inline hs::Any hs_b___builtin_conc_chan_value() { return hs::Any((int64_t)hs::co
 #endif
 
 #if !defined(_WIN32)
-// last websocket error (per thread) - std -> websocket
-namespace hs { inline std::string& ws_err() { static thread_local std::string e; return e; } }
-inline void hs_b___builtin_ws_err_set(Str s) { hs::ws_err() = s.p; }
-inline Str hs_b___builtin_ws_err_get() { return Str(hs::ws_err()); }
+// last websocket error (per thread) - std -> websocket; the state is in rt_abi_netstate.h#
+//@gen:tpl_ws_err_set
+//@gen:tpl_ws_err_get
 // HTTP with byte-buffer bodies (std -> grpc: gRPC-Web messages contain NUL bytes): POST `url` with `content_type`; the status (0 + error text
 // via __builtin_http_error) and the response body (appended to `out`) are those of the last request on this thread
-inline int64_t hs_b___builtin_http_post_bb(Str url, Str content_type, Any body, int64_t timeout_ms) {
-    std::string b((const char*)(intptr_t)hsh_bb_data(body.v), (size_t)hsh_bb_len(body.v));
-    hs::HttpResult r = hs::http_run("POST", url.p, std::string("Content-Type: ") + content_type.p + "\nAccept: " + content_type.p, b, (int)timeout_ms, 3);
-    hs::http_last() = r;
-    return r.error.empty() ? (int64_t)r.status : 0;
-}
-inline Str hs_b___builtin_http_error() { return Str(hs::http_last().error); }
-inline void hs_b___builtin_http_body_bb(Any out) { auto& r = hs::http_last(); hsh_bb_append_mem(out.v, (int64_t)(intptr_t)r.body.data(), (int64_t)r.body.size()); }
-inline Str hs_b___builtin_http_header(Str name) {
-    auto& r = hs::http_last(); std::string lh = hs::lower_s(r.headers), n = "\r\n" + hs::lower_s(name.p) + ":";
-    size_t p = lh.find(n); if (p == std::string::npos) return Str("");
-    size_t s = p + n.size(), e = r.headers.find("\r\n", s); std::string v = r.headers.substr(s, e == std::string::npos ? std::string::npos : e - s);
-    while (!v.empty() && v[0] == ' ') v.erase(0, 1); return Str(v);
-}
+inline int64_t hs_b___builtin_http_post_bb(Str url, Str content_type, Any body, int64_t timeout_ms) { return hsh_http_post_bb(url.p, content_type.p, body.v, timeout_ms); }
+//@gen:tpl_http_error
+inline void hs_b___builtin_http_body_bb(Any out) { hsh_http_body_into(out.v); }
+//@gen:tpl_http_header
 // TLS on a connected socket with byte buffers (std -> tls, wss://): the same verified client as the HTTP one (chain + host name checked).
 // A handle is the SSL*; 0 means failure and __builtin_tls_error() says why (per thread).
-namespace hs { inline std::string& tls_err() { static thread_local std::string e; return e; } }
-inline Any hs_b___builtin_tls_open(int64_t fd, Str host) { std::string err; void* s = hs::tls_connect((int)fd, host.p, err); hs::tls_err() = err; return Any((int64_t)(intptr_t)s); }
-inline Str hs_b___builtin_tls_error() { return Str(hs::tls_err()); }
-inline int64_t hs_b___builtin_tls_send(Any h, Any b) {
-    const char* d = (const char*)(intptr_t)hsh_bb_data(b.v); int64_t n = hsh_bb_len(b.v), sent = 0;
-    while (sent < n) { ssize_t w = hs::tls_write((void*)(intptr_t)h.v, d + sent, (size_t)(n - sent)); if (w <= 0) return -1; sent += w; }
-    return n;
-}
-inline int64_t hs_b___builtin_tls_recv(Any h, Any b, int64_t max) {
-    char buf[16384]; if (max > (int64_t)sizeof buf) max = (int64_t)sizeof buf;
-    ssize_t n = hs::tls_read((void*)(intptr_t)h.v, buf, (size_t)max);
-    if (n > 0) hsh_bb_append_mem(b.v, (int64_t)(intptr_t)buf, n);
-    return n;
-}
-inline void hs_b___builtin_tls_close(Any h) { if (h.v) hs::tls_close((void*)(intptr_t)h.v); }
+inline Any hs_b___builtin_tls_open(int64_t fd, Str host) { return Any(hsh_tls_open(fd, host.p)); }
+//@gen:tpl_tls_error
+inline int64_t hs_b___builtin_tls_send(Any h, Any b) { return hsh_tls_send_bb(h.v, b.v); }
+inline int64_t hs_b___builtin_tls_recv(Any h, Any b, int64_t max) { return hsh_tls_recv_bb(h.v, b.v, max); }
+inline void hs_b___builtin_tls_close(Any h) { hsh_tls_close_h(h.v); }
 #endif
 
 // the H# runtime raises panics through this (rt_io::panic_s / assert_s); `used`: reached through an asm-label alias
@@ -1690,18 +1582,6 @@ struct HashSeed {
 };
 }
 extern "C" __attribute__((used)) inline int64_t hsrt_hash_seed(int64_t which) { static const hs::HashSeed s; return (int64_t)(which ? s.k1 : s.k0); }
-
-#if !defined(_WIN32)
-// https for the H# HTTP client (rt_http.h#): the TLS client above (OpenSSL via dlopen, chain + host name always verified) does the
-// request; the result sits in this thread's http_last(). Same behaviour as the `http_do` builtin: 15 s timeouts, 5 redirects.
-extern "C" __attribute__((used)) inline int64_t hsrt_https_request(const char* method, const char* url, const char* body) {
-    hs::HttpResult r = hs::http_run(method && *method ? method : "GET", url ? url : "", "", body ? body : "", 15000, 5);
-    hs::http_last() = r;
-    return r.error.empty() ? (int64_t)r.status : 0;
-}
-extern "C" __attribute__((used)) inline int64_t hsrt_https_body() { auto& r = hs::http_last(); return (int64_t)(intptr_t)(r.error.empty() ? r.body : r.error).c_str(); }
-extern "C" __attribute__((used)) inline int64_t hsrt_https_body_len() { auto& r = hs::http_last(); return (int64_t)(r.error.empty() ? r.body : r.error).size(); }
-#endif
 
 // struct epoll_event differs per architecture (packed 12 bytes on x86_64): rt_aio.h# takes its size / data offset from here.
 // 0 size, 1 offset of the data field, 2 = 1 when epoll exists on this platform.
