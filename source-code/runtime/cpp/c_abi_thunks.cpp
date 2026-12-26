@@ -481,4 +481,36 @@ extern "C" void hsh_panic_guard_leave(void) { f_rt_abi_hsh_panic_guard_leave(); 
 extern "C" int64_t hsh_panic_guard_depth(void) { return (int64_t)f_rt_abi_hsh_panic_guard_depth(); }
 // process-wide argv storage: the generated main() sets _hsh_argc/_hsh_argv, hs::args() reads them
 extern "C" { int _hsh_argc = 0; char **_hsh_argv = 0; }
+extern "C" int64_t hsh_math_gcd(int64_t a0, int64_t a1) { return (int64_t)f_rt_abi_native_hsh_math_gcd((int64_t)a0, (int64_t)a1); }
+extern "C" int64_t hsh_math_lcm(int64_t a0, int64_t a1) { return (int64_t)f_rt_abi_native_hsh_math_lcm((int64_t)a0, (int64_t)a1); }
+extern "C" int64_t hsh_math_ipow(int64_t a0, int64_t a1) { return (int64_t)f_rt_abi_native_hsh_math_ipow((int64_t)a0, (int64_t)a1); }
+extern "C" int64_t hsh_math_clamp(int64_t a0, int64_t a1, int64_t a2) { return (int64_t)f_rt_abi_native_hsh_math_clamp((int64_t)a0, (int64_t)a1, (int64_t)a2); }
+extern "C" double hsh_math_fclamp(double a0, double a1, double a2) { return f_rt_abi_native_hsh_math_fclamp(a0, a1, a2); }
+extern "C" hsh_string hsh_str_trim_start(hsh_string a0) { return (hsh_string)f_rt_abi_native_hsh_str_trim_start(hs::Str(a0)).p; }
+extern "C" hsh_string hsh_str_trim_end(hsh_string a0) { return (hsh_string)f_rt_abi_native_hsh_str_trim_end(hs::Str(a0)).p; }
+extern "C" int64_t hsh_str_find(hsh_string a0, hsh_string a1) { return (int64_t)f_rt_abi_native_hsh_str_find(hs::Str(a0), hs::Str(a1)); }
+extern "C" int64_t hsh_str_parse_hex(hsh_string a0) { return (int64_t)f_rt_abi_native_hsh_str_parse_hex(hs::Str(a0)); }
+extern "C" int64_t hsh_str_chars(hsh_string a0) { return (int64_t)f_rt_abi_native_hsh_str_chars(hs::Str(a0)); }
+extern "C" int64_t hsh_str_bytes(hsh_string a0) { return (int64_t)f_rt_abi_native_hsh_str_bytes(hs::Str(a0)); }
+extern "C" void hsh_sort_by_keys(int64_t a0, int64_t a1) { f_rt_abi_native_hsh_sort_by_keys((int64_t)a0, (int64_t)a1); }
+extern "C" int64_t hsh_arena_used_of(int64_t a0) { return (int64_t)f_rt_abi_native_hsh_arena_used_of((int64_t)a0); }
+extern "C" int64_t hsh_arena_cap_of(int64_t a0) { return (int64_t)f_rt_abi_native_hsh_arena_cap_of((int64_t)a0); }
+extern "C" void hsh_arena_rewind_of(int64_t a0, int64_t a1) { f_rt_abi_native_hsh_arena_rewind_of((int64_t)a0, (int64_t)a1); }
+extern "C" void hsh_arena_reset(int64_t a0) { f_rt_abi_native_hsh_arena_reset((int64_t)a0); }
+extern "C" void hsh_fault_warn(hsh_string a0, hsh_string a1, hsh_string a2) { f_rt_abi_native_hsh_fault_warn(hs::Str(a0), hs::Str(a1), hs::Str(a2)); }
+extern "C" hsh_string hsh_tls_status() { return (hsh_string)f_rt_abi_native_hsh_tls_status().p; }
+extern "C" int64_t hsh_http_do(hsh_string a0, hsh_string a1, hsh_string a2, hsh_string a3, int64_t a4, int64_t a5) { return (int64_t)f_rt_abi_netstate_hsh_http_do(hs::Str(a0), hs::Str(a1), hs::Str(a2), hs::Str(a3), (int64_t)a4, (int64_t)a5); }
+extern "C" hsh_string hsh_http_last_body() { return (hsh_string)f_rt_abi_netstate_hsh_http_last_body().p; }
+extern "C" hsh_string hsh_http_last_headers() { return (hsh_string)f_rt_abi_netstate_hsh_http_last_headers().p; }
+extern "C" hsh_string hsh_http_last_error() { return (hsh_string)f_rt_abi_netstate_hsh_http_last_error().p; }
+extern "C" hsh_string hsh_http_last_header(hsh_string a0) { return (hsh_string)f_rt_abi_netstate_hsh_http_last_header(hs::Str(a0)).p; }
+extern "C" int64_t hsh_http_post_bb(hsh_string a0, hsh_string a1, int64_t a2, int64_t a3) { return (int64_t)f_rt_abi_netstate_hsh_http_post_bb(hs::Str(a0), hs::Str(a1), (int64_t)a2, (int64_t)a3); }
+extern "C" void hsh_http_body_into(int64_t a0) { f_rt_abi_netstate_hsh_http_body_into((int64_t)a0); }
+extern "C" void hsh_ws_err_set(hsh_string a0) { f_rt_abi_netstate_hsh_ws_err_set(hs::Str(a0)); }
+extern "C" hsh_string hsh_ws_err_get() { return (hsh_string)f_rt_abi_netstate_hsh_ws_err_get().p; }
+extern "C" hsh_string hsh_tls_last_error() { return (hsh_string)f_rt_abi_netstate_hsh_tls_last_error().p; }
+extern "C" int64_t hsh_tls_open(int64_t a0, hsh_string a1) { return (int64_t)f_rt_abi_netstate_hsh_tls_open((int64_t)a0, hs::Str(a1)); }
+extern "C" int64_t hsh_tls_send_bb(int64_t a0, int64_t a1) { return (int64_t)f_rt_abi_netstate_hsh_tls_send_bb((int64_t)a0, (int64_t)a1); }
+extern "C" int64_t hsh_tls_recv_bb(int64_t a0, int64_t a1, int64_t a2) { return (int64_t)f_rt_abi_netstate_hsh_tls_recv_bb((int64_t)a0, (int64_t)a1, (int64_t)a2); }
+extern "C" void hsh_tls_close_h(int64_t a0) { f_rt_abi_netstate_hsh_tls_close_h((int64_t)a0); }
 #pragma GCC visibility pop
