@@ -501,6 +501,39 @@ void hsh_panic_report(hsh_string kind, hsh_string cls, hsh_string msg, hsh_strin
 void hsh_panic_guard_enter(void);
 void hsh_panic_guard_leave(void);
 int64_t hsh_panic_guard_depth(void);
+/* builtins implemented in rt_abi_native.h# / rt_abi_netstate.h# */
+int64_t hsh_math_gcd(int64_t, int64_t);
+int64_t hsh_math_lcm(int64_t, int64_t);
+int64_t hsh_math_ipow(int64_t, int64_t);
+int64_t hsh_math_clamp(int64_t, int64_t, int64_t);
+double hsh_math_fclamp(double, double, double);
+hsh_string hsh_str_trim_start(hsh_string);
+hsh_string hsh_str_trim_end(hsh_string);
+int64_t hsh_str_find(hsh_string, hsh_string);
+int64_t hsh_str_parse_hex(hsh_string);
+int64_t hsh_str_chars(hsh_string);
+int64_t hsh_str_bytes(hsh_string);
+void hsh_sort_by_keys(int64_t, int64_t);
+int64_t hsh_arena_used_of(int64_t);
+int64_t hsh_arena_cap_of(int64_t);
+void hsh_arena_rewind_of(int64_t, int64_t);
+void hsh_arena_reset(int64_t);
+void hsh_fault_warn(hsh_string, hsh_string, hsh_string);
+hsh_string hsh_tls_status(void);
+int64_t hsh_http_do(hsh_string, hsh_string, hsh_string, hsh_string, int64_t, int64_t);
+hsh_string hsh_http_last_body(void);
+hsh_string hsh_http_last_headers(void);
+hsh_string hsh_http_last_error(void);
+hsh_string hsh_http_last_header(hsh_string);
+int64_t hsh_http_post_bb(hsh_string, hsh_string, int64_t, int64_t);
+void hsh_http_body_into(int64_t);
+void hsh_ws_err_set(hsh_string);
+hsh_string hsh_ws_err_get(void);
+hsh_string hsh_tls_last_error(void);
+int64_t hsh_tls_open(int64_t, hsh_string);
+int64_t hsh_tls_send_bb(int64_t, int64_t);
+int64_t hsh_tls_recv_bb(int64_t, int64_t, int64_t);
+void hsh_tls_close_h(int64_t);
 #ifdef __cplusplus
 }
 #endif
