@@ -1,0 +1,18 @@
+using: 2027
+;; rt_tpl_num: masks built by shifting past bit 31 (the lowering must keep H#'s 64-bit literals 64-bit)
+
+fn main() is
+    let m1: int = 0 - 1
+    writeln(to_string(__builtin_num_shr_u64(m1, 1)))
+    writeln(to_string(__builtin_num_rotl64(1, 40)))
+    writeln(to_string(__builtin_num_rotr64(m1, 7)))
+    writeln(to_string(__builtin_num_i32(4294967295)))
+    writeln(to_string(__builtin_num_add_overflows(9223372036854775807, 1)))
+    overloads()
+end
+
+;; the int and f64 overloads of min / max / abs
+fn overloads() is
+    writeln(to_string(abs(0 - 5)) + " " + to_string(min(3, 0 - 3)) + " " + to_string(max(3, 0 - 3)))
+    writeln(to_string(min(1.5, 2.5)) + " " + to_string(max(1.5, 2.5)) + " " + to_string(abs(0.0 - 2.5)))
+end
