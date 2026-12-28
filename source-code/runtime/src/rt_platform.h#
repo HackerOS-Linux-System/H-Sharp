@@ -1,0 +1,58 @@
+using: 2027
+;; rt_platform — process facts that used to be C++ in cpp/kernel/hsharp_rt.hpp.in: the seed of the keyed map hash
+;; (was hs::HashSeed with std::random_device) and "is this executable statically linked" (was hsrt_exe_is_static).
+mod rt_ptr
+
+extern static [c] is
+    fn getenv(name: string) -> int
+    fn strtoull(p: int, endp: int, base: int) -> int
+    fn getrandom(buf: int, n: int, flags: int) -> int
+    fn getauxval(t: int) -> int
+    fn pthread_once(ctl: int, f: int) -> int
+    fn clock_gettime(clk: int, ts: int) -> int
+    fn hsrt_has_static_tls() -> int
+end
+
+;; once control @0, k0 @8, k1 @16.  A `static` block, not a hot slot: it must survive fork(), so that a map built before
+;; a fork still finds its keys in the child.
+static SEED: mem[24]
+
+fn seed_init() is
+    let e: int = getenv("HSH_HASH_SEED")
+    if e != 0 && rt_ptr::peek_byte(e) != 0 is
+        ;; deterministic: the same iteration order on every run
+        let v: int = strtoull(e, 0, 0)
+        rt_ptr::ptr_write_i64(SEED, 8, v ^ 8317987319222330741)
+        rt_ptr::ptr_write_i64(SEED, 16, (v * -7046029254386353131) ^ 7237128888997146477)
+        return
+    end
+    if getrandom(SEED + 8, 16, 0) == 16 is return end
+    ;; no entropy source: clock and the (randomised) address of the block
+    clock_gettime(1, SEED + 8)
+    let t: int = rt_ptr::ptr_read_i64(SEED, 8) * 1000000000 + rt_ptr::ptr_read_i64(SEED, 16)
+    rt_ptr::ptr_write_i64(SEED, 8, t ^ SEED)
+    rt_ptr::ptr_write_i64(SEED, 16, t * -7046029254386353131)
+end
+
+;; half 0 or 1 of the 128-bit seed; initialised once, thread-safely
+pub fn hash_seed(which: int) -> int is
+    pthread_once(SEED, fn_addr(seed_init))
+    if which != 0 is return rt_ptr::ptr_read_i64(SEED, 16) end
+    return rt_ptr::ptr_read_i64(SEED, 8)
+end
+
+;; 1 when the executable has no PT_INTERP program header (dlopen() of libssl is unsafe then), 0 otherwise or when
+;; OpenSSL is linked into the binary and nothing is dlopen()ed
+pub fn exe_is_static() -> int is
+    if hsrt_has_static_tls() != 0 is return 0 end
+    let ph: int = getauxval(3)          ;; AT_PHDR
+    let size: int = getauxval(4)        ;; AT_PHENT
+    let n: int = getauxval(5)           ;; AT_PHNUM
+    if ph == 0 is return 0 end
+    let mut i: int = 0
+    while i < n is
+        if rt_ptr::ptr_read_i32(ph + i * size, 0) == 3 is return 0 end        ;; PT_INTERP
+        i += 1
+    end
+    return 1
+end
