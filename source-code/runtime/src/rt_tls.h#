@@ -1,3 +1,5 @@
+mod rt_inet
+mod rt_platform
 mod rt_ptr
 mod rt_state
 mod rt_mem
@@ -12,8 +14,6 @@ extern static [c] is
     fn pthread_once(ctl: int, f: int) -> int
     fn hsrt_dlopen(name: string) -> int
     fn hsrt_dlsym(h: int, name: string) -> int
-    fn hsrt_exe_is_static() -> int
-    fn hsrt_is_ip(host: string) -> int
 end
 
 fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
@@ -79,7 +79,7 @@ fn fnp(s: int, i: int) -> int is return rd(s, 128 + i * 8) end
 ;; loads libssl / libcrypto and resolves the 22 entry points; 1 ok, else a code: 2 static executable, 3 library not found, 4 symbol missing.  Caller holds the lock.
 fn load_locked(s: int) -> int is
     if rd(s, 64) != 0 is return rd(s, 72) end
-    if hsrt_exe_is_static() != 0 is return 2 end                  ;; (not remembered: the message is the same every time)
+    if rt_platform::exe_is_static() != 0 is return 2 end                  ;; (not remembered: the message is the same every time)
     wr(s, 64, 1)
     let mut ssl: int = hsrt_dlopen("libssl.so.3")
     if ssl == 0 is ssl = hsrt_dlopen("libssl.so.1.1") end
@@ -193,7 +193,7 @@ pub fn tls_connect(fd: int, host: string, errbuf: int, cap: int) -> int is
     end
     call_ptr2(fnp(s, 8), ssl, fd)                                               ;; SSL_set_fd
     let hp: int = dup_str(host)
-    let ip: bool = hsrt_is_ip(host) != 0
+    let ip: bool = rt_inet::is_ip(host)
     if !ip is call_ptr4(fnp(s, 9), ssl, 55, 0, hp) end                          ;; SNI: SSL_CTRL_SET_TLSEXT_HOSTNAME
     if insecure == 0 is
         if ip is call_ptr2(fnp(s, 12), call_ptr1(fnp(s, 11), ssl), hp) else call_ptr2(fnp(s, 10), ssl, hp) end
