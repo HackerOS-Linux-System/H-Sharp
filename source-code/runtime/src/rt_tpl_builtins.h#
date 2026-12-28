@@ -637,3 +637,299 @@ end
 pub fn tpl_tls_error() -> string is
     return rt_abi_netstate::hsh_tls_last_error()
 end
+
+#[lower(cpp, name = "__builtin_dns_resolve_all", names = "s")]
+pub fn tpl_dns_resolve_all(s: string) -> string is
+    return rt_abi::hsh_dns_resolve_all(s)
+end
+
+#[lower(cpp, name = "__builtin_dns_reverse", names = "s")]
+pub fn tpl_dns_reverse(s: string) -> string is
+    return rt_abi::hsh_dns_reverse(s)
+end
+
+#[lower(cpp, name = "__builtin_ip_is_v4", names = "s", retkind = "bool")]
+pub fn tpl_ip_is_v4(s: string) -> int is
+    return rt_abi::hsh_ip_is_v4(s)
+end
+
+#[lower(cpp, name = "__builtin_ip_is_v6", names = "s", retkind = "bool")]
+pub fn tpl_ip_is_v6(s: string) -> int is
+    return rt_abi::hsh_ip_is_v6(s)
+end
+
+#[lower(cpp, name = "__builtin_ip_normalize_v6", names = "s")]
+pub fn tpl_ip_normalize_v6(s: string) -> string is
+    return rt_abi::hsh_ip_normalize_v6(s)
+end
+
+;; ── byte buffers, epoll, io_uring, TLS, concurrency and text wrappers that were written by hand in C++ ──
+#[lower(cpp, name = "__builtin_str_is_numeric", names = "s", retkind = "bool")]
+pub fn tpl_w_str_is_numeric(s: string) -> int is
+    return rt_abi::hsh_str_is_numeric(s)
+end
+
+#[lower(cpp, name = "__builtin_bb_new", names = "cap")]
+pub fn tpl_w_bb_new(cap: int) -> any is
+    return rt_abi::hsh_bb_new(cap)
+end
+
+#[lower(cpp, name = "__builtin_bb_free", names = "b", kinds = "any_int")]
+pub fn tpl_w_bb_free(b: any) is
+    rt_abi::hsh_bb_free(b)
+end
+
+#[lower(cpp, name = "__builtin_bb_len", names = "b", kinds = "any_int")]
+pub fn tpl_w_bb_len(b: any) -> int is
+    return rt_abi::hsh_bb_len(b)
+end
+
+#[lower(cpp, name = "__builtin_bb_push", names = "b,v", kinds = "any_int,")]
+pub fn tpl_w_bb_push(b: any, v: int) is
+    rt_abi::hsh_bb_push(b, v)
+end
+
+#[lower(cpp, name = "__builtin_bb_get", names = "b,i", kinds = "any_int,")]
+pub fn tpl_w_bb_get(b: any, i: int) -> int is
+    return rt_abi::hsh_bb_get(b, i)
+end
+
+#[lower(cpp, name = "__builtin_bb_set", names = "b,i,v", kinds = "any_int,,", retkind = "bool")]
+pub fn tpl_w_bb_set(b: any, i: int, v: int) -> int is
+    return rt_abi::hsh_bb_set(b, i, v)
+end
+
+#[lower(cpp, name = "__builtin_bb_append_str", names = "b,s", kinds = "any_int,")]
+pub fn tpl_w_bb_append_str(b: any, s: string) is
+    rt_abi::hsh_bb_append_str(b, s)
+end
+
+#[lower(cpp, name = "__builtin_bb_append", names = "b,src", kinds = "any_int,any_int")]
+pub fn tpl_w_bb_append(b: any, src: any) is
+    rt_abi::hsh_bb_append(b, src)
+end
+
+#[lower(cpp, name = "__builtin_bb_to_str", names = "b", kinds = "any_int")]
+pub fn tpl_w_bb_to_str(b: any) -> string is
+    return rt_abi::hsh_bb_to_str(b)
+end
+
+#[lower(cpp, name = "__builtin_bb_clear", names = "b", kinds = "any_int")]
+pub fn tpl_w_bb_clear(b: any) is
+    rt_abi::hsh_bb_clear(b)
+end
+
+#[lower(cpp, name = "__builtin_bb_slice", names = "b,from,to", kinds = "any_int,,")]
+pub fn tpl_w_bb_slice(b: any, from: int, to: int) -> any is
+    return rt_abi::hsh_bb_slice(b, from, to)
+end
+
+#[lower(cpp, name = "__builtin_bb_drop_front", names = "b,n", kinds = "any_int,")]
+pub fn tpl_w_bb_drop_front(b: any, n: int) is
+    rt_abi::hsh_bb_drop_front(b, n)
+end
+
+#[lower(cpp, name = "__builtin_bb_eq", names = "a,b", kinds = "any_int,any_int", retkind = "bool")]
+pub fn tpl_w_bb_eq(a: any, b: any) -> int is
+    return rt_abi::hsh_bb_eq(a, b)
+end
+
+#[lower(cpp, name = "__builtin_bb_mask", names = "b,off,key", kinds = "any_int,,")]
+pub fn tpl_w_bb_mask(b: any, off: int, key: int) is
+    rt_abi::hsh_bb_mask(b, off, key)
+end
+
+#[lower(cpp, name = "__builtin_bb_random", names = "b,n", kinds = "any_int,")]
+pub fn tpl_w_bb_random(b: any, n: int) is
+    rt_abi::hsh_bb_random(b, n)
+end
+
+#[lower(cpp, name = "__builtin_bb_tcp_send", names = "fd,b", kinds = ",any_int")]
+pub fn tpl_w_bb_tcp_send(fd: int, b: any) -> int is
+    return rt_abi::hsh_bb_tcp_send(fd, b)
+end
+
+#[lower(cpp, name = "__builtin_bb_tcp_recv", names = "fd,b,max", kinds = ",any_int,")]
+pub fn tpl_w_bb_tcp_recv(fd: int, b: any, max: int) -> int is
+    return rt_abi::hsh_bb_tcp_recv(fd, b, max)
+end
+
+#[lower(cpp, name = "__builtin_aio_new", names = "max")]
+pub fn tpl_w_aio_new(max: int) -> any is
+    return rt_abi::hsh_aio_new(max)
+end
+
+#[lower(cpp, name = "__builtin_aio_add", names = "h,a1,a2,a3", kinds = "any_int,,,")]
+pub fn tpl_w_aio_add(h: any, a1: int, a2: int, a3: int) -> int is
+    return rt_abi::hsh_aio_add(h, a1, a2, a3)
+end
+
+#[lower(cpp, name = "__builtin_aio_mod", names = "h,a1,a2,a3", kinds = "any_int,,,")]
+pub fn tpl_w_aio_mod(h: any, a1: int, a2: int, a3: int) -> int is
+    return rt_abi::hsh_aio_mod(h, a1, a2, a3)
+end
+
+#[lower(cpp, name = "__builtin_aio_del", names = "h,a1", kinds = "any_int,")]
+pub fn tpl_w_aio_del(h: any, a1: int) -> int is
+    return rt_abi::hsh_aio_del(h, a1)
+end
+
+#[lower(cpp, name = "__builtin_aio_wait", names = "h,a1", kinds = "any_int,")]
+pub fn tpl_w_aio_wait(h: any, a1: int) -> int is
+    return rt_abi::hsh_aio_wait(h, a1)
+end
+
+#[lower(cpp, name = "__builtin_aio_token", names = "h,a1", kinds = "any_int,")]
+pub fn tpl_w_aio_token(h: any, a1: int) -> int is
+    return rt_abi::hsh_aio_token(h, a1)
+end
+
+#[lower(cpp, name = "__builtin_aio_flags", names = "h,a1", kinds = "any_int,")]
+pub fn tpl_w_aio_flags(h: any, a1: int) -> int is
+    return rt_abi::hsh_aio_flags(h, a1)
+end
+
+#[lower(cpp, name = "__builtin_aio_close", names = "h", kinds = "any_int")]
+pub fn tpl_w_aio_close(h: any) is
+    rt_abi::hsh_aio_close(h)
+end
+
+#[lower(cpp, name = "__builtin_uring_new", names = "entries")]
+pub fn tpl_w_uring_new(entries: int) -> any is
+    return rt_abi::hsh_uring_new(entries)
+end
+
+#[lower(cpp, name = "__builtin_uring_queue", names = "h,a1,a2,a3,a4,a5,a6,a7", kinds = "any_int,,,,,,,")]
+pub fn tpl_w_uring_queue(h: any, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int) -> int is
+    return rt_abi::hsh_uring_queue(h, a1, a2, a3, a4, a5, a6, a7)
+end
+
+#[lower(cpp, name = "__builtin_uring_queued", names = "h", kinds = "any_int")]
+pub fn tpl_w_uring_queued(h: any) -> int is
+    return rt_abi::hsh_uring_queued(h)
+end
+
+#[lower(cpp, name = "__builtin_uring_ctl", names = "h,cmd,a,b,c,d,e", kinds = "any_int,,,,,,")]
+pub fn tpl_w_uring_ctl(h: any, cmd: int, a: int, b: int, c: int, d: int, e: int) -> int is
+    return rt_abi::hsh_uring_ctl(h, cmd, a, b, c, d, e)
+end
+
+#[lower(cpp, name = "__builtin_uring_submit", names = "h,a1", kinds = "any_int,")]
+pub fn tpl_w_uring_submit(h: any, a1: int) -> int is
+    return rt_abi::hsh_uring_submit(h, a1)
+end
+
+#[lower(cpp, name = "__builtin_uring_next", names = "h", kinds = "any_int")]
+pub fn tpl_w_uring_next(h: any) -> int is
+    return rt_abi::hsh_uring_next(h)
+end
+
+#[lower(cpp, name = "__builtin_uring_res", names = "h", kinds = "any_int")]
+pub fn tpl_w_uring_res(h: any) -> int is
+    return rt_abi::hsh_uring_res(h)
+end
+
+#[lower(cpp, name = "__builtin_uring_ud", names = "h", kinds = "any_int")]
+pub fn tpl_w_uring_ud(h: any) -> int is
+    return rt_abi::hsh_uring_ud(h)
+end
+
+#[lower(cpp, name = "__builtin_uring_cflags", names = "h", kinds = "any_int")]
+pub fn tpl_w_uring_cflags(h: any) -> int is
+    return rt_abi::hsh_uring_cflags(h)
+end
+
+#[lower(cpp, name = "__builtin_uring_close", names = "h", kinds = "any_int")]
+pub fn tpl_w_uring_close(h: any) is
+    rt_abi::hsh_uring_close(h)
+end
+
+#[lower(cpp, name = "__builtin_bb_spare", names = "h,a1", kinds = "any_int,")]
+pub fn tpl_w_bb_spare(h: any, a1: int) -> int is
+    return rt_abi::hsh_bb_spare(h, a1)
+end
+
+#[lower(cpp, name = "__builtin_bb_commit", names = "h,a1", kinds = "any_int,")]
+pub fn tpl_w_bb_commit(h: any, a1: int) is
+    rt_abi::hsh_bb_commit(h, a1)
+end
+
+#[lower(cpp, name = "__builtin_bb_data", names = "b", kinds = "any_int")]
+pub fn tpl_w_bb_data(b: any) -> int is
+    return rt_abi::hsh_bb_data(b)
+end
+
+#[lower(cpp, name = "__builtin_conc_group_cancelled", names = "gid", retkind = "bool")]
+pub fn tpl_w_conc_group_cancelled(gid: int) -> int is
+    return rt_abi_indirect::hsh_conc_group_cancelled(gid)
+end
+
+#[lower(cpp, name = "__builtin_conc_sleep", names = "gid,ms", retkind = "bool")]
+pub fn tpl_w_conc_sleep(gid: int, ms: int) -> int is
+    return rt_abi_indirect::hsh_conc_sleep(gid, ms)
+end
+
+#[lower(cpp, name = "__builtin_conc_chan_send", names = "cid,v,gid,timeout_ms", kinds = ",any_int,,")]
+pub fn tpl_w_conc_chan_send(cid: int, v: any, gid: int, timeout_ms: int) -> int is
+    return rt_abi_indirect::hsh_conc_chan_send(cid, v, gid, timeout_ms)
+end
+
+#[lower(cpp, name = "__builtin_http_post_bb", names = "url,content_type,body,timeout_ms", kinds = ",,any_int,")]
+pub fn tpl_w_http_post_bb(url: string, content_type: string, body: any, timeout_ms: int) -> int is
+    return rt_abi_netstate::hsh_http_post_bb(url, content_type, body, timeout_ms)
+end
+
+#[lower(cpp, name = "__builtin_http_body_bb", names = "out", kinds = "any_int")]
+pub fn tpl_w_http_body_bb(out: any) is
+    rt_abi_netstate::hsh_http_body_into(out)
+end
+
+#[lower(cpp, name = "__builtin_tls_open", names = "fd,host")]
+pub fn tpl_w_tls_open(fd: int, host: string) -> any is
+    return rt_abi_netstate::hsh_tls_open(fd, host)
+end
+
+#[lower(cpp, name = "__builtin_tls_send", names = "h,b", kinds = "any_int,any_int")]
+pub fn tpl_w_tls_send(h: any, b: any) -> int is
+    return rt_abi_netstate::hsh_tls_send_bb(h, b)
+end
+
+#[lower(cpp, name = "__builtin_tls_recv", names = "h,b,max", kinds = "any_int,any_int,")]
+pub fn tpl_w_tls_recv(h: any, b: any, max: int) -> int is
+    return rt_abi_netstate::hsh_tls_recv_bb(h, b, max)
+end
+
+#[lower(cpp, name = "__builtin_tls_close", names = "h", kinds = "any_int")]
+pub fn tpl_w_tls_close(h: any) is
+    rt_abi_netstate::hsh_tls_close_h(h)
+end
+
+#[lower(cpp, name = "assert_true", names = "b")]
+pub fn tpl_assert_true(b: bool) is
+    rt_abi::hsh_assert_true(b)
+end
+
+#[lower(cpp, name = "assert_false", names = "b")]
+pub fn tpl_assert_false(b: bool) is
+    rt_abi::hsh_assert_false(b)
+end
+
+#[lower(cpp, name = "assert_approx", names = "a,b,eps")]
+pub fn tpl_assert_approx(a: f64, b: f64, eps: f64) is
+    rt_abi::hsh_assert_approx(a, b, eps)
+end
+
+#[lower(cpp, name = "assert_contains", names = "h,n")]
+pub fn tpl_assert_contains(h: string, n: string) is
+    rt_abi::hsh_assert_contains(h, n)
+end
+
+#[lower(cpp, name = "assert_starts_with", names = "h,n")]
+pub fn tpl_assert_starts_with(h: string, n: string) is
+    rt_abi::hsh_assert_starts_with(h, n)
+end
+
+#[lower(cpp, name = "fail", names = "m")]
+pub fn tpl_fail(m: string) is
+    rt_abi::hsh_tharness_fail(m)
+end
