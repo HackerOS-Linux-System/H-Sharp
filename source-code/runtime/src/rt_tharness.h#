@@ -2,6 +2,7 @@ using: 2027
 mod rt_io
 mod rt_ptr
 mod rt_mem
+mod rt_str
 
 ;; rt_tharness — the counters and report lines of `h# test`, ported from hsharp_rt.hpp (C++: TestState / tfail) to H#.
 ;;
@@ -33,6 +34,29 @@ pub fn mark_failed() is seti(24, 1) end
 pub fn fail(msg: string) is
     seti(24, 1)
     rt_io::eprint_s("    assertion failed in " + rt_mem::text_at(geti(32)) + ": " + msg + "\n")
+end
+
+;; the assertions of `#[test]` functions (the generic ones - assert_eq, assert_nil, ... - are C++ templates)
+pub fn assert_true(b: bool) is
+    if !b is fail("assert_true") end
+end
+
+pub fn assert_false(b: bool) is
+    if b is fail("assert_false") end
+end
+
+;; a NaN difference passes, as it always has: the test is `|a - b| > eps`
+pub fn assert_approx(a: f64, b: f64, eps: f64) is
+    let d: f64 = a - b
+    if d > eps || d < 0.0 - eps is fail("assert_approx") end
+end
+
+pub fn assert_contains(h: string, n: string) is
+    if !rt_str::string_contains(h, n) is fail("assert_contains") end
+end
+
+pub fn assert_starts_with(h: string, n: string) is
+    if !rt_str::string_starts_with(h, n) is fail("assert_starts_with") end
 end
 
 ;; `skip("why")` inside a test: counted, and the reason is reported when there is one
