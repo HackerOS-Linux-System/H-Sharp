@@ -1,0 +1,160 @@
+using: 2027
+;; rt_tpl_num — number builtins written in H# and inlined into the generated header (tools/gen_rt_hpp.h#, `kind = "pure"`).
+;; They were hand-written C++ in cpp/kernel/hsharp_rt.hpp.in.  No call overhead: the body itself becomes the C++ function.
+;;
+;; A pure body may hold only `let x: T = E`, `if C is return E end` and `return E`, where E uses literals, names and
+;; + - * & | ^ << >> comparisons && ||.  H# int wraps on overflow (the backend builds with -fwrapv).  Parenthesise every
+;; mix of operators: the text of E is copied, so it must mean the same in H# and in C++.
+
+#[lower(cpp, name = "__builtin_num_wrapping_add", kind = "pure")]
+pub fn tpl_p_num_wrapping_add(a: int, b: int) -> int is
+    return a + b
+end
+
+#[lower(cpp, name = "__builtin_num_wrapping_sub", kind = "pure")]
+pub fn tpl_p_num_wrapping_sub(a: int, b: int) -> int is
+    return a - b
+end
+
+#[lower(cpp, name = "__builtin_num_wrapping_mul", kind = "pure")]
+pub fn tpl_p_num_wrapping_mul(a: int, b: int) -> int is
+    return a * b
+end
+
+#[lower(cpp, name = "__builtin_num_add_overflows", kind = "pure")]
+pub fn tpl_p_num_add_overflows(a: int, b: int) -> bool is
+    let r: int = a + b
+    return (((a ^ r) & (b ^ r)) < 0)
+end
+
+#[lower(cpp, name = "__builtin_num_sub_overflows", kind = "pure")]
+pub fn tpl_p_num_sub_overflows(a: int, b: int) -> bool is
+    let r: int = a - b
+    return (((a ^ b) & (a ^ r)) < 0)
+end
+
+#[lower(cpp, name = "__builtin_num_u32", kind = "pure")]
+pub fn tpl_p_num_u32(a: int) -> int is
+    return a & 4294967295
+end
+
+#[lower(cpp, name = "__builtin_num_i32", kind = "pure")]
+pub fn tpl_p_num_i32(a: int) -> int is
+    return ((a & 4294967295) ^ 2147483648) - 2147483648
+end
+
+#[lower(cpp, name = "__builtin_num_add_u32", kind = "pure")]
+pub fn tpl_p_num_add_u32(a: int, b: int) -> int is
+    return (a + b) & 4294967295
+end
+
+#[lower(cpp, name = "__builtin_num_sub_u32", kind = "pure")]
+pub fn tpl_p_num_sub_u32(a: int, b: int) -> int is
+    return (a - b) & 4294967295
+end
+
+#[lower(cpp, name = "__builtin_num_mul_u32", kind = "pure")]
+pub fn tpl_p_num_mul_u32(a: int, b: int) -> int is
+    return (a * b) & 4294967295
+end
+
+#[lower(cpp, name = "__builtin_num_shl_u32", kind = "pure")]
+pub fn tpl_p_num_shl_u32(a: int, n: int) -> int is
+    if (n >= 32) || (n < 0) is return 0 end
+    return (a << n) & 4294967295
+end
+
+#[lower(cpp, name = "__builtin_num_shr_u32", kind = "pure")]
+pub fn tpl_p_num_shr_u32(a: int, n: int) -> int is
+    if (n >= 32) || (n < 0) is return 0 end
+    return (a & 4294967295) >> n
+end
+
+#[lower(cpp, name = "__builtin_num_rotl64", kind = "pure")]
+pub fn tpl_p_num_rotl64(a: int, n: int) -> int is
+    let k: int = n & 63
+    if k == 0 is return a end
+    return (a << k) | ((a >> (64 - k)) & ((1 << k) - 1))
+end
+
+#[lower(cpp, name = "__builtin_num_rotr64", kind = "pure")]
+pub fn tpl_p_num_rotr64(a: int, n: int) -> int is
+    let k: int = n & 63
+    if k == 0 is return a end
+    return ((a >> k) & (((1 << (63 - k)) << 1) - 1)) | (a << (64 - k))
+end
+
+#[lower(cpp, name = "__builtin_num_shr_u64", kind = "pure")]
+pub fn tpl_p_num_shr_u64(a: int, n: int) -> int is
+    if (n >= 64) || (n < 0) is return 0 end
+    return (a >> n) & (((1 << (63 - n)) << 1) - 1)
+end
+
+#[lower(cpp, name = "math_pi", kind = "pure")]
+pub fn tpl_p_math_pi() -> f64 is
+    return 3.14159265358979323846
+end
+
+#[lower(cpp, name = "math_e", kind = "pure")]
+pub fn tpl_p_math_e() -> f64 is
+    return 2.71828182845904523536
+end
+
+#[lower(cpp, name = "math_tau", kind = "pure")]
+pub fn tpl_p_math_tau() -> f64 is
+    return 6.28318530717958647692
+end
+
+#[lower(cpp, name = "math_fmin", kind = "pure")]
+pub fn tpl_p_math_fmin(a: f64, b: f64) -> f64 is
+    if a < b is return a end
+    return b
+end
+
+#[lower(cpp, name = "math_fmax", kind = "pure")]
+pub fn tpl_p_math_fmax(a: f64, b: f64) -> f64 is
+    if a > b is return a end
+    return b
+end
+
+#[lower(cpp, name = "min_int", kind = "pure")]
+pub fn tpl_p_min_int(a: int, b: int) -> int is
+    if a < b is return a end
+    return b
+end
+
+#[lower(cpp, name = "max_int", kind = "pure")]
+pub fn tpl_p_max_int(a: int, b: int) -> int is
+    if a > b is return a end
+    return b
+end
+
+#[lower(cpp, name = "abs", kind = "pure")]
+pub fn tpl_p_abs_int(x: int) -> int is
+    if x < 0 is return 0 - x end
+    return x
+end
+
+#[lower(cpp, name = "min", kind = "pure")]
+pub fn tpl_p_min_i(a: int, b: int) -> int is
+    if a < b is return a end
+    return b
+end
+
+#[lower(cpp, name = "max", kind = "pure")]
+pub fn tpl_p_max_i(a: int, b: int) -> int is
+    if a > b is return a end
+    return b
+end
+
+#[lower(cpp, name = "min", kind = "pure")]
+pub fn tpl_p_min_f(a: f64, b: f64) -> f64 is
+    if a < b is return a end
+    return b
+end
+
+#[lower(cpp, name = "max", kind = "pure")]
+pub fn tpl_p_max_f(a: f64, b: f64) -> f64 is
+    if a > b is return a end
+    return b
+end
