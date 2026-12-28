@@ -1,6 +1,7 @@
 mod rt_ptr
 mod rt_bytebuf
 mod rt_mem
+mod rt_inet
 
 extern static [c] is
     fn malloc(n: int) -> int
@@ -9,9 +10,6 @@ extern static [c] is
     fn connect(fd: int, addr: int, len: int) -> int
     fn close(fd: int) -> int
     fn __errno_location() -> int
-    fn hsrt_getaddr(host: string, port: string, tcp: int, out: int, cap: int, fam: int) -> int
-    fn hsrt_set_timeouts(fd: int, ms: int) -> int
-    fn hsrt_ip_str(v6: int, src: int, out: int, cap: int) -> int
 end
 
 fn rd(p: int, off: int) -> int is return rt_ptr::ptr_read_i64(p, off) end
@@ -78,9 +76,7 @@ end
 fn exchange(server: string, q: int, timeout_ms: int, tcp: bool, errmsg: int) -> int is
     let sa: int = malloc(128)
     let famcell: int = malloc(8)
-    let mut t: int = 0
-    if tcp is t = 1 end
-    let salen: int = hsrt_getaddr(server, "53", t, sa, 128, famcell)
+    let salen: int = rt_inet::sockaddr_of(server, "53", tcp, sa, 128, famcell)
     if salen <= 0 is
         free(sa)
         free(famcell)
@@ -97,7 +93,7 @@ fn exchange(server: string, q: int, timeout_ms: int, tcp: bool, errmsg: int) -> 
         wr(errmsg, 0, 2)                               ;; 2: socket() failed
         return 0
     end
-    hsrt_set_timeouts(fd, timeout_ms)
+    rt_inet::set_timeouts(fd, timeout_ms)
     let rc: int = cint(connect(fd, sa, salen))
     free(sa)
     free(famcell)
@@ -171,15 +167,7 @@ fn err_text(code: int) -> string is
 end
 
 fn ip_text(v6: bool, b: int, at: int) -> string is
-    let out: int = malloc(64)
-    let mut f: int = 0
-    if v6 is f = 1 end
-    rt_ptr::ptr_write_i8(out, 0, 0)
-    ;; hsrt_ip_str reads the 4 / 16 address bytes at `src`: point it into the packet
-    hsrt_ip_str(f, rt_bytebuf::bb_data(b) + at, out, 64)
-    let s: string = rt_mem::text_at(out)
-    free(out)
-    return s
+    return rt_inet::ip_text(v6, rt_bytebuf::bb_data(b) + at)        ;; the 4 / 16 address bytes inside the packet
 end
 
 pub fn dns_query(server: string, name0: string, qtype: int, timeout_ms0: int) -> string is
