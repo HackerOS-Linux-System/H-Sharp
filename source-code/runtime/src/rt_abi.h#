@@ -13,6 +13,7 @@ mod rt_pool
 mod rt_aio
 mod rt_uring
 mod rt_dns
+mod rt_inet
 mod rt_tls
 mod rt_bytes
 mod rt_codec
@@ -1383,7 +1384,7 @@ pub fn hsh_tls_set_ca(p0: string) is rt_tls::tls_set_ca(p0) end
 pub fn hsh_tls_set_insecure(p0: int) is rt_tls::tls_set_insecure(p0) end
 
 ;; ── fault policy and diagnostics switches moved from C++ (rt_faults.h#) ──
-pub fn hsh_fault_class(p0: string, p1: string) -> int is return rt_faults::fault_class(p0, p1) end
+pub fn hsh_fault_class_name(p0: string, p1: string) -> string is return rt_faults::class_name(p0, p1) end
 pub fn hsh_fault_action(p0: string) -> int is return rt_faults::fault_action(p0) end
 pub fn hsh_faults_validate() is rt_faults::faults_validate() end
 pub fn hsh_panic_exit_code() -> int is return rt_faults::panic_exit_code() end
@@ -1424,6 +1425,11 @@ pub fn hsh_tharness_begin(p0: string) is rt_tharness::begin(p0) end
 pub fn hsh_tharness_mark_failed() is rt_tharness::mark_failed() end
 pub fn hsh_tharness_fail(p0: string) is rt_tharness::fail(p0) end
 pub fn hsh_tharness_skip(p0: string) is rt_tharness::skip(p0) end
+pub fn hsh_assert_true(p0: bool) is rt_tharness::assert_true(p0) end
+pub fn hsh_assert_false(p0: bool) is rt_tharness::assert_false(p0) end
+pub fn hsh_assert_approx(p0: f64, p1: f64, p2: f64) is rt_tharness::assert_approx(p0, p1, p2) end
+pub fn hsh_assert_contains(p0: string, p1: string) is rt_tharness::assert_contains(p0, p1) end
+pub fn hsh_assert_starts_with(p0: string, p1: string) is rt_tharness::assert_starts_with(p0, p1) end
 pub fn hsh_tharness_end() is rt_tharness::finish() end
 pub fn hsh_tharness_summary() -> int is return rt_tharness::summary() end
 
@@ -1433,3 +1439,16 @@ pub fn hsh_panic_report(p0: string, p1: string, p2: string, p3: string, p4: stri
 pub fn hsh_panic_guard_enter() is rt_panicreport::guard_enter() end
 pub fn hsh_panic_guard_leave() is rt_panicreport::guard_leave() end
 pub fn hsh_panic_guard_depth() -> int is return rt_panicreport::guard_depth() end
+
+;; ── name resolution and address checks moved from C++ (rt_inet.h#) ──
+pub fn hsh_dns_resolve_all(p0: string) -> string is return rt_inet::resolve_all(p0) end
+pub fn hsh_dns_reverse(p0: string) -> string is return rt_inet::reverse(p0) end
+pub fn hsh_ip_is_v4(p0: string) -> int is
+    if rt_inet::is_v4(p0) is return 1 end
+    return 0
+end
+pub fn hsh_ip_is_v6(p0: string) -> int is
+    if rt_inet::is_v6(p0) is return 1 end
+    return 0
+end
+pub fn hsh_ip_normalize_v6(p0: string) -> string is return rt_inet::normalize_v6(p0) end
