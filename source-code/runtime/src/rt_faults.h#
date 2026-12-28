@@ -16,7 +16,7 @@ extern static [c] is
     fn strdup(p: int) -> string
 end
 
-;; class ids; hsharp_rt.hpp maps them to the names div/index/slice/null/empty/nil/oom/mem/assert/panic
+;; class ids; `class_name` gives their names
 ;;   0 panic  1 div  2 index  3 slice  4 null  5 empty  6 nil  7 oom  8 mem  9 assert
 pub fn fault_class(kind: string, m: string) -> int is
     if kind == "assertion failed" is return 9 end
@@ -29,6 +29,21 @@ pub fn fault_class(kind: string, m: string) -> int is
     if rt_str::string_contains(m, "unwrap()") || rt_str::string_contains(m, "arithmetic on nil") is return 6 end
     if rt_str::string_contains(m, "arena") || rt_str::string_contains(m, "reference count") || rt_str::string_contains(m, "rc_") is return 8 end
     return 0
+end
+
+;; the name of the class of a fault, as used by HSH_FAULTS and the panic report
+pub fn class_name(kind: string, m: string) -> string is
+    let id: int = fault_class(kind, m)
+    if id == 1 is return "div" end
+    if id == 2 is return "index" end
+    if id == 3 is return "slice" end
+    if id == 4 is return "null" end
+    if id == 5 is return "empty" end
+    if id == 6 is return "nil" end
+    if id == 7 is return "oom" end
+    if id == 8 is return "mem" end
+    if id == 9 is return "assert" end
+    return "panic"
 end
 
 ;; 0 = panic, 1 = warn, 2 = abort
