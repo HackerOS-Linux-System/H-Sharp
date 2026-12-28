@@ -1,0 +1,150 @@
+using: 2027
+;; rt_inet — name resolution, address checks and socket address helpers, written in H#.
+;;
+;; These were C++ bodies in cpp/kernel/hsharp_rt.hpp.in (`__builtin_dns_resolve_all`, `__builtin_dns_reverse`, `__builtin_ip_*`
+;; and the helpers hsrt_getaddr / hsrt_set_timeouts / hsrt_ip_str / hsrt_is_ip).  The only thing left in C++ is
+;; `hsrt_net_layout`: the constants and struct offsets that differ between platforms (Linux / macOS / Windows):
+;;   0 AF_INET6   1 addrinfo.ai_addr   2 addrinfo.ai_next   3 NI_NAMEREQD   4 sockaddr.sa_family
+;;   5 SOL_SOCKET 6 SO_RCVTIMEO        7 SO_SNDTIMEO        8 sizeof sockaddr_in   9 sizeof sockaddr_in6
+mod rt_ptr
+mod rt_mem
+mod rt_str
+
+extern static [c] is
+    fn calloc(n: int, m: int) -> int
+    fn free(p: int) -> int
+    fn getaddrinfo(host: string, service: int, hints: int, res: int) -> int
+    fn freeaddrinfo(res: int) -> int
+    fn getnameinfo(sa: int, salen: int, host: int, hostlen: int, serv: int, servlen: int, flags: int) -> int
+    fn inet_ntop(af: int, src: int, dst: int, size: int) -> int
+    fn inet_pton(af: int, src: string, dst: int) -> int
+    fn setsockopt(fd: int, level: int, name: int, val: int, len: int) -> int
+    fn hsrt_net_layout(which: int) -> int
+end
+
+fn cint(x: int) -> int is
+    let v: int = x & 4294967295
+    if v >= 2147483648 is return v - 4294967296 end
+    return v
+end
+
+fn af_inet() -> int is return 2 end
+fn af_inet6() -> int is return hsrt_net_layout(0) end
+
+;; true when `s` parses as an address of family `af`; the binary form is written to `out` (16 bytes are enough)
+fn pton(af: int, s: string, out: int) -> bool is
+    return cint(inet_pton(af, s, out)) == 1
+end
+
+;; the text form of the address bytes at `src`, "" on failure
+pub fn ip_text(v6: bool, src: int) -> string is
+    let out: int = calloc(1, 64)
+    defer free(out)
+    let mut af: int = af_inet()
+    if v6 is af = af_inet6() end
+    if inet_ntop(af, src, out, 64) == 0 is return "" end
+    return rt_mem::text_at(out)
+end
+
+pub fn is_v4(s: string) -> bool is
+    let b: int = calloc(1, 16)
+    defer free(b)
+    return pton(af_inet(), s, b)
+end
+
+pub fn is_v6(s: string) -> bool is
+    let b: int = calloc(1, 16)
+    defer free(b)
+    return pton(af_inet6(), s, b)
+end
+
+pub fn is_ip(s: string) -> bool is
+    return is_v4(s) || is_v6(s)
+end
+
+;; canonical text of an IPv6 address, "" when `s` is not one
+pub fn normalize_v6(s: string) -> string is
+    let b: int = calloc(1, 16)
+    defer free(b)
+    if !pton(af_inet6(), s, b) is return "" end
+    return ip_text(true, b)
+end
+
+;; the addrinfo list for host:service (0 = failure); release with freeaddrinfo
+fn lookup(host: string, service: int, socktype: int) -> int is
+    let hints: int = calloc(1, 64)
+    defer free(hints)
+    let resp: int = calloc(1, 8)
+    defer free(resp)
+    rt_ptr::ptr_write_i32(hints, 8, socktype)
+    if cint(getaddrinfo(host, service, hints, resp)) != 0 is return 0 end
+    return rt_ptr::ptr_read_i64(resp, 0)
+end
+
+;; every address of `host`, one per line, without duplicates; "" when it does not resolve
+pub fn resolve_all(host: string) -> string is
+    let res: int = lookup(host, 0, 1)
+    if res == 0 is return "" end
+    defer freeaddrinfo(res)
+    let mut out: string = ""
+    let mut ai: int = res
+    while ai != 0 is
+        let family: int = rt_ptr::ptr_read_i32(ai, 4)
+        let sa: int = rt_ptr::ptr_read_i64(ai, hsrt_net_layout(1))
+        let mut ip: string = ""
+        if family == af_inet() is
+            ip = ip_text(false, sa + 4)
+        elsif family == af_inet6() is
+            ip = ip_text(true, sa + 8)
+        end
+        ;; whole lines are compared: "1.2.3.4" is not a duplicate of "11.2.3.4"
+        if ip != "" && !rt_str::string_contains("\n" + out, "\n" + ip + "\n") is out = out + ip + "\n" end
+        ai = rt_ptr::ptr_read_i64(ai, hsrt_net_layout(2))
+    end
+    return out
+end
+
+;; the host name of an address (PTR), "" when `ip` is not an address or has no name
+pub fn reverse(ip: string) -> string is
+    let sa: int = calloc(1, 128)
+    defer free(sa)
+    let mut family: int = af_inet()
+    let mut size: int = hsrt_net_layout(8)
+    if !pton(family, ip, sa + 4) is
+        family = af_inet6()
+        size = hsrt_net_layout(9)
+        if !pton(family, ip, sa + 8) is return "" end
+    end
+    ;; one byte is right for both layouts: a little-endian 16-bit sa_family (Linux) or an 8-bit one (BSD)
+    rt_ptr::ptr_write_i8(sa, hsrt_net_layout(4), family)
+    let host: int = calloc(1, 1025)
+    defer free(host)
+    if cint(getnameinfo(sa, size, host, 1025, 0, 0, hsrt_net_layout(3))) != 0 is return "" end
+    return rt_mem::text_at(host)
+end
+
+;; writes the first address of server:port into `out` (at most `cap` bytes) and its family (i32) into `fam`; the length, 0 = failure
+pub fn sockaddr_of(host: string, port: string, tcp: bool, out: int, cap: int, fam: int) -> int is
+    let mut socktype: int = 2
+    if tcp is socktype = 1 end
+    let service: int = rt_mem::alloc_string(port)
+    defer free(service)
+    let res: int = lookup(host, service, socktype)
+    if res == 0 is return 0 end
+    defer freeaddrinfo(res)
+    let n: int = rt_ptr::ptr_read_i32(res, 16)
+    if n > cap is return 0 end
+    rt_ptr::ptr_copy(out, rt_ptr::ptr_read_i64(res, hsrt_net_layout(1)), n)
+    rt_ptr::ptr_write_i32(fam, 0, rt_ptr::ptr_read_i32(res, 4))
+    return n
+end
+
+;; receive and send timeout of a socket
+pub fn set_timeouts(fd: int, ms: int) is
+    let tv: int = calloc(1, 16)
+    defer free(tv)
+    rt_ptr::ptr_write_i64(tv, 0, ms / 1000)
+    rt_ptr::ptr_write_i64(tv, 8, (ms % 1000) * 1000)
+    setsockopt(fd, hsrt_net_layout(5), hsrt_net_layout(6), tv, 16)
+    setsockopt(fd, hsrt_net_layout(5), hsrt_net_layout(7), tv, 16)
+end
