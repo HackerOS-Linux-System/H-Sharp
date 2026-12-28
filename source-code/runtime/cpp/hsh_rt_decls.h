@@ -468,7 +468,7 @@ hsh_string hsh_sb_build(int64_t b);
 void hsh_sb_clear(int64_t b);
 int64_t hsh_sb_finish(int64_t b);
 // fault policy and diagnostics switches (src/rt_faults.h#)
-int64_t hsh_fault_class(hsh_string kind, hsh_string msg);
+hsh_string hsh_fault_class_name(hsh_string kind, hsh_string msg);
 int64_t hsh_fault_action(hsh_string cls);
 void hsh_faults_validate(void);
 int64_t hsh_panic_exit_code(void);
@@ -493,6 +493,11 @@ void hsh_tharness_mark_failed(void);
 void hsh_tharness_fail(hsh_string msg);
 void hsh_tharness_skip(hsh_string why);
 void hsh_tharness_end(void);
+void hsh_assert_true(bool);
+void hsh_assert_false(bool);
+void hsh_assert_approx(double, double, double);
+void hsh_assert_contains(hsh_string, hsh_string);
+void hsh_assert_starts_with(hsh_string, hsh_string);
 int64_t hsh_tharness_summary(void);
 // panic report and backtrace text (src/rt_panicreport.h#): `pcs` points at n return addresses
 hsh_string hsh_trace_text(int64_t pcs, int64_t n);
@@ -534,6 +539,11 @@ int64_t hsh_tls_open(int64_t, hsh_string);
 int64_t hsh_tls_send_bb(int64_t, int64_t);
 int64_t hsh_tls_recv_bb(int64_t, int64_t, int64_t);
 void hsh_tls_close_h(int64_t);
+hsh_string hsh_dns_resolve_all(hsh_string);
+hsh_string hsh_dns_reverse(hsh_string);
+int64_t hsh_ip_is_v4(hsh_string);
+int64_t hsh_ip_is_v6(hsh_string);
+hsh_string hsh_ip_normalize_v6(hsh_string);
 #ifdef __cplusplus
 }
 #endif
