@@ -119,12 +119,8 @@ inline bool backtrace_enabled() {
 //   HSH_PANIC_EXIT=<1..255>                     exit code of an unrecovered panic (default 101)
 //   HSH_PANIC_FORMAT=json                       the report is one JSON object on stderr (kind, class, message, location, trace, exit_code)
 // oom is never `warn`: there is no fallback value for memory that does not exist.  -DHSH_STRICT_MEMORY pins every class to panic.
-// the classification (which message belongs to which class) lives in H#: src/rt_faults.h# (`fault_class` returns the index into this table)
-inline const char* fault_class(const std::string& kind, const std::string& m) {
-    static const char* const names[] = { "panic", "div", "index", "slice", "null", "empty", "nil", "oom", "mem", "assert" };
-    int64_t id = hsh_fault_class(kind.c_str(), m.c_str());
-    return names[(id >= 0 && id < 10) ? id : 0];
-}
+// the classification and the class names live in H#: src/rt_faults.h# (`class_name` returns a static string)
+inline const char* fault_class(const std::string& kind, const std::string& m) { return hsh_fault_class_name(kind.c_str(), m.c_str()); }
 enum FaultAction { FA_PANIC = 0, FA_WARN = 1, FA_ABORT = 2 };
 inline FaultAction fault_action(const char* cls) {
 #if defined(HSH_STRICT_MEMORY)
@@ -139,15 +135,9 @@ inline int panic_exit_code() { static const int v = (int)hsh_panic_exit_code(); 
 inline bool mem_debug() { static const bool v = hsh_env_flag("HSH_MEM_DEBUG") != 0; return v; }
 inline bool strict_null() { static const bool v = hsh_env_flag("HSH_STRICT_NULL") != 0; return v; }
 inline bool panic_abort_mode() { static const bool v = hsh_env_is("HSH_PANIC", "abort") != 0; return v; }
-inline bool panic_json() { static const bool v = hsh_env_is("HSH_PANIC_FORMAT", "json") != 0; return v; }
-inline std::string json_esc(const std::string& s) {
-    hsh_string r = hsh_json_escape(s.c_str());   // src/rt_faults.h#
-    std::string o = r ? r : "";
-    if (r) hsh_string_free(r);
-    return o;
-}
 
 struct BtState { void* pcs[48]; int n; };
+#if !defined(__EMSCRIPTEN__)   // Emscripten has no native unwinder (_Unwind_GetIP is undefined at link time)
 inline _Unwind_Reason_Code bt_cb(struct _Unwind_Context* c, void* arg) {
     BtState* s = (BtState*)arg;
     uintptr_t pc = _Unwind_GetIP(c);
@@ -156,6 +146,7 @@ inline _Unwind_Reason_Code bt_cb(struct _Unwind_Context* c, void* arg) {
     s->pcs[s->n++] = (void*)pc;
     return _URC_NO_REASON;
 }
+#endif
 // ── backtrace: what stays in C++ ───────────────────────────────────────────────────────────────────────────────────────────
 // The symbol table reader (src/rt_symtab.h#), the load bias (auxv + ELF program headers, no dl_iterate_phdr), which frames are H# frames, the folding of
 // runtime/libc frames and the text of the trace and of the panic report (src/rt_panicreport.h#) are H#.  C++ keeps the unwinder (`_Unwind_Backtrace` below)
@@ -180,7 +171,9 @@ inline std::string capture_trace() {
     }
 #endif
     BtState s; s.n = 0;
+#if !defined(__EMSCRIPTEN__)
     _Unwind_Backtrace(bt_cb, &s);
+#endif
     hsh_string t = hsh_trace_text((int64_t)(intptr_t)s.pcs, (int64_t)s.n);   // src/rt_panicreport.h#
     std::string out = t ? t : "";
     if (t) hsh_string_free(t);
@@ -881,11 +874,11 @@ inline double hs_b_floor(double x) { return std::floor(x); }
 inline double hs_b_ceil(double x) { return std::ceil(x); }
 inline double hs_b_pow(double a, double b) { return std::pow(a, b); }
 inline double hs_b_abs(double x) { return std::fabs(x); }
-inline int64_t hs_b_abs(int64_t x) { return x < 0 ? -x : x; }
-inline int64_t hs_b_min(int64_t a, int64_t b) { return a < b ? a : b; }
-inline int64_t hs_b_max(int64_t a, int64_t b) { return a > b ? a : b; }
-inline double hs_b_min(double a, double b) { return a < b ? a : b; }
-inline double hs_b_max(double a, double b) { return a > b ? a : b; }
+//@gen:tpl_p_abs_int
+//@gen:tpl_p_min_i
+//@gen:tpl_p_max_i
+//@gen:tpl_p_min_f
+//@gen:tpl_p_max_f
 
 // strings --------------------------------------------------------------------
 inline int64_t hs_b_string_len(Str s) { return s.size(); }
@@ -943,15 +936,15 @@ template<class A, class B> inline void hs_b_assert_eq(const A& a, const B& b) {
 template<class A, class B> inline void hs_b_assert_ne(const A& a, const B& b) {
     if (hs::eq(a, b)) hs::tfail((std::string("assert_ne: both=") + hs::tostr(a).p).c_str());
 }
-inline void hs_b_assert_true(bool b)  { if (!b) hs::tfail("assert_true"); }
-inline void hs_b_assert_false(bool b) { if (b) hs::tfail("assert_false"); }
+//@gen:tpl_assert_true
+//@gen:tpl_assert_false
 template<class T> inline void hs_b_assert_nil(const T& v) { if (!hs::eq(v, hs::nil)) hs::tfail("assert_nil"); }
 template<class T> inline void hs_b_assert_not_nil(const T& v) { if (hs::eq(v, hs::nil)) hs::tfail("assert_not_nil"); }
-inline void hs_b_assert_approx(double a, double b, double eps) { if (std::fabs(a - b) > eps) hs::tfail("assert_approx"); }
-inline void hs_b_assert_contains(Str h, Str n) { if (!hs_b_contains(h, n)) hs::tfail("assert_contains"); }
-inline void hs_b_assert_starts_with(Str h, Str n) { if (!hs_b_starts_with(h, n)) hs::tfail("assert_starts_with"); }
+//@gen:tpl_assert_approx
+//@gen:tpl_assert_contains
+//@gen:tpl_assert_starts_with
 template<class T> inline void hs_b_assert_len(const Arr<T>& a, int64_t n) { if (a.len() != n) hs::tfail("assert_len"); }
-inline void hs_b_fail(Str m) { hs::tfail(m.p); }
+//@gen:tpl_fail
 inline void hs_b_skip(Str why = Str()) { hsh_tharness_skip(why.p ? why.p : ""); }
 
 // ── method-call dispatch (`x.name(args)` → hs_m_name(x, args)) ────────────────
@@ -1048,14 +1041,14 @@ template<class T, class F> inline Arr<T> hs_b___builtin_sort_by_key(Arr<T> a, F 
 inline Bytes hs_b_string_to_bytes(Str s) { Bytes r; r.a = (HshArray*)(intptr_t)hsh_str_bytes(s.p); return r; }
 template<class T> inline void hs_b_array_remove(Arr<T>& a, int64_t i) { hs_m_remove(a, i); }
 inline void hs_b_assert(bool c, Str msg = Str("assertion failed")) { if (!c) hsh_panic(msg.p); }
-inline double hs_b_math_pi() { return 3.14159265358979323846; }
-inline double hs_b_math_e() { return 2.71828182845904523536; }
-inline double hs_b_math_tau() { return 6.28318530717958647692; }
+//@gen:tpl_p_math_pi
+//@gen:tpl_p_math_e
+//@gen:tpl_p_math_tau
 inline double hs_b_math_fabs(double x) { return std::fabs(x); }
-inline double hs_b_math_fmin(double a, double b) { return a < b ? a : b; }
-inline double hs_b_math_fmax(double a, double b) { return a > b ? a : b; }
-inline int64_t hs_b_min_int(int64_t a, int64_t b) { return a < b ? a : b; }
-inline int64_t hs_b_max_int(int64_t a, int64_t b) { return a > b ? a : b; }
+//@gen:tpl_p_math_fmin
+//@gen:tpl_p_math_fmax
+//@gen:tpl_p_min_int
+//@gen:tpl_p_max_int
 //@gen:tpl_math_clamp
 //@gen:tpl_math_fclamp
 //@gen:tpl_math_gcd
@@ -1119,7 +1112,7 @@ extern "C" __attribute__((used)) inline void hsrt_atomic_fence(int64_t o) { __at
 //@gen:tpl_hmac_sha256_b64url
 //@gen:tpl_builtin_str_replace_all
 //@gen:tpl_str_reverse
-inline bool hs_b___builtin_str_is_numeric(Str s) { return hsh_str_is_numeric(s.p) != 0; }
+//@gen:tpl_w_str_is_numeric
 inline Str hs_b___builtin_str_trim_start(Str s) { return hs_b_string_trim_start(s); }
 inline Str hs_b___builtin_str_trim_end(Str s) { return hs_b_string_trim_right(s); }
 
@@ -1138,45 +1131,45 @@ inline int64_t hs_b_byte_at(Str s, int64_t i) { if (i < 0 || i >= s.size()) retu
 //@gen:tpl_sb_build
 //@gen:tpl_sb_clear
 // ── packed byte buffer (rt_bytebuf.h#): handle = `any` ──
-inline Any hs_b___builtin_bb_new(int64_t cap) { return Any(hsh_bb_new(cap)); }
-inline void hs_b___builtin_bb_free(Any b) { hsh_bb_free(b.v); }
-inline int64_t hs_b___builtin_bb_len(Any b) { return hsh_bb_len(b.v); }
-inline void hs_b___builtin_bb_push(Any b, int64_t v) { hsh_bb_push(b.v, v); }
-inline int64_t hs_b___builtin_bb_get(Any b, int64_t i) { return hsh_bb_get(b.v, i); }
-inline bool hs_b___builtin_bb_set(Any b, int64_t i, int64_t v) { return hsh_bb_set(b.v, i, v) != 0; }
-inline void hs_b___builtin_bb_append_str(Any b, Str s) { hsh_bb_append_str(b.v, s.p); }
-inline void hs_b___builtin_bb_append(Any b, Any src) { hsh_bb_append(b.v, src.v); }
-inline Str hs_b___builtin_bb_to_str(Any b) { return Str(hsh_bb_to_str(b.v)); }
-inline void hs_b___builtin_bb_clear(Any b) { hsh_bb_clear(b.v); }
-inline Any hs_b___builtin_bb_slice(Any b, int64_t from, int64_t to) { return Any(hsh_bb_slice(b.v, from, to)); }
-inline void hs_b___builtin_bb_drop_front(Any b, int64_t n) { hsh_bb_drop_front(b.v, n); }
-inline bool hs_b___builtin_bb_eq(Any a, Any b) { return hsh_bb_eq(a.v, b.v) != 0; }
-inline void hs_b___builtin_bb_mask(Any b, int64_t off, int64_t key) { hsh_bb_mask(b.v, off, key); }
-inline void hs_b___builtin_bb_random(Any b, int64_t n) { hsh_bb_random(b.v, n); }
-inline int64_t hs_b___builtin_bb_tcp_send(int64_t fd, Any b) { return hsh_bb_tcp_send(fd, b.v); }
-inline int64_t hs_b___builtin_bb_tcp_recv(int64_t fd, Any b, int64_t max) { return hsh_bb_tcp_recv(fd, b.v, max); }
+//@gen:tpl_w_bb_new
+//@gen:tpl_w_bb_free
+//@gen:tpl_w_bb_len
+//@gen:tpl_w_bb_push
+//@gen:tpl_w_bb_get
+//@gen:tpl_w_bb_set
+//@gen:tpl_w_bb_append_str
+//@gen:tpl_w_bb_append
+//@gen:tpl_w_bb_to_str
+//@gen:tpl_w_bb_clear
+//@gen:tpl_w_bb_slice
+//@gen:tpl_w_bb_drop_front
+//@gen:tpl_w_bb_eq
+//@gen:tpl_w_bb_mask
+//@gen:tpl_w_bb_random
+//@gen:tpl_w_bb_tcp_send
+//@gen:tpl_w_bb_tcp_recv
 //@gen:tpl_pool_stat
-inline Any hs_b___builtin_aio_new(int64_t max) { return Any(hsh_aio_new(max)); }
-inline int64_t hs_b___builtin_aio_add(Any h, int64_t a1, int64_t a2, int64_t a3) { return hsh_aio_add(h.v, a1, a2, a3); }
-inline int64_t hs_b___builtin_aio_mod(Any h, int64_t a1, int64_t a2, int64_t a3) { return hsh_aio_mod(h.v, a1, a2, a3); }
-inline int64_t hs_b___builtin_aio_del(Any h, int64_t a1) { return hsh_aio_del(h.v, a1); }
-inline int64_t hs_b___builtin_aio_wait(Any h, int64_t a1) { return hsh_aio_wait(h.v, a1); }
-inline int64_t hs_b___builtin_aio_token(Any h, int64_t a1) { return hsh_aio_token(h.v, a1); }
-inline int64_t hs_b___builtin_aio_flags(Any h, int64_t a1) { return hsh_aio_flags(h.v, a1); }
-inline void hs_b___builtin_aio_close(Any h) { hsh_aio_close(h.v); }
-inline Any hs_b___builtin_uring_new(int64_t entries) { return Any(hsh_uring_new(entries)); }
-inline int64_t hs_b___builtin_uring_queue(Any h, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6, int64_t a7) { return hsh_uring_queue(h.v, a1, a2, a3, a4, a5, a6, a7); }
-inline int64_t hs_b___builtin_uring_queued(Any h) { return hsh_uring_queued(h.v); }
-inline int64_t hs_b___builtin_uring_ctl(Any h, int64_t cmd, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e) { return hsh_uring_ctl(h.v, cmd, a, b, c, d, e); }
-inline int64_t hs_b___builtin_uring_submit(Any h, int64_t a1) { return hsh_uring_submit(h.v, a1); }
-inline int64_t hs_b___builtin_uring_next(Any h) { return hsh_uring_next(h.v); }
-inline int64_t hs_b___builtin_uring_res(Any h) { return hsh_uring_res(h.v); }
-inline int64_t hs_b___builtin_uring_ud(Any h) { return hsh_uring_ud(h.v); }
-inline int64_t hs_b___builtin_uring_cflags(Any h) { return hsh_uring_cflags(h.v); }
-inline void hs_b___builtin_uring_close(Any h) { hsh_uring_close(h.v); }
-inline int64_t hs_b___builtin_bb_spare(Any h, int64_t a1) { return hsh_bb_spare(h.v, a1); }
-inline void hs_b___builtin_bb_commit(Any h, int64_t a1) { hsh_bb_commit(h.v, a1); }
-inline int64_t hs_b___builtin_bb_data(Any b) { return hsh_bb_data(b.v); }
+//@gen:tpl_w_aio_new
+//@gen:tpl_w_aio_add
+//@gen:tpl_w_aio_mod
+//@gen:tpl_w_aio_del
+//@gen:tpl_w_aio_wait
+//@gen:tpl_w_aio_token
+//@gen:tpl_w_aio_flags
+//@gen:tpl_w_aio_close
+//@gen:tpl_w_uring_new
+//@gen:tpl_w_uring_queue
+//@gen:tpl_w_uring_queued
+//@gen:tpl_w_uring_ctl
+//@gen:tpl_w_uring_submit
+//@gen:tpl_w_uring_next
+//@gen:tpl_w_uring_res
+//@gen:tpl_w_uring_ud
+//@gen:tpl_w_uring_cflags
+//@gen:tpl_w_uring_close
+//@gen:tpl_w_bb_spare
+//@gen:tpl_w_bb_commit
+//@gen:tpl_w_bb_data
 // edition 2027 (std -> panic): run a closure and turn a panic raised inside it into an `err` value; the stack unwinds up to this call
 template<class F> inline Str hs_b___builtin_recover(F f) {
     try { hs::PanicGuard guard; f(); }
@@ -1312,21 +1305,7 @@ extern "C" void* hsh_static_tls_sym(const char* name) __attribute__((weak));
 extern "C" __attribute__((used)) inline int64_t hsrt_dlopen(const char* name) { if (hsh_static_tls_sym) return 1; return (int64_t)(intptr_t)dlopen(name, RTLD_NOW | RTLD_GLOBAL); }
 extern "C" __attribute__((used)) inline int64_t hsrt_dlsym(int64_t h, const char* name) { if (hsh_static_tls_sym) return (int64_t)(intptr_t)hsh_static_tls_sym(name); return (int64_t)(intptr_t)dlsym((void*)(intptr_t)h, name); }
 // a statically linked executable cannot dlopen libssl safely (a second copy of libc gets loaded next to the static one)
-extern "C" __attribute__((used)) inline int64_t hsrt_exe_is_static() {
-    if (hsh_static_tls_sym) return 0;      // OpenSSL is inside the binary: nothing is dlopen()ed
-#if defined(__linux__)
-    static const bool v = [] {
-        const ElfW(Phdr)* ph = (const ElfW(Phdr)*)getauxval(AT_PHDR); unsigned long n = getauxval(AT_PHNUM);
-        if (!ph) return false;
-        for (unsigned long i = 0; i < n; i++) if (ph[i].p_type == PT_INTERP) return false;
-        return true;
-    }();
-    return v ? 1 : 0;
-#else
-    return 0;
-#endif
-}
-extern "C" __attribute__((used)) inline int64_t hsrt_is_ip(const char* host) { unsigned char b[16]; return (inet_pton(AF_INET, host, b) == 1 || inet_pton(AF_INET6, host, b) == 1) ? 1 : 0; }
+extern "C" __attribute__((used)) inline int64_t hsrt_has_static_tls() { return hsh_static_tls_sym ? 1 : 0; }
 // do(method, url, headers("Name: v\n..."), body, timeout_ms, max_redirects) -> status; 0 = the request itself failed (http_body() = reason)
 //@gen:tpl_http_do
 //@gen:tpl_http_body
@@ -1343,55 +1322,34 @@ inline void hs_b___builtin_tls_set_insecure(bool on) { hsh_tls_set_insecure(on ?
 // query(server, name, qtype, timeout_ms) -> "TYPE\tvalue\n..." ; a leading "!" means failure ("!NXDOMAIN", "!timeout", ...)
 //@gen:tpl_dns_query
 //@gen:tpl_dns_system_server
-// getaddrinfo, no shell: one address per line
-inline Str hs_b___builtin_dns_resolve_all(Str host) {
-    struct addrinfo hints; memset(&hints, 0, sizeof hints); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = nullptr; std::string out;
-    if (getaddrinfo(host.p, nullptr, &hints, &res) != 0) return Str("");
-    for (struct addrinfo* r = res; r; r = r->ai_next) {
-        char ip[INET6_ADDRSTRLEN] = "";
-        if (r->ai_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in*)r->ai_addr)->sin_addr, ip, sizeof ip);
-        else if (r->ai_family == AF_INET6) inet_ntop(AF_INET6, &((struct sockaddr_in6*)r->ai_addr)->sin6_addr, ip, sizeof ip);
-        else continue;
-        std::string s = ip; if (out.find(s + "\n") == std::string::npos) out += s + "\n";
-    }
-    freeaddrinfo(res); return Str(out);
-}
-inline Str hs_b___builtin_dns_reverse(Str ip) {
-    struct sockaddr_storage ss; memset(&ss, 0, sizeof ss); socklen_t sl;
-    if (inet_pton(AF_INET, ip.p, &((struct sockaddr_in*)&ss)->sin_addr) == 1) { ss.ss_family = AF_INET; sl = sizeof(struct sockaddr_in); }
-    else if (inet_pton(AF_INET6, ip.p, &((struct sockaddr_in6*)&ss)->sin6_addr) == 1) { ss.ss_family = AF_INET6; sl = sizeof(struct sockaddr_in6); }
-    else return Str("");
-    char host[NI_MAXHOST]; if (getnameinfo((struct sockaddr*)&ss, sl, host, sizeof host, nullptr, 0, NI_NAMEREQD) != 0) return Str("");
-    return Str(std::string(host));
-}
-// inet_pton based address validation / canonical form
-inline bool hs_b___builtin_ip_is_v4(Str s) { unsigned char b[4]; return inet_pton(AF_INET, s.p, b) == 1; }
-inline bool hs_b___builtin_ip_is_v6(Str s) { unsigned char b[16]; return inet_pton(AF_INET6, s.p, b) == 1; }
-inline Str hs_b___builtin_ip_normalize_v6(Str s) { unsigned char b[16]; if (inet_pton(AF_INET6, s.p, b) != 1) return Str(""); char o[INET6_ADDRSTRLEN]; inet_ntop(AF_INET6, b, o, sizeof o); return Str(std::string(o)); }
+//@gen:tpl_dns_resolve_all
+//@gen:tpl_dns_reverse
+//@gen:tpl_ip_is_v4
+//@gen:tpl_ip_is_v6
+//@gen:tpl_ip_normalize_v6
 #endif
 
 //@gen:tpl_uuid_v5
 
 // ── wrapping / checked integer arithmetic (std -> num) ──────────────────────────────────────────────────────────────
-inline int64_t hs_b___builtin_num_wrapping_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
-inline int64_t hs_b___builtin_num_wrapping_sub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
-inline int64_t hs_b___builtin_num_wrapping_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
-inline bool hs_b___builtin_num_add_overflows(int64_t a, int64_t b) { int64_t r; return __builtin_add_overflow(a, b, &r); }
-inline bool hs_b___builtin_num_sub_overflows(int64_t a, int64_t b) { int64_t r; return __builtin_sub_overflow(a, b, &r); }
+//@gen:tpl_p_num_wrapping_add
+//@gen:tpl_p_num_wrapping_sub
+//@gen:tpl_p_num_wrapping_mul
+//@gen:tpl_p_num_add_overflows
+//@gen:tpl_p_num_sub_overflows
 inline bool hs_b___builtin_num_mul_overflows(int64_t a, int64_t b) { int64_t r; return __builtin_mul_overflow(a, b, &r); }
-inline int64_t hs_b___builtin_num_u32(int64_t a) { return (int64_t)(uint32_t)(uint64_t)a; }
-inline int64_t hs_b___builtin_num_i32(int64_t a) { return (int64_t)(int32_t)(uint32_t)(uint64_t)a; }
-inline int64_t hs_b___builtin_num_add_u32(int64_t a, int64_t b) { return (int64_t)(uint32_t)((uint32_t)a + (uint32_t)b); }
-inline int64_t hs_b___builtin_num_sub_u32(int64_t a, int64_t b) { return (int64_t)(uint32_t)((uint32_t)a - (uint32_t)b); }
-inline int64_t hs_b___builtin_num_mul_u32(int64_t a, int64_t b) { return (int64_t)(uint32_t)((uint32_t)a * (uint32_t)b); }
-inline int64_t hs_b___builtin_num_shl_u32(int64_t a, int64_t n) { return n >= 32 || n < 0 ? 0 : (int64_t)(uint32_t)((uint32_t)a << n); }
-inline int64_t hs_b___builtin_num_shr_u32(int64_t a, int64_t n) { return n >= 32 || n < 0 ? 0 : (int64_t)((uint32_t)a >> n); }
+//@gen:tpl_p_num_u32
+//@gen:tpl_p_num_i32
+//@gen:tpl_p_num_add_u32
+//@gen:tpl_p_num_sub_u32
+//@gen:tpl_p_num_mul_u32
+//@gen:tpl_p_num_shl_u32
+//@gen:tpl_p_num_shr_u32
 inline int64_t hs_b___builtin_num_rotl32(int64_t a, int64_t n) { uint32_t x = (uint32_t)a; n &= 31; return (int64_t)(uint32_t)(n ? (x << n) | (x >> (32 - n)) : x); }
 inline int64_t hs_b___builtin_num_rotr32(int64_t a, int64_t n) { uint32_t x = (uint32_t)a; n &= 31; return (int64_t)(uint32_t)(n ? (x >> n) | (x << (32 - n)) : x); }
-inline int64_t hs_b___builtin_num_rotl64(int64_t a, int64_t n) { uint64_t x = (uint64_t)a; n &= 63; return (int64_t)(n ? (x << n) | (x >> (64 - n)) : x); }
-inline int64_t hs_b___builtin_num_rotr64(int64_t a, int64_t n) { uint64_t x = (uint64_t)a; n &= 63; return (int64_t)(n ? (x >> n) | (x << (64 - n)) : x); }
-inline int64_t hs_b___builtin_num_shr_u64(int64_t a, int64_t n) { return n >= 64 || n < 0 ? 0 : (int64_t)((uint64_t)a >> n); }
+//@gen:tpl_p_num_rotl64
+//@gen:tpl_p_num_rotr64
+//@gen:tpl_p_num_shr_u64
 inline int64_t hs_b___builtin_num_div_u64(int64_t a, int64_t b) { return b == 0 ? 0 : (int64_t)((uint64_t)a / (uint64_t)b); }
 inline int64_t hs_b___builtin_num_rem_u64(int64_t a, int64_t b) { return b == 0 ? 0 : (int64_t)((uint64_t)a % (uint64_t)b); }
 inline int64_t hs_b___builtin_num_popcount(int64_t a) { return (int64_t)__builtin_popcountll((unsigned long long)a); }
@@ -1426,15 +1384,15 @@ template<class F> inline void hs_b___builtin_conc_group_spawn(int64_t gid, F f) 
     if (!hsh_conc_group_spawn(gid, (void*)(intptr_t)&hs::conc_task_thunk, (void*)t)) delete t;
 }
 //@gen:tpl_conc_group_cancel
-inline bool hs_b___builtin_conc_group_cancelled(int64_t gid) { return hsh_conc_group_cancelled(gid) != 0; }
+//@gen:tpl_w_conc_group_cancelled
 //@gen:tpl_conc_group_error
 // 1 = every task finished, 0 = timed out (group cancelled, tasks stopped), -3 = timed out and a task ignored the cancellation
 //@gen:tpl_conc_group_join
 // sleeps `ms`; returns false when the group (or an ancestor) was cancelled first. gid 0 = not cancellable
-inline bool hs_b___builtin_conc_sleep(int64_t gid, int64_t ms) { return hsh_conc_sleep(gid, ms) != 0; }
+//@gen:tpl_w_conc_sleep
 //@gen:tpl_conc_chan_new
 // 1 = sent, 0 = timeout, -1 = closed, -2 = cancelled. cap 0 is a rendezvous: returns once a receiver took the value.
-inline int64_t hs_b___builtin_conc_chan_send(int64_t cid, hs::Any v, int64_t gid, int64_t timeout_ms) { return hsh_conc_chan_send(cid, v.v, gid, timeout_ms); }
+//@gen:tpl_w_conc_chan_send
 // 1 = value in conc_chan_value(), 0 = timeout, -1 = closed and drained, -2 = cancelled
 inline int64_t hs_b___builtin_conc_chan_recv(int64_t cid, int64_t gid, int64_t timeout_ms) { return hsh_conc_chan_recv(cid, gid, timeout_ms, &hs::conc_last()); }
 inline hs::Any hs_b___builtin_conc_chan_value() { return hs::Any((int64_t)hs::conc_last()); }
@@ -1450,17 +1408,17 @@ inline hs::Any hs_b___builtin_conc_chan_value() { return hs::Any((int64_t)hs::co
 //@gen:tpl_ws_err_get
 // HTTP with byte-buffer bodies (std -> grpc: gRPC-Web messages contain NUL bytes): POST `url` with `content_type`; the status (0 + error text
 // via __builtin_http_error) and the response body (appended to `out`) are those of the last request on this thread
-inline int64_t hs_b___builtin_http_post_bb(Str url, Str content_type, Any body, int64_t timeout_ms) { return hsh_http_post_bb(url.p, content_type.p, body.v, timeout_ms); }
+//@gen:tpl_w_http_post_bb
 //@gen:tpl_http_error
-inline void hs_b___builtin_http_body_bb(Any out) { hsh_http_body_into(out.v); }
+//@gen:tpl_w_http_body_bb
 //@gen:tpl_http_header
 // TLS on a connected socket with byte buffers (std -> tls, wss://): the same verified client as the HTTP one (chain + host name checked).
 // A handle is the SSL*; 0 means failure and __builtin_tls_error() says why (per thread).
-inline Any hs_b___builtin_tls_open(int64_t fd, Str host) { return Any(hsh_tls_open(fd, host.p)); }
+//@gen:tpl_w_tls_open
 //@gen:tpl_tls_error
-inline int64_t hs_b___builtin_tls_send(Any h, Any b) { return hsh_tls_send_bb(h.v, b.v); }
-inline int64_t hs_b___builtin_tls_recv(Any h, Any b, int64_t max) { return hsh_tls_recv_bb(h.v, b.v, max); }
-inline void hs_b___builtin_tls_close(Any h) { hsh_tls_close_h(h.v); }
+//@gen:tpl_w_tls_send
+//@gen:tpl_w_tls_recv
+//@gen:tpl_w_tls_close
 #endif
 
 // the H# runtime raises panics through this (rt_io::panic_s / assert_s); `used`: reached through an asm-label alias
@@ -1566,22 +1524,6 @@ extern "C" __attribute__((used)) inline int64_t hsrt_task_layout(int64_t which) 
 }
 #endif
 
-// Per-process seed of the hash map's keyed hash (rt_mem.h#, map_hash). Random unless HSH_HASH_SEED=<n> is set (then deterministic: the same
-// iteration order on every run). A C++ function-local static: initialised once and thread-safely, and - unlike the runtime's hot slots,
-// which a fork zeroes - it survives fork(), so a map built before a fork still finds its keys in the child.
-#include <random>
-namespace hs {
-struct HashSeed {
-    uint64_t k0, k1;
-    HashSeed() {
-        const char* e = getenv("HSH_HASH_SEED");
-        if (e && *e) { uint64_t v = strtoull(e, nullptr, 0); k0 = v ^ 0x736f6d6570736575ULL; k1 = (v * 0x9E3779B97F4A7C15ULL) ^ 0x646f72616e646f6dULL; return; }
-        try { std::random_device rd; k0 = ((uint64_t)rd() << 32) ^ rd(); k1 = ((uint64_t)rd() << 32) ^ rd(); }
-        catch (...) { uint64_t t = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count(); k0 = t ^ (uint64_t)(uintptr_t)this; k1 = t * 0x9E3779B97F4A7C15ULL; }
-    }
-};
-}
-extern "C" __attribute__((used)) inline int64_t hsrt_hash_seed(int64_t which) { static const hs::HashSeed s; return (int64_t)(which ? s.k1 : s.k0); }
 
 // struct epoll_event differs per architecture (packed 12 bytes on x86_64): rt_aio.h# takes its size / data offset from here.
 // 0 size, 1 offset of the data field, 2 = 1 when epoll exists on this platform.
@@ -1638,22 +1580,20 @@ extern "C" __attribute__((used)) inline int64_t hsrt_uring_layout(int64_t) { ret
 #endif
 
 #if !defined(_WIN32)
-// what the H# DNS client (rt_dns.h#) cannot know: the platform's sockaddr / timeval layouts and inet_ntop.
-// hsrt_getaddr: resolve host:port to a sockaddr written at `out` (<= cap bytes); returns its length (0 = failure) and stores the address family at *fam.
-extern "C" __attribute__((used)) inline int64_t hsrt_getaddr(const char* host, const char* port, int64_t tcp, int64_t out, int64_t cap, int64_t fam) {
-    struct addrinfo hints; memset(&hints, 0, sizeof hints); hints.ai_family = AF_UNSPEC; hints.ai_socktype = tcp ? SOCK_STREAM : SOCK_DGRAM;
-    struct addrinfo* res = nullptr;
-    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) return 0;
-    int64_t n = (int64_t)res->ai_addrlen; if (n > cap) { freeaddrinfo(res); return 0; }
-    memcpy((void*)(intptr_t)out, res->ai_addr, (size_t)n); *(int*)(intptr_t)fam = res->ai_family;
-    freeaddrinfo(res); return n;
-}
-extern "C" __attribute__((used)) inline int64_t hsrt_set_timeouts(int64_t fd, int64_t ms) {
-    struct timeval tv; tv.tv_sec = ms / 1000; tv.tv_usec = (ms % 1000) * 1000;
-    setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv); return 0;
-}
-// the text form of the 4 (v6 = 0) or 16 (v6 = 1) address bytes at `src`, written to `out`
-extern "C" __attribute__((used)) inline int64_t hsrt_ip_str(int64_t v6, int64_t src, int64_t out, int64_t cap) {
-    return inet_ntop(v6 ? AF_INET6 : AF_INET, (const void*)(intptr_t)src, (char*)(intptr_t)out, (socklen_t)cap) ? 1 : 0;
+// what H# cannot spell (src/rt_inet.h#): platform constants and struct offsets of the socket API
+extern "C" __attribute__((used)) inline int64_t hsrt_net_layout(int64_t which) {
+    switch (which) {
+        case 0: return AF_INET6;
+        case 1: return (int64_t)offsetof(struct addrinfo, ai_addr);
+        case 2: return (int64_t)offsetof(struct addrinfo, ai_next);
+        case 3: return NI_NAMEREQD;
+        case 4: return (int64_t)offsetof(struct sockaddr, sa_family);
+        case 5: return SOL_SOCKET;
+        case 6: return SO_RCVTIMEO;
+        case 7: return SO_SNDTIMEO;
+        case 8: return (int64_t)sizeof(struct sockaddr_in);
+        case 9: return (int64_t)sizeof(struct sockaddr_in6);
+        default: return 0;
+    }
 }
 #endif
