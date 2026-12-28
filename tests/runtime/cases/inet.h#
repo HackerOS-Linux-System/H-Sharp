@@ -1,0 +1,18 @@
+using: 2027
+;; rt_inet: address checks, canonical IPv6, name resolution (needs no network: only literals and localhost)
+
+fn main() is
+    writeln(to_string(__builtin_ip_is_v4("127.0.0.1")))
+    writeln(to_string(__builtin_ip_is_v4("256.0.0.1")))
+    writeln(to_string(__builtin_ip_is_v4("::1")))
+    writeln(to_string(__builtin_ip_is_v6("::1")))
+    writeln(to_string(__builtin_ip_is_v6("1.2.3.4")))
+    writeln(__builtin_ip_normalize_v6("2001:0db8:0000:0000:0000:0000:0000:0001"))
+    writeln("[" + __builtin_ip_normalize_v6("nope") + "]")
+    writeln("[" + __builtin_dns_resolve_all("10.1.2.3") + "]")
+    writeln(to_string(__builtin_dns_resolve_all("localhost") != ""))
+    writeln(to_string(__builtin_dns_reverse("127.0.0.1") != ""))
+    writeln("[" + __builtin_dns_reverse("not-an-ip") + "]")
+    ;; the DNS client (same module supplies its socket address and timeouts): nobody listens on the discard address
+    writeln(to_string(__builtin_dns_query("127.0.0.1", "example.com", 1, 300) != ""))
+end
