@@ -1,19 +1,18 @@
 #!/usr/bin/hl
-/// Ustawianie środowiska Rusta (rustup + wasm target)
-using <gen 2>
+\\\ Ustawianie środowiska Rusta (rustup + wasm target)
 
 ~> ==> Ustawianie ścieżek dla Rusta...
 
-;; Załaduj cargo env jeśli istnieje
+\\ Załaduj cargo env jeśli istnieje
 > test -f /home/mkaczmarzyk/.cargo/env
 ? ok
     > . /home/mkaczmarzyk/.cargo/env
 done
 
-;; Dodaj cargo do PATH
+\\ Dodaj cargo do PATH
 => PATH = /home/mkaczmarzyk/.cargo/bin:$PATH
 
-;; Sprawdź czy rustup jest dostępny
+\\ Sprawdź czy rustup jest dostępny
 ::which rustup
 ? err
     ~> BŁĄD: Narzędzie rustup nadal nie jest dostępne w PATH.
