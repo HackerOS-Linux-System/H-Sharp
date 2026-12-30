@@ -1,17 +1,16 @@
 #!/usr/bin/hl
-/// Generowanie IR z kompilacji H#
-using <gen 2>
+\\\ Generowanie IR z kompilacji H#
 
 % OUTPUT_FILE: str = ir_output.txt
 
-;; Wyczyść plik wyjściowy
+\\ Wyczyść plik wyjściowy
 > : > @OUTPUT_FILE
 
-;; Nagłówek + kompilacja bytes_final
+\\ Nagłówek + kompilacja bytes_final
 > printf '%s\n' "=== Kompilacja: bytes_final ===" >> @OUTPUT_FILE
 > ./target/release/hsharp compile bytes-and-hacker/bytes_final/src/main.h# --emit-ir >> @OUTPUT_FILE 2>&1
 
-;; Nagłówek + kompilacja hacker_hsharp
+\\ Nagłówek + kompilacja hacker_hsharp
 > printf '\n\n%s\n' "=== Kompilacja: hacker_hsharp ===" >> @OUTPUT_FILE
 > ./target/release/hsharp compile bytes-and-hacker/hacker_hsharp/src/main.h# --emit-ir >> @OUTPUT_FILE 2>&1
 
